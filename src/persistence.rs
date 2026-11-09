@@ -60,7 +60,6 @@ impl Persistence {
             position: playback.read(cx).state().snapshot.position,
             volume: playback.read(cx).state().volume,
             resume_volume: playback.read(cx).state().resume_volume,
-            speed: playback.read(cx).state().speed,
             mode: playback.read(cx).state().mode,
             shuffle_order: playback.read(cx).state().shuffle_order.clone(),
             recent: library.read(cx).recent().clone(),
@@ -97,7 +96,6 @@ impl Persistence {
             },
             volume: state.volume,
             resume_volume: state.resume_volume,
-            speed: state.speed,
             mode: state.mode,
             shuffle_order: state.shuffle_order.clone(),
             recent: self.library.read(cx).recent().clone(),
@@ -230,7 +228,6 @@ fn same_checkpoint(a: &Archive, b: &Archive) -> bool {
         && a.current == b.current
         && a.volume == b.volume
         && a.resume_volume == b.resume_volume
-        && a.speed == b.speed
         && a.mode == b.mode
         && a.shuffle_order == b.shuffle_order
         && a.position.as_secs() / 5 == b.position.as_secs() / 5
@@ -250,9 +247,6 @@ mod tests {
         assert!(!same_checkpoint(&a, &b));
         b.position = Duration::ZERO;
         b.volume = 0.5;
-        assert!(!same_checkpoint(&a, &b));
-        b = a.clone();
-        b.speed = 1.5;
         assert!(!same_checkpoint(&a, &b));
         b = a.clone();
         b.resume_volume = 0.7;

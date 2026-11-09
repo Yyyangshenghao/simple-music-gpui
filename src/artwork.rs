@@ -289,6 +289,29 @@ fn load(disk: Option<&DiskCache>, url: Url, side: u32) -> Result<CachedImage, ()
     Ok(cached)
 }
 
+/// 封面的原始字节，给系统“正在播放”用：与界面共用地址校验和磁盘缓存，不经过界面的解码缓存。
+#[cfg(target_os = "macos")]
+pub(crate) fn cover_bytes(raw: &str) -> Result<Vec<u8>, ()> {
+    let url = artwork_url(raw).ok_or(())?;
+    // 校验同 `load`：坏缓存删除后重新下载，下载到的坏数据不进共享缓存。
+    const CHECK_SIDE: u32 = 64;
+    let disk = DiskCache::global();
+    if let Some(disk) = disk
+        && let Some(bytes) = disk.read(url.as_str())
+    {
+        if prepare_image(&bytes, CHECK_SIDE).is_ok() {
+            return Ok(bytes);
+        }
+        disk.remove(url.as_str());
+    }
+    let bytes = download(url.clone())?;
+    prepare_image(&bytes, CHECK_SIDE)?;
+    if let Some(disk) = disk {
+        disk.store(url.as_str(), &bytes);
+    }
+    Ok(bytes)
+}
+
 fn download(url: Url) -> Result<Vec<u8>, ()> {
     // 与账号客户端分离，没有 Cookie jar、授权头或业务会话。
     static CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();

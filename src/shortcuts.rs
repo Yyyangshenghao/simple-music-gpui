@@ -51,6 +51,16 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(primary!("]"), NavigateForward, NOT_EDITING),
         KeyBinding::new("escape", Dismiss, NOT_EDITING),
     ]);
+    // 窗口内的处理在视图上，并且会拦下动作；这里只接没有窗口（或窗口不在前台）时的菜单命令。
+    cx.on_action(|_: &PlayPause, cx| report(transport::Command::Toggle, cx));
+    cx.on_action(|_: &NextTrack, cx| report(transport::Command::Next, cx));
+    cx.on_action(|_: &PreviousTrack, cx| report(transport::Command::Previous, cx));
+}
+
+fn report(command: transport::Command, cx: &mut App) {
+    if let Err(error) = transport::run(command, cx) {
+        eprintln!("播放控制失败：{error}");
+    }
 }
 
 /// 提示文字里的快捷键写法，与平台习惯一致。
@@ -62,7 +72,7 @@ pub(crate) fn hint(label: &str, key: &str) -> String {
     }
 }
 
-/// 应用菜单：让快捷键可被发现。动作发给当前窗口的主视图，没有窗口时不做任何事。
+/// 应用菜单：让快捷键可被发现。动作发给当前窗口的主视图；没有窗口时只有播放控制仍可用。
 pub(crate) fn set_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu::new("Simple Music").items([MenuItem::action("退出 Simple Music", Quit)]),
@@ -359,6 +369,31 @@ mod tests {
                 .update(cx, |core, cx| core.enqueue(tracks, false, cx))
                 .unwrap();
             view.receive_playback(window, cx);
+        });
+    }
+
+    // 全局兜底不能和视图上的处理叠加，否则一次按键跳两首；关窗后菜单命令仍要可用。
+    #[gpui_kit::test]
+    fn skip_runs_once_with_a_window_and_still_works_without_one(cx: &mut TestAppContext) {
+        let (handle, view) = open(cx);
+        let playback = cx.update_window(handle, |_, window, cx| {
+            with_queue(&view, window, cx);
+            window.render_frame(cx);
+            let playback = view.read(cx).playback.clone();
+            let before = playback.read(cx).state().current.unwrap();
+            let focus = view.read(cx).focus.clone();
+            focus.dispatch_action(&super::NextTrack, window, cx);
+            assert_eq!(playback.read(cx).state().current, Some(before + 1));
+            window.remove_window();
+            playback
+        });
+        let playback = playback.unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.windows().is_empty());
+            let before = playback.read(cx).state().current.unwrap();
+            cx.dispatch_action(&super::NextTrack);
+            assert_eq!(playback.read(cx).state().current, Some(before + 1));
         });
     }
 

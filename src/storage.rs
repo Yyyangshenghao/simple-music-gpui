@@ -26,7 +26,6 @@ pub struct Archive {
     pub position: Duration,
     pub volume: f32,
     pub resume_volume: f32,
-    pub speed: f32,
     pub mode: PlaybackMode,
     pub shuffle_order: Arc<Vec<usize>>,
     /// 最近播放，最新在前；旧存档缺少该字段时为空。
@@ -44,7 +43,6 @@ impl Default for Archive {
             position: Duration::ZERO,
             volume: 0.35,
             resume_volume: 0.35,
-            speed: 1.0,
             mode: PlaybackMode::default(),
             shuffle_order: Arc::new(Vec::new()),
             recent: Arc::new(Vec::new()),
@@ -363,13 +361,6 @@ fn decode(bytes: &[u8]) -> Result<Archive, DecodeError> {
         {
             return None;
         }
-        let speed = match playback.get("speed") {
-            None => 1.0,
-            Some(value) => value.as_f64()?,
-        };
-        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
-            return None;
-        }
         let mode = match playback.get("mode") {
             None => PlaybackMode::default(),
             Some(value) => PlaybackMode::from_key(value.as_str()?)?,
@@ -406,7 +397,6 @@ fn decode(bytes: &[u8]) -> Result<Archive, DecodeError> {
             },
             volume: volume as f32,
             resume_volume: resume_volume as f32,
-            speed: speed as f32,
             mode,
             shuffle_order: Arc::new(shuffle_order),
             recent,
@@ -541,7 +531,7 @@ fn encode(archive: &Archive) -> Result<Vec<u8>, String> {
         "searches": archive.searches.iter().filter(|word| !word.trim().is_empty() && word.len() <= crate::library_state::MAX_SEARCH_BYTES).take(crate::library_state::MAX_SEARCHES).collect::<Vec<_>>(),
         "playback": {"queue": archive.queue.iter().map(track).collect::<Result<Vec<_>, _>>()?,
             "current": archive.current, "position_ms": u64::try_from(archive.position.as_millis()).map_err(|_| "播放位置超出存档范围")?,
-            "volume": archive.volume, "resume_volume": archive.resume_volume, "speed": archive.speed, "mode": archive.mode.key(), "shuffle_order": if archive.shuffle_order.is_empty() && archive.mode != PlaybackMode::Shuffle { (0..archive.queue.len()).collect::<Vec<_>>() } else { archive.shuffle_order.as_ref().clone() } }});
+            "volume": archive.volume, "resume_volume": archive.resume_volume, "mode": archive.mode.key(), "shuffle_order": if archive.shuffle_order.is_empty() && archive.mode != PlaybackMode::Shuffle { (0..archive.queue.len()).collect::<Vec<_>>() } else { archive.shuffle_order.as_ref().clone() } }});
     let bytes = serde_json::to_vec(&value).map_err(|_| "无法编码存档")?;
     if bytes.len() > MAX_BYTES {
         return Err("存档超过 16 MiB 上限，原存档保持不变".into());
@@ -602,7 +592,6 @@ mod tests {
             position: Duration::from_millis(9876),
             volume: 0.67,
             resume_volume: 0.67,
-            speed: 1.0,
             mode: PlaybackMode::RepeatAll,
             shuffle_order: Arc::new(vec![0, 1, 2, 3]),
             recent: Arc::new(Vec::new()),
@@ -667,33 +656,19 @@ mod tests {
         assert_eq!(damaged.library.len(), archive.library.len());
     }
 
+    // 倍速已移除：旧存档里的字段不论取值都忽略，不能让整份存档被判为损坏。
     #[test]
-    fn speed_roundtrips_and_old_archives_default_to_normal_speed() {
-        let mut archive = fixture();
-        archive.speed = 1.5;
+    fn old_archive_speed_field_is_ignored() {
+        let archive = fixture();
         let bytes = encode(&archive).unwrap();
-        let decoded = decode(&bytes).unwrap();
-        assert_eq!(decoded.speed, 1.5);
-        assert_eq!(decoded.mode, archive.mode);
-        assert_eq!(decoded.current, archive.current);
         let mut value: Value = serde_json::from_slice(&bytes).unwrap();
-        value["playback"].as_object_mut().unwrap().remove("speed");
-        assert_eq!(
-            decode(&serde_json::to_vec(&value).unwrap()).unwrap().speed,
-            1.0
-        );
-        for invalid in [
-            json!(0.0),
-            json!(0.49),
-            json!(2.01),
-            json!("fast"),
-            Value::Null,
-        ] {
-            value["playback"]["speed"] = invalid;
-            assert!(decode(&serde_json::to_vec(&value).unwrap()).is_err());
+        assert!(value["playback"].get("speed").is_none());
+        for old in [json!(1.5), json!(9.0), json!("fast"), Value::Null] {
+            value["playback"]["speed"] = old;
+            let decoded = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(decoded.current, archive.current);
+            assert_eq!(decoded.queue.len(), archive.queue.len());
         }
-        archive.speed = f32::NAN;
-        assert!(encode(&archive).is_err());
     }
 
     #[test]

@@ -73,13 +73,12 @@ enum Command {
     Stop,
     Toggle,
     Seek(Duration),
-    // 取最新的音量与倍速；值放在 `Settings` 中，未处理前的后续调整并入同一条指令。
+    // 取最新的音量；值放在 `Settings` 中，未处理前的后续调整并入同一条指令。
     Settings,
 }
 
 struct Settings {
     volume: f32,
-    speed: f32,
     pending: Option<u64>,
 }
 
@@ -123,7 +122,6 @@ impl AudioHandle {
         let initial_volume = initial_volume.clamp(0.0, 1.0);
         let settings = Arc::new(Mutex::new(Settings {
             volume: initial_volume,
-            speed: 1.0,
             pending: None,
         }));
         let latest_settings = settings.clone();
@@ -134,7 +132,6 @@ impl AudioHandle {
                 let mut player: Option<Player> = None;
                 let mut state = Snapshot::default();
                 let mut volume = initial_volume;
-                let mut speed = 1.0;
                 let mut media_position = Arc::new(Mutex::new(Duration::ZERO));
                 loop {
                     let command = if state.playing {
@@ -207,14 +204,13 @@ impl AudioHandle {
                                 let next = Player::connect_new(output.as_ref().unwrap().mixer());
                                 next.pause();
                                 next.set_volume(volume);
-                                next.set_speed(speed);
                                 next.append(track_media_position(source, media_position.clone()));
                                 let position =
                                     crate::domain::resume_position(position, state.duration);
                                 if !position.is_zero() {
-                                    seek_media(&next, position, speed, &media_position).map_err(
-                                        |_| "无法恢复播放位置，可再次点击播放从头开始".to_string(),
-                                    )?;
+                                    seek_media(&next, position, &media_position).map_err(|_| {
+                                        "无法恢复播放位置，可再次点击播放从头开始".to_string()
+                                    })?;
                                 }
                                 Ok(next)
                             })();
@@ -262,7 +258,7 @@ impl AudioHandle {
                                 let position = state
                                     .duration
                                     .map_or(position, |duration| position.min(duration));
-                                match seek_media(player, position, speed, &media_position) {
+                                match seek_media(player, position, &media_position) {
                                     Ok(()) => state.clear_control_error(),
                                     Err(error) => {
                                         state.error = Some(format!("无法定位到该位置：{error}"))
@@ -275,11 +271,9 @@ impl AudioHandle {
                                 let mut wanted = latest_settings.lock().unwrap();
                                 wanted.pending = None;
                                 volume = wanted.volume;
-                                speed = wanted.speed;
                             }
                             if let Some(player) = &player {
                                 player.set_volume(volume);
-                                player.set_speed(speed);
                             }
                             state.clear_control_error();
                         }
@@ -365,12 +359,6 @@ impl AudioHandle {
         }
         self.send_settings(|settings| settings.volume = value.clamp(0.0, 1.0))
     }
-    pub fn speed(&self, value: f32) -> Result<u64, String> {
-        if !valid_speed(value) {
-            return Err("倍速需在 0.5～2.0 之间".into());
-        }
-        self.send_settings(|settings| settings.speed = value)
-    }
 
     // 拖动滑块每帧都会调整；在线歌曲缓冲时音频线程暂不取指令，逐条入队会占满通道，
     // 停止与切歌也随之发不出去。尚未处理的调整只改值并沿用同一回执。
@@ -395,22 +383,17 @@ impl AudioHandle {
     }
 }
 
-pub(crate) fn valid_speed(value: f32) -> bool {
-    value.is_finite() && (0.5..=2.0).contains(&value)
-}
-
 fn seek_media(
     player: &Player,
     position: Duration,
-    speed: f32,
     media_position: &Mutex<Duration>,
 ) -> Result<(), rodio::source::SeekError> {
-    player.try_seek(position.div_f32(speed))?;
+    player.try_seek(position)?;
     *media_position.lock().unwrap() = position;
     Ok(())
 }
 
-// 必须在 Player 内部的变速器之前跟踪原媒体时间，才能在中途变速后继续同步歌词和定位。
+// 在音源进入 Player 前跟踪媒体时间，歌词与定位都以它为准。
 fn track_media_position(
     source: Box<dyn Source<Item = f32> + Send>,
     position: Arc<Mutex<Duration>>,
@@ -474,7 +457,6 @@ fn recording_channel(snapshot: Snapshot) -> (AudioHandle, mpsc::Receiver<Request
         latest_load: Arc::new(AtomicU64::new(session)),
         settings: Arc::new(Mutex::new(Settings {
             volume: 0.35,
-            speed: 1.0,
             pending: None,
         })),
         providers: Providers::default(),
@@ -517,7 +499,7 @@ mod tests {
     use std::{io::Write, time::Duration};
 
     #[test]
-    fn speed_changes_keep_media_time_and_paused_seek_uses_original_seconds() {
+    fn pause_holds_the_media_clock_and_paused_seek_moves_it() {
         use std::sync::{Arc, Mutex};
         let (mixer, mut output) = rodio::mixer::mixer(
             rodio::ChannelCount::new(1).unwrap(),
@@ -532,13 +514,6 @@ mod tests {
         output.by_ref().take(22050).for_each(drop);
         let first = clock.lock().unwrap().as_secs_f64();
         assert!((first - 1.0).abs() < 0.08, "normal media clock {first}");
-        player.set_speed(2.0);
-        output.by_ref().take(22050).for_each(drop);
-        let fast = clock.lock().unwrap().as_secs_f64();
-        assert!(
-            (fast - 3.0).abs() < 0.1,
-            "speed must advance media time, got {fast}"
-        );
         player.pause();
         output.by_ref().take(11025).for_each(drop);
         let paused = *clock.lock().unwrap();
@@ -546,7 +521,7 @@ mod tests {
         assert_eq!(*clock.lock().unwrap(), paused);
         let seek_clock = clock.clone();
         let seek = std::thread::spawn(move || {
-            let result = super::seek_media(&player, Duration::from_secs(7), 2.0, &seek_clock);
+            let result = super::seek_media(&player, Duration::from_secs(7), &seek_clock);
             (player, result)
         });
         for _ in 0..5000 {
@@ -561,13 +536,12 @@ mod tests {
         result.unwrap();
         assert!(player.is_paused());
         assert_eq!(*clock.lock().unwrap(), Duration::from_secs(7));
-        player.set_speed(0.5);
         player.play();
-        output.by_ref().take(22050).for_each(drop);
-        let slow = clock.lock().unwrap().as_secs_f64();
+        output.by_ref().take(11025).for_each(drop);
+        let resumed = clock.lock().unwrap().as_secs_f64();
         assert!(
-            (slow - 7.5).abs() < 0.1,
-            "changing speed must not jump time, got {slow}"
+            (resumed - 7.5).abs() < 0.1,
+            "resuming must continue from the seek target, got {resumed}"
         );
         let mut snapshot = Snapshot {
             duration: Some(Duration::from_secs(16)),
@@ -652,14 +626,13 @@ mod tests {
         let first = handle.volume(0.1).unwrap();
         for step in 0..100 {
             assert_eq!(handle.volume(step as f32 / 100.0).unwrap(), first);
-            assert_eq!(handle.speed(1.5).unwrap(), first);
         }
         assert!(handle.stop().unwrap() > first, "停止不能被积压的调整挡住");
         let commands = receiver.try_iter().collect::<Vec<_>>();
         assert_eq!(commands.len(), 2);
         assert!(matches!(commands[0].command, Command::Settings));
         let settings = handle.settings.lock().unwrap();
-        assert_eq!((settings.volume, settings.speed), (0.99, 1.5));
+        assert_eq!(settings.volume, 0.99);
         assert_eq!(settings.pending, Some(first));
     }
 

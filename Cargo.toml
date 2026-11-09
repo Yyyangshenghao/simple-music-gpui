@@ -26,6 +26,13 @@ libc = "=0.2.191"
 # 与 reqwest 依赖树中的版本一致，仅用于钥匙串读写。
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"
+# 媒体键、“正在播放”与菜单栏图标。objc2 系列与 GPUI 依赖树中的版本一致，只新增 MediaPlayer 绑定。
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSObject", "NSString", "NSValue"] }
+objc2-media-player = { version = "=0.3.2", default-features = false, features = ["std", "block2", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "objc2-app-kit", "objc2-core-foundation"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.8.1", features = ["test-support"] }

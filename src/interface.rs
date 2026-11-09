@@ -3199,66 +3199,18 @@ impl MusicDemo {
         self.set_volume(self.playback_state.volume + step, window, cx);
     }
 
-    /// “更多”菜单：倍速一眼可见、一次选中，不用循环点击；点外部或 Esc 关闭。
+    /// “更多”菜单；点外部或 Esc 关闭。
     fn player_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let current = self.playback_state.speed;
-        let speeds = [0.5_f32, 0.75, 1.0, 1.25, 1.5, 2.0]
-            .into_iter()
-            .enumerate()
-            .map(|(index, speed)| {
-                let selected = (speed - current).abs() < 0.001;
-                Control::new(("playback-speed", index), cx)
-                    .foreground(if selected { p.accent } else { p.text })
-                    .when(selected, |chip| {
-                        chip.bg(p.selection)
-                            .surface(gpui_kit::transparent_black(), p.pressed)
-                    })
-                    .flex_1()
-                    .min_w_0()
-                    .px_0()
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .text_size(px(12.0))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .label(format!("{speed}"))
-                    .accessibility_label(format!("{speed} 倍速"))
-                    .toggled(selected)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let result = this.playback.update(cx, |core, cx| core.speed(speed, cx));
-                        this.acknowledge(result, window, cx);
-                    }))
-            })
-            .collect::<Vec<_>>();
         ui::popover(
             v_flex()
                 .id("player-menu")
                 .occlude()
-                .w(px(240.0))
+                .w(px(180.0))
                 .p(px(6.0))
                 .gap(px(4.0)),
             &p,
         )
-        .child(
-            h_flex()
-                .px(px(6.0))
-                .pt(px(2.0))
-                .justify_between()
-                .text_size(px(11.0))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.secondary)
-                        .child("倍速"),
-                )
-                .child(div().text_color(p.tertiary).child("会改变音高")),
-        )
-        .child(h_flex().gap(px(2.0)).children(speeds))
-        .child(div().mx(px(6.0)).my(px(2.0)).h(px(1.0)).bg(p.separator))
         .child(
             Control::new("stop-playback", cx)
                 .w_full()

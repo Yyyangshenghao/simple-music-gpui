@@ -17,6 +17,11 @@ mod providers;
 mod search_page;
 mod shortcuts;
 mod storage;
+#[cfg(target_os = "macos")]
+mod system_media;
+// 目前只有 macOS 的系统集成在用推送判定和分立的播放/暂停指令。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod transport;
 mod ui;
 
 use control::Control;
@@ -3203,6 +3208,14 @@ fn restore_saved_login(cx: &mut App) {
     .detach();
 }
 
+fn quit_app(cx: &mut App) {
+    // 等待钥匙串的保存/删除落地，避免“清除会话后立刻退出”在重启时恢复旧登录。
+    cx.global::<AppServices>()
+        .providers
+        .vault_flush(Duration::from_secs(2));
+    persistence::Persistence::quit(cx)
+}
+
 fn main() {
     let startup = storage::Startup::load_default();
     let app = gpui_kit::application().with_assets(ui::Assets);
@@ -3213,13 +3226,7 @@ fn main() {
         ui::init_theme(cx);
         #[cfg(target_os = "macos")]
         restore_saved_login(cx);
-        cx.on_action(|_: &Quit, cx| {
-            // 等待钥匙串的保存/删除落地，避免“清除会话后立刻退出”在重启时恢复旧登录。
-            cx.global::<AppServices>()
-                .providers
-                .vault_flush(Duration::from_secs(2));
-            persistence::Persistence::quit(cx)
-        });
+        cx.on_action(|_: &Quit, cx| quit_app(cx));
         cx.set_global(perf::Switch::from_env());
         cx.on_action(|_: &TogglePerfMonitor, cx| perf::toggle(cx));
         cx.bind_keys([
@@ -3232,6 +3239,8 @@ fn main() {
         ]);
         shortcuts::bind(cx);
         shortcuts::set_menus(cx);
+        #[cfg(target_os = "macos")]
+        system_media::install(cx);
         // macOS 关闭窗口后由 Dock 重新打开；其他平台待托盘实现后再改变退出策略。
         #[cfg(not(target_os = "macos"))]
         cx.on_window_closed(|cx, _| {
@@ -3573,15 +3582,7 @@ mod ui_tests {
             assert_eq!(view.read(cx).playback_state.volume, 0.0);
             window.click("mute", cx);
             assert_eq!(view.read(cx).playback_state.volume, 0.35);
-            let session = view.read(cx).playback_state.session;
             window.click("more-player", cx);
-            window.click(("playback-speed", 3usize), cx);
-            assert_eq!(view.read(cx).playback_state.speed, 1.25);
-            assert_eq!(
-                view.read(cx).playback_state.session,
-                session,
-                "倍速不重新载入歌曲"
-            );
             window.click("stop-playback", cx);
             assert_eq!(view.read(cx).playback_state.queue.len(), 2);
             assert!(view.read(cx).playback_state.current.is_some());

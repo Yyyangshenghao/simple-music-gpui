@@ -130,7 +130,6 @@ pub struct PlaybackState {
     pub snapshot: Snapshot,
     pub volume: f32,
     pub resume_volume: f32,
-    pub speed: f32,
     pub mode: PlaybackMode,
     pub shuffle_order: Arc<Vec<usize>>,
     pub restored: bool,
@@ -164,7 +163,6 @@ impl PlaybackCore {
                 snapshot: Snapshot::default(),
                 volume: 0.35,
                 resume_volume: 0.35,
-                speed: 1.0,
                 mode: PlaybackMode::default(),
                 shuffle_order: Arc::new(Vec::new()),
                 restored: false,
@@ -182,7 +180,6 @@ impl PlaybackCore {
         self.state.current = archive.current;
         self.state.volume = archive.volume;
         self.state.resume_volume = archive.resume_volume;
-        self.state.speed = archive.speed;
         self.state.mode = archive.mode;
         self.state.shuffle_order = archive.shuffle_order.clone();
         self.state.restored = archive.current.is_some();
@@ -195,9 +192,6 @@ impl PlaybackCore {
         };
         // 设置音量不会打开输出设备或解析在线音频。
         if let Ok(revision) = self.audio.volume(archive.volume) {
-            self.state.pending = revision;
-        }
-        if let Ok(revision) = self.audio.speed(archive.speed) {
             self.state.pending = revision;
         }
         cx.notify();
@@ -584,13 +578,6 @@ impl PlaybackCore {
         Ok(())
     }
 
-    pub fn speed(&mut self, value: f32, cx: &mut Context<Self>) -> Result<(), String> {
-        let revision = self.audio.speed(value)?;
-        self.state.speed = value;
-        self.pending(revision, cx);
-        Ok(())
-    }
-
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.volume(
             if self.state.volume > 0.0 {
@@ -632,7 +619,7 @@ impl PlaybackCore {
     }
 
     fn pending(&mut self, revision: u64, cx: &mut Context<Self>) {
-        // 合并的音量/倍速指令回执可能早于已发出的载入，等待目标不能倒退。
+        // 合并的音量指令回执可能早于已发出的载入，等待目标不能倒退。
         self.state.pending = self.state.pending.max(revision);
         self.watch(cx);
         cx.notify();
@@ -724,6 +711,38 @@ fn moved_index(index: usize, from: usize, to: usize) -> usize {
 }
 
 #[cfg(test)]
+impl PlaybackCore {
+    pub(crate) fn for_test(
+        audio: AudioHandle,
+        tracks: Vec<Track>,
+        current: Option<usize>,
+        session: u64,
+    ) -> Self {
+        Self {
+            audio,
+            state: PlaybackState {
+                queue: Arc::new(tracks),
+                current,
+                session,
+                pending: 0,
+                snapshot: Snapshot::default(),
+                volume: 0.35,
+                resume_volume: 0.35,
+                mode: PlaybackMode::default(),
+                shuffle_order: Arc::new(Vec::new()),
+                restored: false,
+            },
+            poll_task: None,
+        }
+    }
+
+    pub(crate) fn set_snapshot_for_test(&mut self, playing: bool) {
+        self.state.snapshot.session = self.state.session;
+        self.state.snapshot.playing = playing;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{AppServices, PlaybackCore, PlaybackMode, PlaybackState};
     use crate::{
@@ -754,7 +773,6 @@ mod tests {
                     snapshot,
                     volume: 0.35,
                     resume_volume: 0.35,
-                    speed: 1.0,
                     mode: PlaybackMode::default(),
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
@@ -788,7 +806,6 @@ mod tests {
                     snapshot,
                     volume: 0.35,
                     resume_volume: 0.35,
-                    speed: 1.0,
                     mode: PlaybackMode::default(),
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
@@ -826,7 +843,6 @@ mod tests {
                     snapshot: Snapshot::default(),
                     volume: 0.35,
                     resume_volume: 0.35,
-                    speed: 1.0,
                     mode: PlaybackMode::default(),
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
@@ -866,7 +882,6 @@ mod tests {
                     snapshot: Snapshot::default(),
                     volume: 0.35,
                     resume_volume: 0.35,
-                    speed: 1.0,
                     mode: PlaybackMode::default(),
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
@@ -905,7 +920,6 @@ mod tests {
                         snapshot: Snapshot::default(),
                         volume: 0.35,
                         resume_volume: 0.35,
-                        speed: 1.0,
                         mode: PlaybackMode::Sequential,
                         shuffle_order: Arc::new(Vec::new()),
                         restored: false,
@@ -953,7 +967,6 @@ mod tests {
                             snapshot: Snapshot::default(),
                             volume: 0.35,
                             resume_volume: 0.35,
-                            speed: 1.0,
                             mode,
                             shuffle_order: Arc::new(Vec::new()),
                             restored: false,
@@ -994,7 +1007,6 @@ mod tests {
                     snapshot,
                     volume: 0.35,
                     resume_volume: 0.35,
-                    speed: 1.0,
                     mode: PlaybackMode::default(),
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
@@ -1025,7 +1037,6 @@ mod tests {
                 current: Some(1),
                 position: Duration::from_millis(5400),
                 volume: 0.2,
-                speed: 1.5,
                 mode: PlaybackMode::RepeatOne,
                 ..Archive::default()
             };
@@ -1039,7 +1050,6 @@ mod tests {
                     snapshot: Snapshot::default(),
                     volume: 0.35,
                     resume_volume: 0.35,
-                    speed: 1.0,
                     mode: PlaybackMode::default(),
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
@@ -1051,7 +1061,6 @@ mod tests {
             assert_eq!(core.read(cx).state.current, Some(1));
             assert_eq!(core.read(cx).state.queue.len(), 3);
             assert_eq!(core.read(cx).state.volume, 0.2);
-            assert_eq!(core.read(cx).state.speed, 1.5);
             assert_eq!(core.read(cx).state.mode, PlaybackMode::RepeatOne);
             assert!(!core.read(cx).state.snapshot.playing);
             assert!(core.read(cx).poll_task.is_none());
@@ -1085,7 +1094,6 @@ mod tests {
                 },
                 volume: 0.35,
                 resume_volume: 0.35,
-                speed: 1.0,
                 mode: PlaybackMode::Sequential,
                 shuffle_order: Arc::new(Vec::new()),
                 restored: false,
@@ -1380,21 +1388,6 @@ mod tests {
             core.update(cx, |core, cx| core.toggle(session, cx))
                 .unwrap();
             assert_eq!(loads(), vec![std::time::Duration::ZERO]);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn speed_is_global_preserves_session_and_rejects_invalid_values(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let (audio, _commands) = recording_handle(Snapshot::default());
-            let core = cx.new(|_| queue_core(audio, demo_tracks(), Some(0)));
-            core.update(cx, |core, cx| core.speed(1.5, cx)).unwrap();
-            assert_eq!(core.read(cx).state.speed, 1.5);
-            assert_eq!(core.read(cx).state.session, 1);
-            for value in [f32::NAN, f32::INFINITY, 0.0, 0.49, 2.01] {
-                assert!(core.update(cx, |core, cx| core.speed(value, cx)).is_err());
-                assert_eq!(core.read(cx).state.speed, 1.5);
-            }
         });
     }
 
