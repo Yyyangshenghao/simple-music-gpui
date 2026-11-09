@@ -33,7 +33,14 @@
 
 ## Git、提交与发布
 
-2026-11-09 应维护者要求初始化了本地 Git 仓库（分支 `main`），尚未配置远端、版本开发分支或分支保护。本指南没有建立这些设施；不自动继承相邻旧项目的 `feature → dev → master` 流程。
+2026-11-09 应维护者要求初始化了本地 Git 仓库（分支 `main`），2026-11-10 新建了本地开发分支 `dev`；尚未配置远端或分支保护。功能分支 `feat/*`、`fix/*` 合入 `dev`，发版时再进入 `main`；这是本项目自己的约定，不沿用相邻旧项目的流程。
+
+### 版本与发版
+
+- 版本号遵循 [SemVer](https://semver.org/)，从 0.1.0 开始。0.x 期间每次发版升 minor，只修缺陷升 patch；1.0.0 留给 `PRODUCT.md` 定义的首版。
+- 版本号是发版时才决定的，开发期间不因功能合入而改 `Cargo.toml`，也不打 tag。分支名不是版本。
+- 改动记入 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased`（[Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式），未验收的范围照实写。
+- 发版只在维护者决定后进行，并按这个顺序：把 `Unreleased` 移到新版本段落 → 同步 `Cargo.toml`、`Cargo.lock` 和 `scripts/run-demo.sh` 的版本号 → 提交 → 检查通过后打带注释的 tag `vX.Y.Z`。
 
 维护者明确要求建立仓库或提交时，再按指定的仓库和分支范围操作。提交前只纳入本任务文件，说明验证缺口；提交标题可沿用英文 Conventional Commit 类型加中文主题，例如 `feat: 接入平台歌单分页`、`docs: 补充开发与协作指南`。初始化、提交或推送本身不表示获准升级版本、打 tag 或发布。
 
