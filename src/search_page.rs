@@ -488,9 +488,11 @@ impl MusicDemo {
             .gap(px(4.0))
             .rounded_full()
             .bg(p.fill)
-            .hover(|chip| chip.bg(p.hover))
+            .relative()
             .active(|chip| chip.bg(p.pressed))
             .cursor_pointer()
+            .on_hover(self.hover_listener(("recent-search", index), cx))
+            .child(self.veil(("recent-search", index), 14.0, p.hover, p.pressed))
             .child(
                 Icon::new(IconName::Search)
                     .size(px(11.0))
@@ -505,25 +507,24 @@ impl MusicDemo {
                     .child(word.clone()),
             )
             .child(
-                Button::new(("remove-search", index))
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .hover(p.pressed)
-                            .active(p.pressed),
-                    )
-                    .size(px(20.0))
-                    .rounded_full()
+                div()
                     .opacity(0.0)
-                    .group_hover("recent-search", |button| button.opacity(1.0))
-                    .child(div().text_size(px(12.0)).text_color(p.secondary).child("×"))
-                    .accessibility_label(format!("移除最近搜索“{word}”"))
-                    .tooltip("移除这条记录")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let remove = remove.clone();
-                        this.library
-                            .update(cx, |library, cx| library.remove_search(&remove, cx));
-                    })),
+                    .group_hover("recent-search", |zone| zone.opacity(1.0))
+                    .child(
+                        Control::new(("remove-search", index), cx)
+                            .surface(p.pressed, p.pressed)
+                            .size(px(20.0))
+                            .rounded_full()
+                            .child(div().text_size(px(12.0)).text_color(p.secondary).child("×"))
+                            .accessibility_label(format!("移除最近搜索“{word}”"))
+                            .tooltip("移除这条记录")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let remove = remove.clone();
+                                this.library
+                                    .update(cx, |library, cx| library.remove_search(&remove, cx));
+                            })),
+                    ),
             )
             .on_click(
                 cx.listener(move |this, _, window, cx| {

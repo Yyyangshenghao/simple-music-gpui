@@ -1,11 +1,11 @@
 //! 共享主题与基础控件：深浅两套语义色、Liquid Glass 风格近似的功能层表面、
 //! 系统辅助偏好（减少动态/透明度、增强对比度）及按钮、滑块等交互反馈。
 //! 数值为 DESIGN.md 的初始建议，未经真实窗口校准；组件只引用这里的语义变量。
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use crate::control::Control;
+use crate::motion::{self, MotionExt, Swap};
 use gpui_kit::component::{Icon, Theme, ThemeMode};
 use gpui_kit::{prelude::*, *};
 use std::borrow::Cow;
-use std::time::Duration;
 
 // 默认资源仅含基础控件图标，额外图标按需打包，避免嵌入整个图标库。
 gpui_kit::assets::icon_assets!(
@@ -450,61 +450,7 @@ pub fn glyph(name: impl Into<SharedString>, size: f32) -> Svg {
     svg().path(name).size(px(size)).flex_shrink_0()
 }
 
-// 动效起点（DESIGN.md §7）：hover 往返约 160ms，菜单 160ms，面板 220ms；系统减少动态时由
-// GPUI 直接呈现终态。弹簧临界阻尼，中途反向从当前值继续，不排队旧动画。
-const FADE_SPRING: SpringConfig = SpringConfig::new(840.0, 58.0, 1.0);
-pub const MENU_IN: Duration = Duration::from_millis(160);
-pub const PANEL_IN: Duration = Duration::from_millis(220);
-
-pub const ICON_SWAP: Duration = Duration::from_millis(180);
-const POP: Duration = Duration::from_millis(320);
-
-/// 悬停淡变：中途移出时从当前值反向，不跳变。
-pub fn hover_fade(hovered: bool) -> SpringAnimation<f32> {
-    SpringAnimation::new(FADE_SPRING).to(if hovered { 1.0 } else { 0.0 })
-}
-
-/// 图标替换的进场方式。`id` 随图标语义变化（如播放/暂停、喜欢/未喜欢），
-/// 只有状态真正改变时才重新进场；状态不变的重绘不重播。
-pub enum Swap {
-    None,
-    /// 交叉淡入并从 0.8 放大到原尺寸，用于播放/暂停、播放模式等图标替换。
-    Fade(ElementId),
-    /// 一次轻微过冲后收敛，只用于“喜欢”这类低频的确认时刻，高频按钮不用。
-    Pop(ElementId),
-}
-
-/// 按 `Swap` 包装图形；减少动态时 GPUI 直接呈现终态。
-pub fn swap_glyph(glyph: Svg, swap: Swap) -> AnyElement {
-    match swap {
-        Swap::None => glyph.into_any_element(),
-        Swap::Fade(id) => glyph
-            .with_animation(
-                id,
-                Animation::new(ICON_SWAP).with_easing(ease_out_quint()),
-                |glyph, t| {
-                    let scale = 0.8 + 0.2 * t;
-                    glyph
-                        .opacity(t)
-                        .with_transformation(Transformation::scale(size(scale, scale)))
-                },
-            )
-            .into_any_element(),
-        Swap::Pop(id) => glyph
-            .with_animation(id, Animation::new(POP), |glyph, t| {
-                // back-out 曲线：0.6 → 约 1.12 → 1.0，单次过冲，不持续回弹。
-                let k = 2.4;
-                let u = t - 1.0;
-                let scale = 0.6 + 0.4 * (1.0 + (k + 1.0) * u * u * u + k * u * u);
-                glyph
-                    .opacity((t * 3.0).min(1.0))
-                    .with_transformation(Transformation::scale(size(scale, scale)))
-            })
-            .into_any_element(),
-    }
-}
-
-/// 图标按钮：命中区与图形分开，悬停浅底、按下加深；`active` 表示持续的打开/开启状态。
+/// 图标按钮：命中区与图形分开，状态反馈由 `Control` 负责；`active` 表示持续的打开/开启状态。
 /// 同名分组只作用于最近的祖先，行内重复使用不会互相影响。
 pub fn icon_button(
     id: impl Into<ElementId>,
@@ -513,7 +459,7 @@ pub fn icon_button(
     hit: f32,
     active: bool,
     cx: &App,
-) -> Button {
+) -> Control {
     icon_button_with(id, icon, icon_size, hit, active, None, Swap::None, cx)
 }
 
@@ -525,7 +471,7 @@ pub fn tinted_icon_button(
     hit: f32,
     tint: Option<Hsla>,
     cx: &App,
-) -> Button {
+) -> Control {
     icon_button_with(id, icon, icon_size, hit, false, tint, Swap::None, cx)
 }
 
@@ -540,7 +486,7 @@ pub fn swap_icon_button(
     tint: Option<Hsla>,
     swap: Swap,
     cx: &App,
-) -> Button {
+) -> Control {
     icon_button_with(id, icon, icon_size, hit, active, tint, swap, cx)
 }
 
@@ -554,30 +500,20 @@ fn icon_button_with(
     tint: Option<Hsla>,
     swap: Swap,
     cx: &App,
-) -> Button {
+) -> Control {
     let p = palette(cx);
     let (rest, hover) = match tint {
         Some(tint) => (tint, tint),
         None if active => (p.accent, p.accent),
         None => (p.secondary, p.text),
     };
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(if active {
-                    p.selection
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .hover(if active { p.selection } else { p.hover })
-                .active(p.pressed),
-        )
+    Control::new(id, cx)
         .group("icon-button")
         .when(active, |button| button.bg(p.selection))
         .p_0()
         .size(px(hit))
         .rounded(px(8.0))
-        .child(swap_glyph(
+        .child(motion::swap_glyph(
             glyph(icon, icon_size)
                 .text_color(rest)
                 .group_hover("icon-button", move |glyph| glyph.text_color(hover)),
@@ -591,25 +527,21 @@ pub fn push_button(
     label: impl Into<SharedString>,
     prominent: bool,
     cx: &App,
-) -> Button {
+) -> Control {
     let p = palette(cx);
-    // 组件库的自定义变体常态只取 20% 底色，这里显式设置常态底色，悬停/按下仍由变体负责。
-    let rest = if prominent { p.accent } else { p.fill };
-    let variant = if prominent {
-        ButtonCustomVariant::new(cx)
-            .color(p.accent)
-            .foreground(p.on_accent)
-            .hover(p.accent_hover)
-            .active(p.accent_pressed)
+    let (rest, foreground, hover, pressed) = if prominent {
+        (
+            p.accent,
+            p.on_accent,
+            on_filled(p.on_accent, 0.12),
+            on_filled(p.on_accent, 0.24),
+        )
     } else {
-        ButtonCustomVariant::new(cx)
-            .color(p.fill)
-            .foreground(p.text)
-            .hover(p.fill.blend(p.hover))
-            .active(p.fill.blend(p.pressed))
+        (p.fill, p.text, p.hover, p.pressed)
     };
-    Button::new(id)
-        .custom(variant)
+    Control::new(id, cx)
+        .surface(hover, pressed)
+        .foreground(foreground)
         .bg(rest)
         .h(px(30.0))
         .px(px(14.0))
@@ -617,6 +549,38 @@ pub fn push_button(
         .text_size(px(13.0))
         .font_weight(FontWeight::MEDIUM)
         .label(label.into())
+}
+
+/// 实心按钮上的状态层颜色：与前景同色，亮暗外观都能看出变化。
+pub fn on_filled(foreground: Hsla, amount: f32) -> Hsla {
+    foreground.opacity(amount)
+}
+
+/// 分段控件的选中指示器：滑到当前项；没有选中项时隐藏。
+pub fn segment_indicator(
+    id: &'static str,
+    left: f32,
+    width: f32,
+    radius: Pixels,
+    visible: bool,
+    p: &Palette,
+) -> impl IntoElement + use<> {
+    div()
+        .absolute()
+        .top(px(2.0))
+        .bottom(px(2.0))
+        .w(px(width))
+        .rounded(radius)
+        .bg(if p.dark {
+            rgba(0xffffff24).into()
+        } else {
+            p.content
+        })
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(1.0), p.shadow.opacity(0.5)).blur_radius(px(3.0)),
+        ])
+        .when(!visible, |indicator| indicator.opacity(0.0))
+        .slide_to(id, left, |indicator, left| indicator.left(px(2.0 + left)))
 }
 
 /// 玻璃功能层：半透明底、顶部高光、细边与柔和悬浮阴影。GPUI 不能模糊窗口内的内容，

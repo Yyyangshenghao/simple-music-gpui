@@ -99,7 +99,7 @@ pub(crate) fn page_title(
 }
 
 /// 区块标题，右侧可放“查看全部”等次级操作。
-pub(crate) fn section_header(title: &'static str, action: Option<Button>, p: &ui::Palette) -> Div {
+pub(crate) fn section_header(title: &'static str, action: Option<Control>, p: &ui::Palette) -> Div {
     h_flex()
         .w_full()
         .h(px(32.0))
@@ -138,7 +138,7 @@ pub(crate) fn empty_state(
     icon: &'static str,
     headline: impl Into<SharedString>,
     hint: impl Into<SharedString>,
-    action: Option<Button>,
+    action: Option<Control>,
     p: &ui::Palette,
 ) -> Div {
     v_flex()
@@ -182,14 +182,7 @@ pub(crate) fn hover_index(
 ) -> AnyElement {
     let (name, index) = key;
     let p = *p;
-    let spring = |part: &str| {
-        (
-            ElementId::NamedInteger(format!("{name}-{part}").into(), index as u64),
-            ui::hover_fade(hovered),
-        )
-    };
-    let (number_key, number_spring) = spring("number");
-    let (glyph_key, glyph_spring) = spring("glyph");
+    let key = |part: &str| ElementId::NamedInteger(format!("{name}-{part}").into(), index as u64);
     div()
         .relative()
         .w(px(18.0))
@@ -202,8 +195,8 @@ pub(crate) fn hover_index(
                 .text_size(px(11.0))
                 .text_color(p.tertiary)
                 .child(label)
-                .with_spring(number_key, number_spring, |number, hover| {
-                    number.opacity(1.0 - hover.clamp(0.0, 1.0))
+                .hover_motion(key("number"), hovered, |number, hover| {
+                    number.opacity(1.0 - hover)
                 }),
         )
         .child(
@@ -216,9 +209,7 @@ pub(crate) fn hover_index(
                 .items_center()
                 .justify_center()
                 .child(ui::glyph("glyphs/play.svg", 11.0).text_color(p.text))
-                .with_spring(glyph_key, glyph_spring, |glyph, hover| {
-                    glyph.opacity(hover.clamp(0.0, 1.0))
-                }),
+                .hover_motion(key("glyph"), hovered, |glyph, hover| glyph.opacity(hover)),
         )
         .into_any_element()
 }
@@ -601,7 +592,7 @@ impl MusicDemo {
     }
 
     /// 悬停淡变的蒙层，叠在卡片或行上；按下时立即加深。
-    fn veil(
+    pub(crate) fn veil(
         &self,
         key: (&'static str, usize),
         radius: f32,
@@ -619,10 +610,10 @@ impl MusicDemo {
             .inset_0()
             .rounded(px(radius))
             .group_active("card", move |style| style.bg(pressed))
-            .with_spring(
+            .hover_motion(
                 ElementId::NamedInteger(format!("{name}-veil").into(), index as u64),
-                ui::hover_fade(hovered),
-                move |veil, hover| veil.bg(color.opacity(hover.clamp(0.0, 1.0))),
+                hovered,
+                move |veil, hover| veil.bg(color.opacity(color.a * hover)),
             )
     }
 
@@ -639,41 +630,22 @@ impl MusicDemo {
         let selected = items
             .iter()
             .position(|(_, _, page)| *page == self.page && !self.account_open);
-        let indicator = div()
-            .absolute()
-            .top(px(2.0))
-            .bottom(px(2.0))
-            .w(px(item_width))
-            .rounded(px(8.0))
-            .bg(if p.dark {
-                rgba(0xffffff24).into()
-            } else {
-                p.content
-            })
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(1.0), p.shadow.opacity(0.5)).blur_radius(px(3.0)),
-            ])
-            .when(selected.is_none(), |indicator| indicator.opacity(0.0))
-            .with_spring(
-                "nav-indicator",
-                SpringAnimation::new(SpringConfig::new(520.0, 46.0, 1.0))
-                    .to(selected.unwrap_or(0) as f32 * item_width),
-                |indicator, left| indicator.left(px(2.0 + left)),
-            );
+        let indicator = ui::segment_indicator(
+            "nav-indicator",
+            selected.unwrap_or(0) as f32 * item_width,
+            item_width,
+            px(8.0),
+            selected.is_some(),
+            &p,
+        );
         let mut buttons = Vec::new();
         for (index, (id, label, page)) in items.into_iter().enumerate() {
             let active = selected == Some(index);
             buttons.push(
-                Button::new(id)
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .hover(if active {
-                                gpui_kit::transparent_black()
-                            } else {
-                                p.hover
-                            })
-                            .active(p.pressed),
-                    )
+                Control::new(id, cx)
+                    .when(active, |item| {
+                        item.surface(gpui_kit::transparent_black(), p.pressed)
+                    })
                     .group("nav-item")
                     .w(px(item_width))
                     .h(px(28.0))
@@ -713,25 +685,33 @@ impl MusicDemo {
             ("recent", "最近播放", Filter::Recent),
             ("local", "本地音乐", Filter::Local),
         ];
+        const TAB_WIDTH: f32 = 76.0;
+        const TAB_GAP: f32 = 4.0;
         let origin = self.library_origin();
+        let selected = items
+            .iter()
+            .position(|(_, _, filter)| origin == Some(*filter));
         h_flex()
-            .gap(px(4.0))
+            .relative()
+            .gap(px(TAB_GAP))
+            .p(px(2.0))
+            .child(ui::segment_indicator(
+                "library-tab-indicator",
+                selected.unwrap_or(0) as f32 * (TAB_WIDTH + TAB_GAP),
+                TAB_WIDTH,
+                px(14.0),
+                selected.is_some(),
+                &p,
+            ))
             .children(items.into_iter().map(|(id, label, filter)| {
                 let active = origin == Some(filter);
-                Button::new(id)
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(if active {
-                                p.fill
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(if active { p.fill } else { p.hover })
-                            .active(p.pressed),
-                    )
+                Control::new(id, cx)
+                    .when(active, |tab| {
+                        tab.surface(gpui_kit::transparent_black(), p.pressed)
+                    })
                     .group("library-tab")
+                    .w(px(TAB_WIDTH))
                     .h(px(28.0))
-                    .px(px(12.0))
                     .rounded_full()
                     .child(
                         div()
@@ -773,25 +753,8 @@ impl MusicDemo {
         } else {
             1.0
         };
-        let indicator = div()
-            .absolute()
-            .top(px(2.0))
-            .bottom(px(2.0))
-            .w(px(item))
-            .rounded(px(6.0))
-            .bg(if p.dark {
-                rgba(0xffffff24).into()
-            } else {
-                p.content
-            })
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(1.0), p.shadow.opacity(0.5)).blur_radius(px(3.0)),
-            ])
-            .with_spring(
-                "source-indicator",
-                SpringAnimation::new(SpringConfig::new(520.0, 46.0, 1.0)).to(index * item),
-                |indicator, left| indicator.left(px(2.0 + left)),
-            );
+        let indicator =
+            ui::segment_indicator("source-indicator", index * item, item, px(6.0), true, &p);
         Some(
             h_flex()
                 .relative()
@@ -804,16 +767,10 @@ impl MusicDemo {
                         .into_iter()
                         .map(|(id, source)| {
                             let selected = source == current;
-                            Button::new(id)
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .hover(if selected {
-                                            gpui_kit::transparent_black()
-                                        } else {
-                                            p.hover
-                                        })
-                                        .active(p.pressed),
-                                )
+                            Control::new(id, cx)
+                                .when(selected, |item| {
+                                    item.surface(gpui_kit::transparent_black(), p.pressed)
+                                })
                                 .group("source-item")
                                 .w(px(item))
                                 .h(px(26.0))
@@ -1080,13 +1037,10 @@ impl MusicDemo {
                     .size(px(size))
                     .text_color(p.tertiary),
             )
-            .with_spring(
+            .hover_motion(
                 ElementId::NamedInteger(format!("{name}-chevron").into(), index as u64),
-                ui::hover_fade(hovered),
-                move |chevron, hover| {
-                    let hover = hover.clamp(0.0, 1.0);
-                    chevron.pl(px(2.0 * hover)).opacity(0.45 + 0.55 * hover)
-                },
+                hovered,
+                move |chevron, hover| chevron.pl(px(2.0 * hover)).opacity(0.45 + 0.55 * hover),
             )
             .into_any_element()
     }
@@ -1155,12 +1109,10 @@ impl MusicDemo {
                         7.0,
                         cx,
                     ))
-                    .with_spring(
+                    .hover_motion(
                         ElementId::NamedInteger("discovery-fan".into(), (index * 3 + slot) as u64),
-                        ui::hover_fade(hovered),
-                        move |cover, hover| {
-                            cover.left(px(slot as f32 * (24.0 + 6.0 * hover.clamp(0.0, 1.0))))
-                        },
+                        hovered,
+                        move |cover, hover| cover.left(px(slot as f32 * (24.0 + 6.0 * hover))),
                     ),
             );
         }
@@ -1461,19 +1413,15 @@ impl MusicDemo {
                     .child(page_title("今日", Some(subtitle), &p))
                     .children(sections)
                     // 切换平台时内容短暂淡入，不移动布局。
-                    .with_animation(
-                        ElementId::Name(format!("home-source-{source:?}").into()),
-                        Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                        |panel, progress| panel.opacity(0.4 + 0.6 * progress),
-                    ),
+                    .page_in(ElementId::Name(format!("home-source-{source:?}").into())),
             )
             .into_any_element()
     }
 
     /// 本地音乐排序：下拉按钮，选项浮层锚定在按钮下方；Esc 或外部点击关闭。
-    fn library_sort(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn library_sort(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let open = self.library_sort_open;
+        let menu = motion::menu_presence("library-sort-menu", self.library_sort_open, window, cx);
         div()
             .id("library-sort-control")
             .relative()
@@ -1488,64 +1436,63 @@ impl MusicDemo {
                         cx.notify();
                     })),
             )
-            .when(open, |menu| {
-                menu.child(
+            .when_some(menu, |control, progress| {
+                control.child(
                     deferred(
-                        ui::popover(
-                            v_flex()
-                                .id("library-sort-menu")
-                                .occlude()
-                                .absolute()
-                                .top(px(36.0))
-                                .right_0()
-                                .min_w(px(140.0))
-                                .p(px(4.0))
-                                .gap(px(2.0)),
-                            &p,
-                        )
-                        .children(
-                            [TrackSort::Added, TrackSort::Title, TrackSort::Artist]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, sort)| {
-                                    let selected = self.track_sort == sort;
-                                    Button::new(("library-sort-option", index))
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .hover(p.hover)
-                                                .foreground(p.text)
-                                                .active(p.pressed),
-                                        )
-                                        .w_full()
-                                        .h(px(26.0))
-                                        .justify_start()
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .child(
-                                            h_flex()
-                                                .gap(px(6.0))
-                                                .child(div().w(px(14.0)).when(selected, |mark| {
-                                                    mark.child(
-                                                        Icon::new(IconName::Check).size(px(13.0)),
-                                                    )
-                                                }))
+                        div()
+                            .absolute()
+                            .top(px(30.0))
+                            .right_0()
+                            .child(motion::menu_frame(
+                                ui::popover(
+                                    v_flex()
+                                        .id("library-sort-menu")
+                                        .occlude()
+                                        .min_w(px(140.0))
+                                        .p(px(4.0))
+                                        .gap(px(2.0)),
+                                    &p,
+                                )
+                                .children(
+                                    [TrackSort::Added, TrackSort::Title, TrackSort::Artist]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(index, sort)| {
+                                            let selected = self.track_sort == sort;
+                                            Control::new(("library-sort-option", index), cx)
+                                                .w_full()
+                                                .h(px(26.0))
+                                                .justify_start()
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
                                                 .child(
-                                                    div().text_size(px(13.0)).child(sort.label()),
-                                                ),
-                                        )
-                                        .toggled(selected)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.track_sort = sort;
-                                            this.library_sort_open = false;
-                                            cx.notify();
-                                        }))
-                                }),
-                        )
-                        .with_animation(
-                            "library-sort-in",
-                            Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                            |menu, progress| menu.opacity(progress).top(px(30.0 + 6.0 * progress)),
-                        ),
+                                                    h_flex()
+                                                        .gap(px(6.0))
+                                                        .child(div().w(px(14.0)).when(
+                                                            selected,
+                                                            |mark| {
+                                                                mark.child(
+                                                                    Icon::new(IconName::Check)
+                                                                        .size(px(13.0)),
+                                                                )
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.0))
+                                                                .child(sort.label()),
+                                                        ),
+                                                )
+                                                .toggled(selected)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.track_sort = sort;
+                                                    this.library_sort_open = false;
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                ),
+                                progress,
+                            )),
                     )
                     .with_priority(2),
                 )
@@ -1742,13 +1689,7 @@ impl MusicDemo {
                                         .bg(p.fill),
                                 ),
                         )
-                        .with_animation(
-                            ("library-skeleton", index),
-                            Animation::new(Duration::from_millis(1400)).repeat(),
-                            |block, progress| {
-                                block.opacity(1.0 - 0.4 * (std::f32::consts::PI * progress).sin())
-                            },
-                        )
+                        .pulse(("library-skeleton", index))
                 }))
                 .into_any_element()
         } else if items.is_empty() {
@@ -1851,7 +1792,13 @@ impl MusicDemo {
     }
 
     /// 资料库页：歌单/收藏为卡片网格，最近播放与本地音乐为曲目列表。
-    fn library_view(&self, gutter: f32, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn library_view(
+        &self,
+        gutter: f32,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         let shelf = matches!(self.filter, Filter::Playlists | Filter::Collected);
         let visible = self.visible_tracks(cx);
@@ -1952,7 +1899,7 @@ impl MusicDemo {
                             this.acknowledge(result, window, cx);
                         })),
                 )
-                .child(self.library_sort(cx))
+                .child(self.library_sort(window, cx))
                 .child(
                     ui::push_button("import-folder", "添加文件夹", false, cx)
                         .icon(Icon::new(IconName::FolderOpen).size(px(13.0)))
@@ -2058,11 +2005,7 @@ impl MusicDemo {
                             .min_h_0()
                             .w_full()
                             .child(body)
-                            .with_animation(
-                                ElementId::Name(format!("library-tab-{filter_id}").into()),
-                                Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                                |content, progress| content.opacity(0.4 + 0.6 * progress),
-                            ),
+                            .page_in(ElementId::Name(format!("library-tab-{filter_id}").into())),
                     ),
             )
             .into_any_element()
@@ -2102,10 +2045,11 @@ impl MusicDemo {
         gutter: f32,
         width: f32,
         height: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.selected_source().is_none() {
-            return self.library_view(gutter, width, cx);
+            return self.library_view(gutter, width, window, cx);
         }
         let p = ui::palette(cx);
         let visible = self.visible_tracks(cx);
@@ -2417,7 +2361,8 @@ impl MusicDemo {
     }
 
     /// “更多”按钮与锚定在它上方的菜单；菜单延后绘制，浮在相邻内容之上。
-    fn more_control(&self, hit: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn more_control(&self, hit: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let menu = motion::menu_presence("more-menu", self.more_open, window, cx);
         div()
             .id("more-control")
             .test_support()
@@ -2441,14 +2386,14 @@ impl MusicDemo {
                     cx.notify();
                 })),
             )
-            .when(self.more_open, |control| {
+            .when_some(menu, |control, progress| {
                 control.child(
                     deferred(
                         div()
                             .absolute()
                             .right_0()
                             .bottom(px(hit + 6.0))
-                            .child(self.player_menu(cx)),
+                            .child(motion::menu_frame(self.player_menu(cx), progress)),
                     )
                     .with_priority(2),
                 )
@@ -2545,18 +2490,23 @@ impl MusicDemo {
 
     /// 听歌台：常驻左侧的玻璃功能层，当前曲、播放控制、音量与队列放在一起。
     /// 收起队列时封面大、只预览接下来几首；展开队列时封面收成一行，队列可编辑与拖动排序。
-    fn deck(&self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn deck(
+        &self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         let track = self.current_track();
         let loading = self.playback_state.loading();
         let expanded = self.queue_open;
         let inner = width - 32.0;
-        let edge = if expanded {
-            48.0
-        } else {
-            inner.min((height * 0.34).max(120.0))
-        };
-        let radius = if expanded { 8.0 } else { 14.0 };
+        // 队列展开时封面收成一行：尺寸、位置和文字沿同一进度移动，不是两套布局切换。
+        let large = inner.min((height * 0.34).max(120.0));
+        let open = motion::panel_value("deck-cover", if expanded { 0.0 } else { 1.0 }, window, cx);
+        let edge = motion::lerp(48.0, large, open);
+        let radius = motion::lerp(8.0, 14.0, open);
         let white: Hsla = rgb(0xffffff).into();
         let cover_key = ("deck-cover", 0);
         let hovered = self.home_hover == Some(cover_key);
@@ -2568,7 +2518,7 @@ impl MusicDemo {
             .size(px(edge))
             .flex_shrink_0()
             .rounded(px(radius))
-            .when(!expanded, |cover| {
+            .when(open > 0.5, |cover| {
                 cover.shadow(vec![
                     BoxShadow::new(px(0.0), px(10.0), p.shadow)
                         .blur_radius(px(26.0))
@@ -2576,13 +2526,15 @@ impl MusicDemo {
                 ])
             })
             .on_hover(self.hover_listener(cover_key, cx))
-            .child(self.cover(
+            // 按最大尺寸取图，收放途中不重新解码。
+            .child(div().size_full().child(self.cover_fill(
                 track.and_then(|track| track.cover_url.as_deref()),
+                ArtworkSize::for_edge(large),
                 track.map_or(0x8e8e93, |track| track.color),
-                edge,
+                edge * 0.38,
                 radius,
                 cx,
-            ))
+            )))
             .child(
                 div()
                     .absolute()
@@ -2611,8 +2563,8 @@ impl MusicDemo {
                                     .child("展开歌词"),
                             )
                         })
-                        .with_spring("deck-cover-hint", ui::hover_fade(hovered), |hint, hover| {
-                            hint.opacity(hover.clamp(0.0, 1.0))
+                        .hover_motion("deck-cover-hint", hovered, |hint, hover| {
+                            hint.opacity(hover)
                         }),
                 )
             })
@@ -2670,23 +2622,31 @@ impl MusicDemo {
                     }),
             )
         });
-        let now_playing = if expanded {
-            h_flex()
-                .w_full()
-                .gap(px(10.0))
-                .child(cover)
-                .child(title)
-                .child(actions)
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap(px(14.0))
-                .items_center()
-                .child(cover)
-                .child(h_flex().w_full().gap(px(6.0)).child(title).child(actions))
-                .into_any_element()
-        };
+        const TITLE_ROW: f32 = 40.0;
+        const TITLE_GAP: f32 = 14.0;
+        let now_playing = div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(motion::lerp(48.0, large + TITLE_GAP + TITLE_ROW, open)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px((inner - edge) / 2.0 * open))
+                    .child(cover),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .right_0()
+                    .left(px(motion::lerp(58.0, 0.0, open)))
+                    .top(px(motion::lerp(4.0, large + TITLE_GAP, open)))
+                    .h(px(TITLE_ROW))
+                    .gap(px(6.0))
+                    .child(title)
+                    .child(actions),
+            );
         let volume = self.playback_state.volume;
         let volume_icon = if volume <= 0.0 {
             "icons/volume-x.svg"
@@ -2716,7 +2676,7 @@ impl MusicDemo {
                             30.0,
                             false,
                             None,
-                            ui::Swap::Fade(ElementId::Name(volume_icon.into())),
+                            motion::Swap::Fade(ElementId::Name(volume_icon.into())),
                             cx,
                         )
                         .accessibility_label(if volume > 0.0 {
@@ -2747,30 +2707,13 @@ impl MusicDemo {
                             .text_right()
                             .text_color(p.secondary)
                             .child(format!("{}%", (volume * 100.0).round() as u32))
-                            .with_spring(
-                                "volume-readout",
-                                ui::hover_fade(volume_hovered),
-                                |readout, hover| readout.opacity(hover.clamp(0.0, 1.0)),
-                            ),
+                            .hover_motion("volume-readout", volume_hovered, |readout, hover| {
+                                readout.opacity(hover)
+                            }),
                     ),
             )
             .child(div().w(px(4.0)))
-            .child(
-                ui::icon_button(
-                    "toggle-lyrics",
-                    "icons/mic-vocal.svg",
-                    16.0,
-                    30.0,
-                    self.lyrics_open,
-                    cx,
-                )
-                .accessibility_label("展开歌词")
-                .tooltip("歌词")
-                .toggled(self.lyrics_open)
-                .disabled(track.is_none())
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_lyrics(window, cx))),
-            )
-            .child(self.more_control(30.0, cx));
+            .child(self.more_control(30.0, window, cx));
         let count = self.playback_state.queue.len();
         let queue_header = if expanded && self.queue_clear_confirm {
             // 破坏性动作写明范围；点外部、Esc 或收起队列都算取消。
@@ -2805,14 +2748,12 @@ impl MusicDemo {
                         })),
                 )
                 .child(
-                    Button::new("clear-queue-confirm")
-                        .custom(
-                            ButtonCustomVariant::new(cx)
-                                .color(p.error)
-                                .foreground(rgb(0xffffff).into())
-                                .hover(p.error.opacity(0.86))
-                                .active(p.error.opacity(0.7)),
+                    Control::new("clear-queue-confirm", cx)
+                        .surface(
+                            ui::on_filled(rgb(0xffffff).into(), 0.14),
+                            ui::on_filled(rgb(0xffffff).into(), 0.28),
                         )
+                        .foreground(rgb(0xffffff).into())
                         .bg(p.error)
                         .h(px(26.0))
                         .px(px(10.0))
@@ -2901,7 +2842,7 @@ impl MusicDemo {
                         28.0,
                         expanded,
                         None,
-                        ui::Swap::Fade(ElementId::NamedInteger(
+                        motion::Swap::Fade(ElementId::NamedInteger(
                             "queue-toggle-glyph".into(),
                             expanded as u64,
                         )),
@@ -2934,21 +2875,26 @@ impl MusicDemo {
             .px(px(16.0))
             .pb(px(12.0))
             .gap(px(12.0))
-            .child(div().w_full().child(now_playing).with_animation(
-                ElementId::Name(format!("deck-now-{expanded}").into()),
-                Animation::new(ui::PANEL_IN).with_easing(ease_out_quint()),
-                |block, progress| block.opacity(progress),
-            ))
+            .child(now_playing)
             .child(self.progress_line(cx))
-            .child(self.transport_controls(false, cx))
+            .child(self.transport_controls(false, window, cx))
             .child(utility)
             .child(div().h(px(1.0)).w_full().flex_shrink_0().bg(p.separator))
-            .child(queue_header)
-            .child(if expanded {
-                self.queue_panel(cx)
-            } else {
-                self.up_next(cx)
-            })
+            .child(queue_header.fade_in(ElementId::Name(
+                format!("queue-header-{expanded}-{}", self.queue_clear_confirm).into(),
+            )))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(if expanded {
+                        self.queue_panel(cx)
+                    } else {
+                        self.up_next(cx)
+                    })
+                    .panel_in(ElementId::Name(format!("queue-body-{expanded}").into())),
+            )
             .into_any_element()
     }
 
@@ -2967,7 +2913,7 @@ impl MusicDemo {
             "page-{:?}-{}-{}",
             self.page as u8, self.filter as u8, home as u8
         );
-        let notice = self.bar_notice(cx).map(|notice| {
+        let notice = self.bar_notice(window, cx).map(|notice| {
             h_flex()
                 .absolute()
                 .left_0()
@@ -2976,9 +2922,13 @@ impl MusicDemo {
                 .justify_center()
                 .child(notice)
         });
+        // 收起歌词时只淡出一层底色，不保留歌词页的控件：听歌台立即可操作，动画不挡输入。
+        let stage_exit = motion::panel_presence("lyrics-stage", self.lyrics_open, window, cx)
+            .filter(|_| !self.lyrics_open)
+            .map(|progress| div().absolute().inset_0().bg(p.content).opacity(progress));
         let body = if self.lyrics_open {
             // 歌词页由听歌台向右展开占满窗口；收起后重新投影最新状态，播放核心不受影响。
-            self.lyrics_stage(width, height, cx)
+            self.lyrics_stage(width, height, window, cx)
         } else {
             let content = if self.page == Page::Search && !self.account_open {
                 div()
@@ -3006,7 +2956,7 @@ impl MusicDemo {
                     .min_h_0()
                     .w_full()
                     .pb(px(16.0))
-                    .child(self.list_view(gutter, main_width, height, cx))
+                    .child(self.list_view(gutter, main_width, height, window, cx))
                     .into_any_element()
             };
             let main = v_flex()
@@ -3023,15 +2973,11 @@ impl MusicDemo {
                         .min_h_0()
                         .w_full()
                         .child(content)
-                        .with_animation(
-                            ElementId::Name(page_key.into()),
-                            Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                            |content, progress| content.opacity(0.5 + 0.5 * progress),
-                        ),
+                        .page_in(ElementId::Name(page_key.into())),
                 );
             h_flex()
                 .size_full()
-                .child(self.deck(deck, height, cx))
+                .child(self.deck(deck, height, window, cx))
                 .child(main)
                 .into_any_element()
         };
@@ -3052,6 +2998,7 @@ impl MusicDemo {
                 root.bg(p.deck)
             })
             .child(body)
+            .children(stage_exit)
             .children(notice)
             .children(self.menu_scrim(cx));
         self.with_shortcuts(root, cx).into_any_element()
@@ -3074,8 +3021,13 @@ impl MusicDemo {
         self.playback_state.snapshot.position
     }
 
-    // 播放条与歌词页共用：模式、上一首、主播放、下一首；右侧等宽占位让主播放对齐进度条中线。
-    fn transport_controls(&self, large: bool, cx: &mut Context<Self>) -> AnyElement {
+    // 播放条与歌词页共用：模式、上一首、主播放、下一首、歌词，左右对称，主播放对齐进度条中线。
+    fn transport_controls(
+        &self,
+        large: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         let loading = self.playback_state.loading();
         let playing = self.playback_state.snapshot.playing && !loading;
@@ -3096,13 +3048,17 @@ impl MusicDemo {
         } else {
             "播放"
         };
-        let (play_edge, skip, hit) = if large {
-            (44.0, 22.0, 36.0)
+        let (play_edge, skip, skip_hit, hit) = if large {
+            (44.0, 24.0, 40.0, 36.0)
         } else {
-            (40.0, 18.0, 32.0)
+            (44.0, 22.0, 38.0, 32.0)
+        };
+        let round_skip = |id: &'static str, glyph: &'static str, cx: &App| {
+            ui::tinted_icon_button(id, glyph, skip, skip_hit, Some(p.text), cx).rounded_full()
         };
         h_flex()
-            .gap(px(if large { 18.0 } else { 10.0 }))
+            .gap(px(if large { 16.0 } else { 6.0 }))
+            .items_center()
             .justify_center()
             .child(
                 ui::swap_icon_button(
@@ -3112,7 +3068,7 @@ impl MusicDemo {
                     hit,
                     lit,
                     None,
-                    ui::Swap::Fade(ElementId::Name(format!("mode-{large}-{mode_icon}").into())),
+                    motion::Swap::Fade(ElementId::Name(format!("mode-{large}-{mode_icon}").into())),
                     cx,
                 )
                 .accessibility_label(format!("播放模式：{}", mode.label()))
@@ -3123,77 +3079,66 @@ impl MusicDemo {
                 })),
             )
             .child(
-                ui::icon_button("previous", "glyphs/backward.svg", skip, hit, false, cx)
+                round_skip("previous", "glyphs/backward.svg", cx)
                     .accessibility_label("上一首")
                     .tooltip(shortcuts::hint("上一首", "←"))
                     .on_click(cx.listener(|this, _, window, cx| this.skip(false, window, cx))),
             )
-            .child(
-                // 主播放：功能层上的实心圆钮，按下立即加深并轻缩约 4%（外框固定，不推动相邻按钮）；
-                // 图标跟随核心播放状态，替换时交叉淡入。
-                div()
-                    .id(if large {
-                        "play-pause-press-stage"
+            .child(motion::play_button(
+                if large {
+                    "play-pause-face-stage"
+                } else {
+                    "play-pause-face"
+                },
+                motion::PlayFace {
+                    edge: play_edge,
+                    disc: p.text,
+                    glyph: p.content,
+                    playing,
+                    loading,
+                },
+                // 圆盘和图形由 motion 绘制，这里只留透明按钮负责点击、键盘和无障碍。
+                Control::new("play-pause", cx)
+                    .surface(gpui_kit::transparent_black(), gpui_kit::transparent_black())
+                    .p_0()
+                    .size_full()
+                    .rounded_full()
+                    .loading(loading)
+                    .accessibility_label(play_label)
+                    .tooltip(if loading {
+                        "正在打开音频…".to_string()
                     } else {
-                        "play-pause-press"
+                        format!("{play_label} · 空格")
                     })
-                    .size(px(play_edge))
-                    .flex_shrink_0()
-                    .when(!loading, |press| {
-                        press.active(|press| press.p(px(play_edge * 0.02)))
-                    })
-                    .child(
-                        Button::new("play-pause")
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .color(p.text)
-                                    .foreground(p.content)
-                                    .hover(p.text.opacity(0.86))
-                                    .active(p.text.opacity(0.7)),
-                            )
-                            .bg(p.text)
-                            .p_0()
-                            .size_full()
-                            .rounded_full()
-                            .shadow(vec![
-                                BoxShadow::new(px(0.0), px(2.0), p.shadow.opacity(0.6))
-                                    .blur_radius(px(8.0))
-                                    .spread_radius(px(-2.0)),
-                            ])
-                            .child(ui::swap_glyph(
-                                ui::glyph(
-                                    if playing {
-                                        "glyphs/pause.svg"
-                                    } else {
-                                        "glyphs/play.svg"
-                                    },
-                                    play_edge * 0.48,
-                                )
-                                .text_color(p.content)
-                                // 播放三角视觉重心偏左，向右微移。
-                                .when(!playing, |glyph| glyph.ml(px(2.0))),
-                                ui::Swap::Fade(ElementId::Name(
-                                    format!("play-glyph-{large}-{playing}").into(),
-                                )),
-                            ))
-                            .loading(loading)
-                            .disabled(loading)
-                            .accessibility_label(play_label)
-                            .tooltip(if loading {
-                                "正在打开音频…".to_string()
-                            } else {
-                                format!("{play_label} · 空格")
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
-                    ),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
+                window,
+                cx,
+            ))
             .child(
-                ui::icon_button("next", "glyphs/forward.svg", skip, hit, false, cx)
+                round_skip("next", "glyphs/forward.svg", cx)
                     .accessibility_label("下一首")
                     .tooltip(shortcuts::hint("下一首", "→"))
                     .on_click(cx.listener(|this, _, window, cx| this.skip(true, window, cx))),
             )
-            .child(div().size(px(hit)).flex_shrink_0())
+            .child(
+                ui::icon_button(
+                    "toggle-lyrics",
+                    "icons/mic-vocal.svg",
+                    16.0,
+                    hit,
+                    self.lyrics_open,
+                    cx,
+                )
+                .accessibility_label(if self.lyrics_open {
+                    "收起歌词"
+                } else {
+                    "展开歌词"
+                })
+                .tooltip("歌词")
+                .toggled(self.lyrics_open)
+                .disabled(self.current_track().is_none())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_lyrics(window, cx))),
+            )
             .into_any_element()
     }
 
@@ -3263,19 +3208,12 @@ impl MusicDemo {
             .enumerate()
             .map(|(index, speed)| {
                 let selected = (speed - current).abs() < 0.001;
-                Button::new(("playback-speed", index))
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(if selected {
-                                p.selection
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .foreground(if selected { p.accent } else { p.text })
-                            .hover(if selected { p.selection } else { p.hover })
-                            .active(p.pressed),
-                    )
-                    .when(selected, |chip| chip.bg(p.selection))
+                Control::new(("playback-speed", index), cx)
+                    .foreground(if selected { p.accent } else { p.text })
+                    .when(selected, |chip| {
+                        chip.bg(p.selection)
+                            .surface(gpui_kit::transparent_black(), p.pressed)
+                    })
                     .flex_1()
                     .min_w_0()
                     .px_0()
@@ -3322,13 +3260,7 @@ impl MusicDemo {
         .child(h_flex().gap(px(2.0)).children(speeds))
         .child(div().mx(px(6.0)).my(px(2.0)).h(px(1.0)).bg(p.separator))
         .child(
-            Button::new("stop-playback")
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .foreground(p.text)
-                        .hover(p.hover)
-                        .active(p.pressed),
-                )
+            Control::new("stop-playback", cx)
                 .w_full()
                 .h(px(30.0))
                 .px(px(6.0))
@@ -3349,16 +3281,17 @@ impl MusicDemo {
                     this.stop(window, cx);
                 })),
         )
-        .with_animation(
-            "player-menu-in",
-            Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-            |menu, progress| menu.opacity(progress).mt(px(6.0 * (1.0 - progress))),
-        )
         .into_any_element()
     }
 
     /// 专注阅读的歌词页：左侧封面与播放控制，右侧普通歌词；关闭不影响播放核心。
-    fn lyrics_stage(&self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn lyrics_stage(
+        &self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         let track = self.current_track();
         // 矮窗口先为曲目信息和实际播放控件留出空间，再决定封面尺寸。
@@ -3490,7 +3423,7 @@ impl MusicDemo {
                                     ),
                             )
                             .child(div().w(px(edge)).child(self.progress_line(cx)))
-                            .child(self.transport_controls(true, cx))
+                            .child(self.transport_controls(true, window, cx))
                             .child(
                                 h_flex()
                                     .gap(px(8.0))
@@ -3514,7 +3447,7 @@ impl MusicDemo {
                                             }),
                                         ),
                                     )
-                                    .child(self.more_control(32.0, cx)),
+                                    .child(self.more_control(32.0, window, cx)),
                             ),
                     )
                     .child(
@@ -3530,12 +3463,7 @@ impl MusicDemo {
                     ),
             )
             .child(div().h(px(40.0)).flex_shrink_0())
-            .with_animation(
-                "lyrics-in",
-                Animation::new(ui::PANEL_IN).with_easing(ease_out_quint()),
-                // 从听歌台所在的左侧展开，方向与空间关系一致。
-                |stage, progress| stage.opacity(progress).ml(px(-32.0 * (1.0 - progress))),
-            )
+            .stage_in("lyrics-in")
             .into_any_element()
     }
 }

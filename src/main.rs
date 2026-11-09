@@ -1,6 +1,7 @@
 mod artwork;
 mod artwork_disk;
 mod audio;
+mod control;
 mod domain;
 mod favorites;
 mod interface;
@@ -8,6 +9,7 @@ mod io_pool;
 mod library;
 mod library_state;
 mod lyrics;
+mod motion;
 mod perf;
 mod persistence;
 mod playback;
@@ -17,6 +19,7 @@ mod shortcuts;
 mod storage;
 mod ui;
 
+use control::Control;
 use domain::position_at_percent;
 use gpui_kit::component::{
     Disableable, Icon, IconName,
@@ -30,6 +33,7 @@ use gpui_kit::{prelude::*, *};
 use library::{AudioInput, OnlineSource, Track, format_time, import_files};
 use library_state::LibraryState;
 use lyrics::Lyrics;
+use motion::MotionExt;
 use playback::{AppServices, PlaybackCore, PlaybackState};
 use providers::{
     DiscoveryContent, DiscoveryPlaylist, PlaylistPage, Providers, QrLogin, QrStatus,
@@ -970,8 +974,10 @@ impl MusicDemo {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = ui::palette(cx);
+        let key = ("playlist-row", index);
         h_flex()
             .id(id)
+            .relative()
             .group("playlist-row")
             .h(px(60.0))
             .w_full()
@@ -979,8 +985,9 @@ impl MusicDemo {
             .gap(px(12.0))
             .rounded(px(8.0))
             .cursor_pointer()
-            .hover(move |row| row.bg(p.hover))
             .active(move |row| row.bg(p.pressed))
+            .on_hover(self.hover_listener(key, cx))
+            .child(self.veil(key, 8.0, p.hover, p.pressed))
             .child(
                 div()
                     .w(px(24.0))
@@ -2285,11 +2292,9 @@ impl MusicDemo {
             .duration
             .map(format_time)
             .unwrap_or_else(|| "—".into());
-        let fade = move |id: &'static str| (ElementId::from((id, index)), ui::hover_fade(hovered));
-        let reveal = |element: Button, id: &'static str, always: bool| {
-            let (key, spring) = fade(id);
-            element.with_spring(key, spring, move |element, hover| {
-                element.opacity(if always { 1.0 } else { hover.clamp(0.0, 1.0) })
+        let reveal = |element: Control, id: &'static str, always: bool| {
+            element.hover_motion((id, index), hovered, move |element, hover| {
+                element.opacity(if always { 1.0 } else { hover })
             })
         };
         let index_cell = if active {
@@ -2301,8 +2306,6 @@ impl MusicDemo {
                 .child(ui::glyph("icons/volume-2.svg", 14.0).text_color(p.accent))
                 .into_any_element()
         } else {
-            let (number_key, number_spring) = fade("track-number");
-            let (glyph_key, glyph_spring) = fade("track-glyph");
             div()
                 .relative()
                 .w(px(24.0))
@@ -2315,8 +2318,8 @@ impl MusicDemo {
                         .text_size(px(12.0))
                         .text_color(p.secondary)
                         .child((row + 1).to_string())
-                        .with_spring(number_key, number_spring, |number, hover| {
-                            number.opacity(1.0 - hover.clamp(0.0, 1.0))
+                        .hover_motion(("track-number", index), hovered, |number, hover| {
+                            number.opacity(1.0 - hover)
                         }),
                 )
                 .child(
@@ -2329,13 +2332,13 @@ impl MusicDemo {
                         .items_center()
                         .justify_center()
                         .child(ui::glyph("glyphs/play.svg", 13.0).text_color(p.text))
-                        .with_spring(glyph_key, glyph_spring, |glyph, hover| {
-                            glyph.opacity(hover.clamp(0.0, 1.0))
+                        .hover_motion(("track-glyph", index), hovered, |glyph, hover| {
+                            glyph.opacity(hover)
                         }),
                 )
                 .into_any_element()
         };
-        let (veil_key, veil_spring) = fade("track-veil");
+
         let row_view = h_flex()
             .id(key)
             .relative()
@@ -2350,10 +2353,10 @@ impl MusicDemo {
             .active(move |row| row.bg(p.pressed))
             .on_hover(self.hover_listener(key, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.play_track(index, window, cx)))
-            .child(div().absolute().inset_0().rounded(px(8.0)).with_spring(
-                veil_key,
-                veil_spring,
-                move |veil, hover| veil.bg(p.hover.opacity(hover.clamp(0.0, 1.0))),
+            .child(div().absolute().inset_0().rounded(px(8.0)).hover_motion(
+                ("track-veil", index),
+                hovered,
+                move |veil, hover| veil.bg(p.hover.opacity(p.hover.a * hover)),
             ))
             .child(index_cell)
             .child(self.cover(track.cover_url.as_deref(), track.color, 38.0, 6.0, cx))
@@ -2555,11 +2558,9 @@ impl MusicDemo {
                     .text_color(p.secondary)
                     .child(ui::glyph("glyphs/play.svg", 9.0).text_color(p.secondary))
                     .child(format_time(time))
-                    .with_spring(
-                        ("lyric-time", index),
-                        ui::hover_fade(hovered),
-                        |time, hover| time.opacity(hover.clamp(0.0, 1.0)),
-                    )
+                    .hover_motion(("lyric-time", index), hovered, |time, hover| {
+                        time.opacity(hover)
+                    })
             });
             row.id(key)
                 .test_support()
@@ -2572,10 +2573,10 @@ impl MusicDemo {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.seek_lyric(index, window, cx)),
                 )
-                .child(div().absolute().inset_0().rounded(px(10.0)).with_spring(
+                .child(div().absolute().inset_0().rounded(px(10.0)).hover_motion(
                     ("lyric-veil", index),
-                    ui::hover_fade(hovered),
-                    move |veil, hover| veil.bg(p.hover.opacity(hover.clamp(0.0, 1.0))),
+                    hovered,
+                    move |veil, hover| veil.bg(p.hover.opacity(p.hover.a * hover)),
                 ))
                 .children(target)
                 .child(
@@ -2585,15 +2586,9 @@ impl MusicDemo {
                         .font_weight(FontWeight::BOLD)
                         .line_clamp(2)
                         .child(line.text.clone())
-                        .with_spring(
-                            ("lyric-fade", index),
-                            ui::hover_fade(active),
-                            move |text, lit| {
-                                text.text_color(
-                                    p.text.opacity(rest + (1.0 - rest) * lit.clamp(0.0, 1.0)),
-                                )
-                            },
-                        ),
+                        .hover_motion(("lyric-fade", index), active, move |text, lit| {
+                            text.text_color(p.text.opacity(rest + (1.0 - rest) * lit))
+                        }),
                 )
                 .when(
                     self.lyrics_translation && !line.translation.is_empty(),
@@ -2733,13 +2728,7 @@ impl MusicDemo {
                                     &p,
                                     8.0,
                                 )
-                                .with_animation(
-                                    "follow-lyrics-in",
-                                    Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                                    |button, progress| {
-                                        button.opacity(progress).mb(px(-6.0 * (1.0 - progress)))
-                                    },
-                                ),
+                                .rise_in("follow-lyrics-in"),
                             ),
                     )
                 })
@@ -2751,7 +2740,7 @@ impl MusicDemo {
                 .px(px(10.0))
                 .text_size(px(12.0))
         };
-        let toggle = |button: Button, on: bool| {
+        let toggle = |button: Control, on: bool| {
             button.when(on, |button| {
                 button.bg(p.accent.opacity(0.16)).text_color(p.accent)
             })
@@ -2939,13 +2928,7 @@ impl MusicDemo {
                         })),
                 );
             }
-            actions
-                .with_animation(
-                    ("queue-actions", index),
-                    Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                    |actions, progress| actions.opacity(progress),
-                )
-                .into_any_element()
+            actions.fade_in(("queue-actions", index)).into_any_element()
         } else {
             div()
                 .flex_shrink_0()
@@ -2979,10 +2962,10 @@ impl MusicDemo {
                 )
                 .text_color(rgb(0xffffff)),
             )
-            .with_spring(
+            .hover_motion(
                 ("queue-cover-mark", index),
-                ui::hover_fade(hovered || active),
-                |mark, hover| mark.opacity(hover.clamp(0.0, 1.0)),
+                hovered || active,
+                |mark, hover| mark.opacity(hover),
             );
         div()
             .h(px(54.0))
@@ -3023,10 +3006,10 @@ impl MusicDemo {
                         this.acknowledge(result, window, cx);
                     }))
                     .when(!active, |row| {
-                        row.child(div().absolute().inset_0().rounded(px(10.0)).with_spring(
+                        row.child(div().absolute().inset_0().rounded(px(10.0)).hover_motion(
                             ("queue-veil", index),
-                            ui::hover_fade(hovered),
-                            move |veil, hover| veil.bg(p.hover.opacity(hover.clamp(0.0, 1.0))),
+                            hovered,
+                            move |veil, hover| veil.bg(p.hover.opacity(p.hover.a * hover)),
                         ))
                     })
                     .child(
@@ -3041,7 +3024,6 @@ impl MusicDemo {
                             .justify_center()
                             .rounded(px(6.0))
                             .cursor(CursorStyle::OpenHand)
-                            .hover(move |handle| handle.bg(p.hover))
                             .active(move |handle| handle.bg(p.pressed))
                             .on_drag(
                                 QueueDrag {

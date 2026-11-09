@@ -20,6 +20,7 @@ pub(crate) struct Favorites {
     collect_error: Option<String>,
     collect_pending: Option<String>,
     notice: Option<String>,
+    notice_text: String,
     notice_sequence: u64,
     // 用户在当前曲目上确认生效的最近一次喜欢切换（序号, 时刻）。只有刚生效的切换才播放红心动效，
     // 切歌、启动或从歌词页返回重新挂载听歌台时直接呈现状态。
@@ -255,6 +256,7 @@ impl MusicDemo {
 
     // 播放岛上方的一次性提示，4 秒后自动收起；不建立常驻计时。
     pub(crate) fn show_bar_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.favorites.notice_text = text.clone();
         self.favorites.notice = Some(text);
         self.favorites.notice_sequence += 1;
         let sequence = self.favorites.notice_sequence;
@@ -303,9 +305,9 @@ impl MusicDemo {
             false,
             liked.then_some(p.like),
             match (toggled, liked) {
-                (None, _) => ui::Swap::None,
-                (Some(glyph), true) => ui::Swap::Pop(glyph),
-                (Some(glyph), false) => ui::Swap::Fade(glyph),
+                (None, _) => motion::Swap::None,
+                (Some(glyph), true) => motion::Swap::Pop(glyph),
+                (Some(glyph), false) => motion::Swap::Fade(glyph),
             },
             cx,
         )
@@ -387,6 +389,7 @@ impl MusicDemo {
                         let busy = pending == Some(playlist.id.as_str());
                         h_flex()
                             .id(("collect-target", index))
+                            .relative()
                             .h(px(46.0))
                             .px(px(6.0))
                             .gap(px(10.0))
@@ -394,8 +397,14 @@ impl MusicDemo {
                             // 写入期间只保留等待中的一项高亮，其余不可再次提交。
                             .when(pending.is_none(), |row| {
                                 row.cursor_pointer()
-                                    .hover(move |row| row.bg(p.hover))
                                     .active(move |row| row.bg(p.pressed))
+                                    .on_hover(self.hover_listener(("collect-target", index), cx))
+                                    .child(self.veil(
+                                        ("collect-target", index),
+                                        8.0,
+                                        p.hover,
+                                        p.pressed,
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.collect_current(index, window, cx)
                                     }))
@@ -454,30 +463,23 @@ impl MusicDemo {
                 .child("收藏到网易歌单"),
         )
         .child(body)
-        .with_animation(
-            "collect-menu-in",
-            Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-            |menu, progress| menu.opacity(progress).mt(px(6.0 * (1.0 - progress))),
-        )
         .into_any_element()
     }
 
     /// 播放条上方的短暂回执：写入成功或失败都以真实结果为准。
-    pub(crate) fn bar_notice(&self, cx: &App) -> Option<AnyElement> {
-        let text = self.favorites.notice.clone()?;
+    pub(crate) fn bar_notice(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        let progress =
+            motion::menu_presence("bar-notice", self.favorites.notice.is_some(), window, cx)?;
+        // 退场时文字已清除，继续显示最后一条直到淡出结束。
+        let text = self.favorites.notice_text.clone();
         let p = ui::palette(cx);
         Some(
             ui::popover(div().px(px(14.0)).py(px(7.0)), &p)
                 .text_size(px(12.0))
                 .text_color(p.text)
                 .child(text)
-                .with_animation(
-                    "bar-notice-in",
-                    Animation::new(ui::MENU_IN).with_easing(ease_out_quint()),
-                    // 从下方 8px 轻升入位，与播放控制的空间关系一致。
-                    |notice, progress| notice.opacity(progress).mb(px(-8.0 * (1.0 - progress))),
-                )
                 .into_any_element(),
         )
+        .map(|notice| motion::notice_frame(notice, progress).into_any_element())
     }
 }

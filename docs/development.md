@@ -59,6 +59,8 @@
 | `src/providers/catalog.rs` | 网易/QQ 只读歌单、链接 ID 解析与分页游标 |
 | `src/providers/lyric.rs` | 两平台普通歌词请求和有限降级 |
 | `src/lyrics.rs` | 普通 LRC、翻译/音译对齐、当前句、QQ 文本解码、本地同名 LRC |
+| `src/motion.rs` | 全部动效的唯一入口：时长、曲线、弹簧参数与动画写法；源码扫描测试禁止动画代码出现在其他文件 |
+| `src/control.rs` | 统一按钮外壳 `Control`：状态层（悬停淡变、按下加深、禁用无反馈），方法名沿用组件库 `Button` |
 | `src/shortcuts.rs` | 快捷键绑定、macOS 菜单栏、空格与点击后的焦点归还、Esc 逐层返回、定位当前播放 |
 | `src/perf.rs` | 应用内性能浮层：应用级开关、每窗口帧耗时统计、本进程 CPU 与内存采样 |
 | `assets/` | 原创合成试听音频、静态氛围 SVG、平台品牌 SVG 及分别记录的资源来源 |
