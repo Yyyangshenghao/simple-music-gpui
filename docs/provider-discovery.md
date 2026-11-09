@@ -1,0 +1,49 @@
+# 平台推荐发现与适配边界
+
+记录日期：2026-10-30。维护者已在本次会话确认基本听歌可以闭环；该确认不自动覆盖所有平台、异常路径和性能。当前目标转为网易云的推荐内容，并为未来 QQ、酷狗、汽水等平台留下编译期适配边界。
+
+## 当前实现
+
+`src/providers/discovery.rs` 声明 `DiscoveryAdapter`、`DiscoverySurface` 与 `DiscoveryContent`；`Providers` 通过平台注册表提供发现入口和加载方法。界面读取适配器的入口描述，没有按“网易雷达/QQ雷达”写死按钮分支。当前仅注册网易适配器，QQ 的发现能力返回空列表；未注册酷狗/汽水，也没有伪造它们的账号或歌曲实体。
+
+| 网易入口 | 返回类型 | 处理方式 |
+|---|---|---|
+| 每日推荐 | 歌曲集合 `Tracks` | 展示曲目，复用播放全部、加入队列和单曲操作；没有虚构歌单 ID |
+| 私人雷达 | 平台歌单引用 `Playlist` | 引用网易动态歌单 3136952023，再用现有详情和整单分页读取器打开 |
+| 推荐歌单 | 歌单摘要集合 `Playlists` | 展示名称、创建者和数量，点击按该实体来源打开真实歌单 |
+
+推荐歌单摘要独立于“我的歌单”的创建/收藏类型，不通过 `subscribed=false` 冒充用户创建。曲目逐项映射，保留上游重复位置。当前日推上限 1000 首、推荐歌单上限 100 项，超限明确报错；未知格式、缺字段、拒绝响应不是合法空列表。
+
+三个入口当前均要求登录。请求发起前捕获平台与账号 epoch，适配器先核验同一凭据的账号资料，再请求个人内容；请求之间及返回后核对账号版本，界面还核对平台、请求序号。网络失败不自动清除登录，不读取或记录原始凭据。没有跨账号缓存，也不保存雷达的固定 ID 所对应的个人曲目副本。
+
+浏览推荐不会替换正在播放的队列；只有用户明确播放才使用现有播放流程。每日推荐/推荐列表可再次点击入口重新获取；旧平台或旧账号的回执不能覆盖新页面。
+
+## 后续新增平台
+
+1. 先补该平台的实际身份类型、账号会话和播放/存档边界，再注册其发现适配器。现有 `OnlineSource` 与会话数组仍只覆盖网易/QQ，本次没有声称整个播放器已可直接插入酷狗/汽水。
+2. 适配器自行声明入口 ID、标题与登录条件；平台可以有自己的入口名，不必实现“私人雷达”。未实现的能力不向界面暴露空壳。
+3. 将平台返回映射为歌曲集合、歌单引用或歌单集合，实体必须保留真实来源。后续若有电台流或游标分页，再扩展对应内容/游标契约；当前不伪装为已实现。
+4. 不将网易端点、Cookie 格式、雷达固定 ID 或更新频率放进通用界面/播放核心。没有动态插件加载、常驻服务或额外运行时。
+
+## 接口依据与限制
+
+核对了旧项目的只读行为与当前社区维护的一手模块实现；新 Rust 业务代码按接口语义编写，没有改写相邻旧项目。以下是社区实现，不能视为网易公开稳定的 API 合同：
+
+- [每日推荐模块](https://raw.githubusercontent.com/NeteaseCloudMusicApiEnhanced/api-enhanced/main/module/recommend_songs.js)：`/api/v3/discovery/recommend/songs`。
+- [账号推荐歌单模块](https://raw.githubusercontent.com/NeteaseCloudMusicApiEnhanced/api-enhanced/main/module/recommend_resource.js)：`/api/v1/discovery/recommend/resource`。
+- [歌单详情模块](https://raw.githubusercontent.com/NeteaseCloudMusicApiEnhanced/api-enhanced/main/module/playlist_detail.js)：`/api/v6/playlist/detail`，复用项目现有读取器。
+- [社区动态歌单清单](https://github.com/moeshin/netease-music-dynamic-playlist)：记录私人雷达 ID；没有找到网易官方对固定 ID 按账号个性化的稳定保证。因此个人化内容是否与官方客户端一致，必须由真实账号验收，不承诺每天固定 35 首。
+- [上游 MIT 许可证](https://raw.githubusercontent.com/NeteaseCloudMusicApiEnhanced/api-enhanced/main/LICENSE)；项目既有 EAPI 算法来源和本地许可不变，见 `licenses/NeteaseCloudMusicApi-MIT.txt`。
+
+上游日推/resource 模块使用 WEAPI；本项目复用现有 EAPI 传输。游客协议探测确认日推 EAPI 返回 30 首可映射曲目、resource 返回需要登录的状态；不能据此断言已验证真实账号的个人化日推/推荐歌单。
+
+## 本轮检查
+
+- `cargo fmt --check`：通过。
+- `DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test --locked`：91 通过、4 项显式联网测试默认忽略、0 失败。新增推荐映射、合法空/损坏结构、重复位置、登录失效不获取游客推荐、不支持平台、未知入口、账号版本前后隔离，以及界面游客引导/平台切换/迟到结果/不改队列回归。
+- `DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo clippy --locked --all-targets -- -D warnings`：通过；既有 `block 0.1.6` 未来 Rust 兼容提示仍在。
+- 显式 `cargo test --locked live_netease_discovery_guest -- --ignored --nocapture`：通过，仅固定公开端点、无真实凭据。最初用例假定游客必须被服务拒绝，实际日推返回 200/30 首；已据此纠正探测断言，并在适配器增加账号资料核验，不能把该游客结果标成个人推荐。
+- 接口研究由独立协作者完成；模块由另一协作者实现，界面与后续账号防退化由主代理完成。实现协作者一度因额度不可用，由主代理接管后续自查与边界回归；最终由另一独立协作者复核通过，未发现实质问题。复核提出的“内容请求期间切账号”用例已补并通过；成功打开雷达/推荐歌单的真实界面仍待账号验收。
+- 已生成更新的 macOS 开发应用；未替用户结束正在运行的实例。
+
+尚未用真实账号验收新增私人雷达/日推/推荐歌单，未对新增入口做原生截图与完整鼠标验证；不将维护者此前确认的基本播放闭环延伸为这些新功能已验收。

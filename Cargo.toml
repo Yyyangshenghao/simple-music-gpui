@@ -1,0 +1,39 @@
+[package]
+name = "simple-music-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "GPL-3.0-only"
+description = "Simple Music 的 Rust + GPUI 多音源播放器 Demo"
+publish = false
+
+[dependencies]
+gpui-kit = "=0.8.1"
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-flac", "symphonia-wav", "symphonia-isomp4", "symphonia-aac", "symphonia-vorbis", "symphonia-ogg", "symphonia-pcm"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "rustls", "json", "form", "query", "gzip", "system-proxy"] }
+serde_json = "=1.0.154"
+aes = "=0.8.4"
+base64 = "=0.22.1"
+md-5 = "=0.10.6"
+tempfile = "=3.27.0"
+qrcode = { version = "=0.14.1", default-features = false }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+
+# 与依赖树中已锁定的版本一致，仅用于性能浮层读取本进程 CPU 时间与内存。
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+# 与 reqwest 依赖树中的版本一致，仅用于钥匙串读写。
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "=3.7.0"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.8.1", features = ["test-support"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+lto = "thin"
+

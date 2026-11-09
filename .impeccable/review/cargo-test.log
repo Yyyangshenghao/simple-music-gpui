@@ -1,0 +1,106 @@
+    Finished `test` profile [unoptimized] target(s) in 0.17s
+warning: the following packages contain code that will be rejected by a future version of Rust: block v0.1.6
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/main.rs (target/debug/deps/simple_music_gpui-ee525dfc164597ab)
+
+running 97 tests
+test domain::tests::a_shorter_trial_resumes_from_zero_instead_of_skipping_at_eof ... ok
+test domain::tests::metadata_units_and_seek_values_have_different_zero_semantics ... ok
+test audio::tests::old_controls_cannot_mutate_a_replacement_session ... ok
+test library::tests::elapsed_time_formats_whole_seconds ... ok
+test audio::tests::cloned_handles_enqueue_revisions_in_order ... ok
+test audio::tests::broken_file_is_an_error_instead_of_false_playing_state ... ok
+test library::tests::folder_import_cancellation_and_missing_roots_preserve_existing_files ... ok
+test audio::tests::bundled_clips_decode_have_duration_and_non_silent_samples ... ok
+test library::tests::import_preserves_original_and_deduplicates_paths ... ok
+test library::tests::local_import_reads_available_duration_but_keeps_broken_files_visible ... ok
+test library::tests::search_combines_words_and_keeps_chinese ... ok
+test library::tests::folder_import_is_recursive_deterministic_and_deduplicates_roots ... ok
+test library::tests::folder_import_does_not_follow_nested_file_or_directory_symlinks ... ok
+test lyrics::tests::qq_legacy_plain_text_is_not_treated_as_base64 ... ok
+test lyrics::tests::qq_untimed_base64_lyrics_are_decoded_as_text ... ok
+test lyrics::tests::lyric_clock_keeps_milliseconds_and_handles_seeking_before_the_first_line ... ok
+test persistence::tests::progress_does_not_write_on_every_tick_but_structural_edits_do ... ok
+test playback::tests::application_services_survive_replacing_their_clients ... ok
+test playback::tests::a_failed_load_is_retried_when_play_is_pressed ... ok
+test playback::tests::eof_advances_without_a_window_and_does_not_advance_twice ... ok
+test playback::tests::eof_at_the_end_of_the_queue_stops_in_sequential_mode ... ok
+test audio::tests::a_draining_old_source_cannot_change_the_replacement_media_clock ... ok
+test library_state::tests::capacity_and_local_duplicates_preserve_the_existing_library ... ok
+test playback::tests::manual_skips_preserve_duplicate_positions_and_reject_old_controls ... ok
+test audio::tests::a_paused_player_can_seek_before_the_first_audible_sample ... ok
+test playback::tests::mute_restores_the_last_nonzero_volume ... ok
+test playback::tests::pause_after_a_control_error_does_not_reload_the_song ... ok
+test playback::tests::oversized_queue_batches_are_rejected_without_changing_playback ... ok
+test audio::tests::speed_changes_keep_media_time_and_paused_seek_uses_original_seconds ... ok
+test persistence::tests::changes_are_saved_again_after_a_pending_task_is_stopped_for_quit ... ok
+test playback::tests::queue_append_and_insert_preserve_positions_without_loading ... ok
+test playback::tests::queue_edits_follow_current_position_and_reject_stale_snapshots ... ok
+test playback::tests::queue_remove_current_uses_next_and_failed_commands_keep_queue ... ok
+test playback::tests::queue_reorder_across_current_and_remove_last_item ... ok
+test playback::tests::repeat_modes_restart_at_eof_and_ignore_the_old_receipt ... ok
+test playback::tests::repeat_modes_handle_empty_single_and_failed_queues ... ok
+test playback::tests::restored_queue_is_silent_until_play_and_resumes_the_selected_duplicate ... ok
+test playback::tests::shuffle_queue_edits_keep_position_mapping_and_next_insertion ... ok
+test playback::tests::shuffle_visits_each_position_and_previous_retraces_it ... ok
+test playback::tests::stop_cancels_loading_keeps_queue_and_rejects_old_controls ... ok
+test playback::tests::speed_is_global_preserves_session_and_rejects_invalid_values ... ok
+test providers::account::tests::account_lists_preserve_private_playlists_and_distinguish_qq_liked ... ok
+test playback::tests::shuffle_restores_order_silently_and_eof_advances_once ... ok
+test providers::catalog::tests::live_netease_playlist_smoke ... ignored, 显式公开平台联网检查，会缓冲最多一首音频，不连接扬声器
+test providers::catalog::tests::live_qq_playlist_smoke ... ignored, 显式公开平台联网检查，会缓冲最多一首音频，不连接扬声器
+test providers::account::tests::expired_or_missing_account_lists_are_not_empty_successes ... ok
+test providers::discovery::tests::live_netease_discovery_guest_protocol ... ignored, 显式公开协议检查，仅使用游客请求，不读取账号凭据
+test providers::catalog::tests::playlist_links_are_source_bound_and_qq_liked_is_not_a_numeric_dissid ... ok
+test providers::discovery::tests::changing_accounts_during_the_content_request_discards_the_result ... ok
+test providers::discovery::tests::capabilities_and_unknown_entries_do_not_fall_through_to_another_platform ... ok
+test providers::catalog::tests::share_text_and_shortlink_redirects_remain_source_bound ... ok
+test providers::discovery::tests::expired_credentials_cannot_turn_guest_recommendations_into_personal_content ... ok
+test providers::discovery::tests::radar_returns_a_platform_reference_for_the_existing_playlist_reader ... ok
+test providers::discovery::tests::daily_preserves_duplicate_positions_and_rejects_bad_or_oversized_responses ... ok
+test audio::tests::pause_at_eof_still_reports_ended_and_allows_a_fresh_play ... ok
+test providers::login::tests::live_netease_qr_key_and_waiting_status ... ignored, 访问网易云公开扫码接口
+test providers::discovery::tests::recommendation_playlists_are_typed_and_empty_is_distinct_from_invalid ... ok
+test providers::discovery::tests::requests_are_bound_to_the_original_account_before_and_after_io ... ok
+test providers::login::tests::stale_or_cancelled_login_is_discarded_and_new_cookie_clears_nickname ... ok
+test providers::login::tests::status_codes_map_and_authorization_requires_music_u ... ok
+test providers::tests::cookie_import_is_not_reported_as_verified_login ... ok
+test providers::tests::media_redirects_cannot_leave_the_source_cdn ... ok
+test providers::tests::numeric_ids_never_substitute_for_qq_mids_and_unknown_duration_stays_unknown ... ok
+test providers::tests::qq_identity_survives_metadata_updates ... ok
+test providers::tests::request_context_is_bound_before_a_background_job_starts ... ok
+test providers::login::tests::qr_matrix_is_square_with_finder_corner ... ok
+test providers::tests::source_mapping_preserves_id_and_duration_units ... ok
+test providers::tests::bad_download_does_not_hide_the_next_playable_candidate ... ok
+test providers::vault::tests::invalid_saved_data_is_rejected_without_logging_in ... ok
+test providers::vault::tests::only_clear_logged_out_responses_count_as_expired ... ok
+test providers::vault::tests::restore_is_discarded_when_the_account_changed_while_loading ... ok
+test providers::tests::cancelled_download_never_tries_another_candidate ... ok
+test providers::vault::tests::a_later_successful_write_clears_the_earlier_failure_but_keeps_notes_apart ... ok
+test providers::vault::tests::saved_login_restores_and_account_changes_remove_it ... ok
+test providers::vault::tests::saved_login_written_on_commit_order_follows_account_changes ... ok
+test storage::tests::blank_titles_and_sub_millisecond_durations_do_not_block_saving ... ok
+test storage::tests::mode_is_backward_compatible_but_rejects_unknown_or_invalid_values ... ok
+test storage::tests::muted_volume_roundtrips_and_legacy_volume_has_a_restore_level ... ok
+test providers::tests::unusable_candidates_distinguish_decode_and_network_failures ... ok
+test storage::tests::roundtrip_preserves_ids_unknown_time_duplicate_positions_and_missing_files ... ok
+test storage::tests::shuffle_order_roundtrips_and_rejects_invalid_permutations ... ok
+test storage::tests::speed_roundtrips_and_old_archives_default_to_normal_speed ... ok
+test ui::tests::application_assets_include_music_and_default_control_icons ... ok
+test storage::tests::malformed_fields_and_oversized_files_are_protected ... ok
+test storage::tests::failed_save_does_not_replace_primary_and_another_instance_cannot_write ... ok
+test storage::tests::unknown_schema_is_read_only_even_with_valid_backup ... ok
+test ui_tests::discovery_capabilities_auth_and_late_results_preserve_playback ... ok
+test persistence::tests::quit_commits_the_latest_change_and_keeps_the_previous_backup ... ok
+test storage::tests::atomic_save_keeps_previous_good_backup_and_ignores_older_jobs ... ok
+test storage::tests::corrupt_main_recovers_backup_preserves_damage_and_repairs_without_losing_backup ... ok
+test ui_tests::full_playlist_pages_keep_order_duplicates_and_default_lyrics ... ok
+test ui_tests::compact_playlist_keeps_lyrics_visible_and_account_keeps_queue_accessible ... ok
+test ui_tests::removing_a_local_record_keeps_the_file_and_queue ... ok
+test ui_tests::navigation_and_chinese_search_through_real_controls ... ok
+test ui_tests::queue_drag_reorders_without_reloading_and_outside_drop_cancels ... ok
+test ui_tests::queue_and_mute_actions_through_real_controls ... ok
+test library::tests::folder_import_stops_before_exceeding_the_audio_limit ... ok
+
+test result: ok. 93 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 1.09s
+
