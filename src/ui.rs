@@ -463,6 +463,46 @@ pub fn icon_button(
     icon_button_with(id, icon, icon_size, hit, active, None, Swap::None, cx)
 }
 
+/// 叠在歌词沉浸背景上的图标按钮：不随浅色外观变暗，始终使用白色图形与白色状态层。
+pub fn immersive_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<SharedString>,
+    icon_size: f32,
+    hit: f32,
+    active: bool,
+    cx: &App,
+) -> Control {
+    let p = lyrics_palette(palette(cx));
+    let (rest, hover) = if active {
+        (p.text, p.text)
+    } else {
+        (p.secondary, p.text)
+    };
+    Control::new(id, cx)
+        .surface(p.hover, p.pressed)
+        .group("icon-button")
+        .when(active, |button| button.bg(p.selection))
+        .p_0()
+        .size(px(hit))
+        .rounded(px(hit / 2.0))
+        .child(
+            glyph(icon, icon_size)
+                .text_color(rest)
+                .group_hover("icon-button", move |glyph| glyph.text_color(hover)),
+        )
+}
+
+/// 歌词页语义色：背景是压暗的模糊封面，深浅外观都用浅色文字；保留减少透明度与增强对比度。
+pub fn lyrics_palette(p: Palette) -> Palette {
+    let mut lyrics = Palette::new(true, p.solid, p.contrast);
+    lyrics.text = c(0xffffffff);
+    lyrics.secondary = c(if p.contrast { 0xffffffd9 } else { 0xffffffa6 });
+    lyrics.hover = c(0xffffff14);
+    lyrics.pressed = c(0xffffff24);
+    lyrics.selection = c(0xffffff26);
+    lyrics
+}
+
 /// 带固定图标色的图标按钮，例如已喜欢的红心；`tint` 为空时与普通图标按钮一致。
 pub fn tinted_icon_button(
     id: impl Into<ElementId>,

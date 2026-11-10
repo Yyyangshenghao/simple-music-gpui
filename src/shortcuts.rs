@@ -26,6 +26,7 @@ actions!(
 /// 输入框内的编辑键（⌘← 回行首、Esc 清空等）优先。输入框没有处理的组合键（如 ⌘L）仍会
 /// 经菜单的按键等价物触发，它们不改文字。
 const NOT_EDITING: Option<&str> = Some("!Input");
+pub(crate) const LYRICS_REVEAL_CONTEXT: &str = "LyricsReveal";
 const VOLUME_STEP: f32 = 0.05;
 
 /// macOS 用 ⌘，其他平台用 Ctrl。
@@ -50,6 +51,9 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(primary!("["), NavigateBack, NOT_EDITING),
         KeyBinding::new(primary!("]"), NavigateForward, NOT_EDITING),
         KeyBinding::new("escape", Dismiss, NOT_EDITING),
+        // 歌词过渡期间同时绘制两个页面，暂缓 Tab 遍历以免焦点进入过渡图层。
+        KeyBinding::new("tab", NoAction {}, Some(LYRICS_REVEAL_CONTEXT)),
+        KeyBinding::new("shift-tab", NoAction {}, Some(LYRICS_REVEAL_CONTEXT)),
     ]);
     // 窗口内的处理在视图上，并且会拦下动作；这里只接没有窗口（或窗口不在前台）时的菜单命令。
     cx.on_action(|_: &PlayPause, cx| report(transport::Command::Toggle, cx));
@@ -200,7 +204,7 @@ impl MusicDemo {
             self.close_collect();
         } else if self.library_sort_open {
             self.library_sort_open = false;
-        } else if self.lyrics_settings_open {
+        } else if self.lyrics_open && self.lyrics_settings_open {
             self.lyrics_settings_open = false;
         } else if self.lyrics_open {
             self.toggle_lyrics(window, cx);

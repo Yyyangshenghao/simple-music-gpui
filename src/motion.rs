@@ -11,12 +11,24 @@ use gpui_kit::component::Sizable;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::{prelude::*, *};
 use std::f32::consts::PI;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 菜单、小浮层、页面内容的进场。
 const MENU: Duration = Duration::from_millis(160);
-/// 面板、歌词页、队列展开。
+/// 面板、队列展开。
 const PANEL: Duration = Duration::from_millis(220);
+/// 从听歌台分界线向右揭开歌词页。
+const LYRICS_REVEAL: Duration = Duration::from_millis(260);
+/// 歌词页沿原路收回，略快于展开。
+const LYRICS_RETRACT: Duration = Duration::from_millis(200);
+/// 歌词切句错峰弹簧（与原版 Simple Music `lyric-follow` 一致）：逐行延迟、上限与时长。
+const LYRIC_FOLLOW_STEP: f32 = 34.0;
+const LYRIC_FOLLOW_MAX_DELAY: f32 = 300.0;
+const LYRIC_FOLLOW_DURATION: f32 = 720.0;
+/// 跳转、拖动进度或远距离定位时的平滑滚动，不做错峰。
+const LYRIC_SCROLL_DURATION: f32 = 420.0;
+/// 与上一次切句间隔太短（拖动进度时的连续跳变）不用弹簧，避免原地抖动。
+const LYRIC_NATURAL_GAP: Duration = Duration::from_millis(250);
 /// 退场比进场更短，关闭不拖泥带水。
 const EXIT: Duration = Duration::from_millis(120);
 /// 播放/暂停等图标替换。
@@ -123,14 +135,40 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
     }
 }
 
+pub(crate) fn lyrics_reveal_progress(open: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let duration = if !window.is_visible() {
+        Duration::ZERO
+    } else if open {
+        LYRICS_REVEAL
+    } else {
+        LYRICS_RETRACT
+    };
+    transition(
+        "lyrics-reveal",
+        if open { 1.0 } else { 0.0 },
+        Transition::new(duration).ease(ease_in_out),
+        window,
+        cx,
+    )
+}
+
 /// 从左边缘揭开歌词。内层保持最终宽度，过渡只改变可见范围。
-pub(crate) fn reveal_lyrics(content: impl IntoElement, width: Pixels) -> impl IntoElement {
+pub(crate) fn reveal_lyrics(
+    content: impl IntoElement,
+    width: Pixels,
+    progress: f32,
+    p: &crate::ui::Palette,
+) -> impl IntoElement {
     div()
+        .id("lyrics-reveal-mask")
+        .test_support()
         .absolute()
         .top_0()
         .left_0()
+        .w(width * progress)
         .h_full()
         .overflow_hidden()
+        .bg(p.content)
         .child(
             div()
                 .absolute()
@@ -140,11 +178,199 @@ pub(crate) fn reveal_lyrics(content: impl IntoElement, width: Pixels) -> impl In
                 .h_full()
                 .child(content),
         )
-        .with_animation(
-            "lyrics-reveal",
-            Animation::new(PANEL).with_easing(ease_out_quint()),
-            move |mask, progress| mask.w(width * progress),
-        )
+        .when(progress < 1.0, |mask| {
+            mask.child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(1.0))
+                    .bg(p.separator),
+            )
+        })
+}
+
+/// 歌词跟随滚动。列表偏移由这里逐帧给出，行只叠加相对列表的滞后量：
+/// 自然推进到下一句时，已唱过的行与列表同步，当前句及以下逐行延后（原版的错峰弹簧，
+/// 轻微过冲落位）；跳转、拖动进度、远距离定位或减少动态时整体平滑滚动或直接到位。
+/// 偏移是真实滚动位置，虚拟列表只绘制视口内的行也不会出现行突然消失。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LyricFollow {
+    current: Option<FollowRun>,
+    /// 上一次错峰还没落位的残余滞后，叠加到新一次上，连续切句不跳帧。
+    previous: Option<FollowRun>,
+    pending: Option<FollowRequest>,
+    last_index: Option<usize>,
+    last_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct FollowRequest {
+    from: f32,
+    to: f32,
+    anchor: usize,
+    viewport: f32,
+    /// 按当前句停留时长压缩动画，短句也能在下一句之前落位。
+    scale: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FollowRun {
+    from: f32,
+    to: f32,
+    anchor: usize,
+    start: Instant,
+    duration: f32,
+    scale: f32,
+    wave: bool,
+}
+
+impl FollowRun {
+    fn elapsed(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.start).as_secs_f32() * 1000.0
+    }
+
+    fn eased(&self, now: Instant, delay: f32) -> f32 {
+        let t = ((self.elapsed(now) - delay) / self.duration).clamp(0.0, 1.0);
+        if self.wave {
+            lyric_spring(t)
+        } else {
+            1.0 - (1.0 - t).powi(3)
+        }
+    }
+
+    fn delay(&self, index: usize) -> f32 {
+        let order = (index + 1).saturating_sub(self.anchor) as f32;
+        (order * LYRIC_FOLLOW_STEP).min(LYRIC_FOLLOW_MAX_DELAY) * self.scale
+    }
+
+    fn offset(&self, now: Instant) -> f32 {
+        self.from + (self.to - self.from) * self.eased(now, 0.0)
+    }
+
+    /// 行相对列表的位移：列表已走到 E(t)，该行只走到 E(t - delay)。
+    fn lag(&self, index: usize, now: Instant) -> f32 {
+        if !self.wave {
+            return 0.0;
+        }
+        let delay = self.delay(index);
+        (self.to - self.from) * (self.eased(now, delay) - self.eased(now, 0.0))
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        let tail = if self.wave {
+            LYRIC_FOLLOW_MAX_DELAY * self.scale
+        } else {
+            0.0
+        };
+        self.elapsed(now) < self.duration + tail
+    }
+}
+
+impl LyricFollow {
+    /// 记录一次切句；真正的起点在下一帧绘制时确定，与界面时钟一致。
+    pub(crate) fn request(&mut self, from: f32, to: f32, anchor: usize, viewport: f32, dwell: f32) {
+        self.pending = Some(FollowRequest {
+            from,
+            to,
+            anchor,
+            viewport,
+            scale: (dwell / 0.9).clamp(0.45, 1.0),
+        });
+    }
+
+    /// 用户手动滚动或换歌：停止驱动偏移，保留滚动位置。
+    pub(crate) fn cancel(&mut self) {
+        self.current = None;
+        self.previous = None;
+        self.pending = None;
+    }
+
+    /// 每帧调用：返回需要设置的列表偏移，以及是否还要继续请求下一帧。
+    pub(crate) fn sample(&mut self, now: Instant, cx: &App) -> (Option<f32>, bool) {
+        if let Some(request) = self.pending.take() {
+            // 正在滚动时从当前位置接着走，残余的行滞后交给 previous 自然衰减。
+            let from = self
+                .current
+                .filter(|run| run.running(now))
+                .map_or(request.from, |run| run.offset(now));
+            let natural = self
+                .last_index
+                .is_some_and(|last| last + 1 == request.anchor)
+                && self
+                    .last_at
+                    .is_some_and(|at| now.saturating_duration_since(at) > LYRIC_NATURAL_GAP);
+            let distance = (request.to - from).abs();
+            self.last_index = Some(request.anchor);
+            self.last_at = Some(now);
+            self.previous = self.current.filter(|run| run.wave && run.running(now));
+            if cx.reduce_motion() || distance < 1.0 {
+                self.current = None;
+                self.previous = None;
+                return (Some(request.to), false);
+            }
+            let wave = natural && distance <= request.viewport;
+            self.current = Some(FollowRun {
+                from,
+                to: request.to,
+                anchor: request.anchor,
+                start: now,
+                duration: if wave {
+                    LYRIC_FOLLOW_DURATION * request.scale
+                } else {
+                    LYRIC_SCROLL_DURATION
+                },
+                scale: request.scale,
+                wave,
+            });
+        }
+        if self.previous.is_some_and(|run| !run.running(now)) {
+            self.previous = None;
+        }
+        let Some(run) = self.current else {
+            return (None, false);
+        };
+        if run.running(now) {
+            (Some(run.offset(now)), true)
+        } else {
+            self.current = None;
+            self.previous = None;
+            (Some(run.to), false)
+        }
+    }
+
+    /// 某一行相对列表的绘制位移（像素），只在错峰弹簧进行中非零。
+    pub(crate) fn lag(&self, index: usize, now: Instant) -> f32 {
+        [self.current, self.previous]
+            .into_iter()
+            .flatten()
+            .map(|run| run.lag(index, now))
+            .sum()
+    }
+}
+
+/// 原版的 `cubic-bezier(0.32, 1.26, 0.58, 1)`：轻微过冲后回落。
+fn lyric_spring(t: f32) -> f32 {
+    cubic_bezier(0.32, 1.26, 0.58, 1.0, t)
+}
+
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    let curve = |a: f32, b: f32, t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    };
+    // 二分求解 x(t) = x，曲线 x 单调，二十次足够亚像素精度。
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0;
+        if curve(x1, x2, mid) < x {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    curve(y1, y2, (low + high) / 2.0)
 }
 
 impl<E: IntoElement + Styled + Sized + 'static> MotionExt for E {}
@@ -481,6 +707,33 @@ mod tests {
     }
 
     /// 动画 API 只允许出现在本文件：新增效果先在这里加一个有名字的方法。
+    #[test]
+    fn lyric_follow_waves_down_and_lands_without_residue() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let run = super::FollowRun {
+            from: 0.0,
+            to: -100.0,
+            anchor: 10,
+            start,
+            duration: super::LYRIC_FOLLOW_DURATION,
+            scale: 1.0,
+            wave: true,
+        };
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // 已唱过的行与列表同步，当前句及以下逐行滞后（向下跟随时行在列表位置下方）。
+        assert_eq!(run.lag(5, at(200)), 0.0);
+        assert!(run.lag(10, at(200)) > 0.0);
+        assert!(run.lag(14, at(200)) > run.lag(10, at(200)));
+        // 曲线轻微过冲，结束时全部归零。
+        assert!((0..=720).any(|ms| super::lyric_spring(ms as f32 / 720.0) > 1.0));
+        assert!((super::lyric_spring(1.0) - 1.0).abs() < 1e-3);
+        assert!(run.running(at(900)));
+        assert!(!run.running(at(1100)));
+        assert!(run.lag(14, at(1100)).abs() < 1e-3);
+        assert!((run.offset(at(1100)) + 100.0).abs() < 1e-3);
+    }
+
     #[test]
     fn animation_code_stays_in_this_module() {
         const BANNED: [&str; 10] = [

@@ -27,6 +27,8 @@ pub enum ArtworkSize {
     Small,
     Medium,
     Large,
+    /// 歌词页背景：缩成小图后高斯模糊，拉伸铺满时由纹理插值补足平滑度。
+    Backdrop,
 }
 
 impl ArtworkSize {
@@ -45,9 +47,21 @@ impl ArtworkSize {
             Self::Small => 128,
             Self::Medium => 320,
             Self::Large => 512,
+            Self::Backdrop => BACKDROP_SIDE,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Backdrop => "blur",
+            _ => "",
         }
     }
 }
+
+/// 模糊背景的输出边长与模糊半径：尺寸小、只在换歌时算一次，显示时零额外帧。
+const BACKDROP_SIDE: u32 = 96;
+const BACKDROP_SIGMA: f32 = 7.0;
 
 struct Entry {
     state: State,
@@ -103,7 +117,7 @@ impl ArtworkCache {
     ) -> Option<Arc<RenderImage>> {
         let url = artwork_url(raw)?;
         let side = size.side();
-        let key = format!("{side}:{url}");
+        let key = format!("{side}{}:{url}", size.key());
         if let Some(Entry {
             state: State::Ready(cached),
             touched,
@@ -116,7 +130,7 @@ impl ArtworkCache {
         if !self.begin_request(&key, cx) {
             return None;
         }
-        let task = crate::io_pool::run(move || load(DiskCache::global(), url, side));
+        let task = crate::io_pool::run(move || load(DiskCache::global(), url, size));
         cx.spawn(async move |cache, cx| {
             let result = task.await;
             cache
@@ -272,17 +286,17 @@ fn artwork_url(raw: &str) -> Option<Url> {
 }
 
 // 先读磁盘原图；缺失或已损坏时联网，解码成功后才写回磁盘，坏图不会进入缓存。
-fn load(disk: Option<&DiskCache>, url: Url, side: u32) -> Result<CachedImage, ()> {
+fn load(disk: Option<&DiskCache>, url: Url, size: ArtworkSize) -> Result<CachedImage, ()> {
     if let Some(disk) = disk
         && let Some(bytes) = disk.read(url.as_str())
     {
-        if let Ok(cached) = prepare_image(&bytes, side) {
+        if let Ok(cached) = prepare_sized(&bytes, size) {
             return Ok(cached);
         }
         disk.remove(url.as_str());
     }
     let bytes = download(url.clone())?;
-    let cached = prepare_image(&bytes, side)?;
+    let cached = prepare_sized(&bytes, size)?;
     if let Some(disk) = disk {
         disk.store(url.as_str(), &bytes);
     }
@@ -351,8 +365,52 @@ fn download(url: Url) -> Result<Vec<u8>, ()> {
     read_limited(response)
 }
 
+fn prepare_sized(bytes: &[u8], size: ArtworkSize) -> Result<CachedImage, ()> {
+    match size {
+        ArtworkSize::Backdrop => prepare_backdrop(bytes),
+        _ => prepare_image(bytes, size.side()),
+    }
+}
+
+/// 歌词背景：先按小档解码，再缩到固定边长并做高斯模糊，略提饱和度让颜色更通透。
+fn prepare_backdrop(bytes: &[u8]) -> Result<CachedImage, ()> {
+    let decoded = decode_rgba(bytes, ArtworkSize::Small.side())?;
+    let small = image::imageops::resize(
+        &decoded,
+        BACKDROP_SIDE,
+        BACKDROP_SIDE,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut pixels = image::imageops::blur(&small, BACKDROP_SIGMA);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let [r, g, b, _] = pixel.map(f32::from);
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        let boost = |c: f32| (luma + (c - luma) * 1.35).clamp(0.0, 255.0) as u8;
+        // GPUI 图集按 BGRA 上传。
+        (pixel[0], pixel[1], pixel[2]) = (boost(b), boost(g), boost(r));
+    }
+    let decoded_bytes = pixels.len();
+    Ok(CachedImage {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+        decoded_bytes,
+    })
+}
+
 // 只在 load 的后台任务内调用：按头部尺寸先行校验，再解码为 BGRA，大封面缩到档位边长。
 fn prepare_image(bytes: &[u8], side: u32) -> Result<CachedImage, ()> {
+    let mut pixels = decode_rgba(bytes, side)?;
+    // GPUI 图集按 BGRA 上传。
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let decoded_bytes = pixels.len();
+    Ok(CachedImage {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+        decoded_bytes,
+    })
+}
+
+fn decode_rgba(bytes: &[u8], side: u32) -> Result<image::RgbaImage, ()> {
     use image::ImageDecoder as _;
 
     if bytes.len() > MAX_IMAGE_BYTES {
@@ -377,16 +435,7 @@ fn prepare_image(bytes: &[u8], side: u32) -> Result<CachedImage, ()> {
     if decoded.width() > side || decoded.height() > side {
         decoded = decoded.thumbnail(side, side);
     }
-    let mut pixels = decoded.into_rgba8();
-    // GPUI 图集按 BGRA 上传。
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let decoded_bytes = pixels.len();
-    Ok(CachedImage {
-        image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
-        decoded_bytes,
-    })
+    Ok(decoded.into_rgba8())
 }
 
 pub(crate) fn read_limited(reader: impl Read) -> Result<Vec<u8>, ()> {
@@ -862,6 +911,27 @@ mod tests {
         let size = prepared.image.size(0);
         assert_eq!((size.width.0, size.height.0), (16, 8));
         assert_eq!(prepared.decoded_bytes, 16 * 8 * 4);
+    }
+
+    #[test]
+    fn backdrop_is_small_blurred_and_cached_apart_from_cover_sizes() {
+        let prepared = prepare_sized(&encoded_png(1024, 512), ArtworkSize::Backdrop).unwrap();
+        let size = prepared.image.size(0);
+        assert_eq!(
+            (size.width.0, size.height.0),
+            (BACKDROP_SIDE as i32, BACKDROP_SIDE as i32)
+        );
+        assert_eq!(
+            prepared.decoded_bytes,
+            (BACKDROP_SIDE * BACKDROP_SIDE * 4) as usize
+        );
+        // 纯色图模糊后颜色不变，饱和度提升让蓝色更蓝，并已换成 BGRA。
+        let [b, g, r, a] = prepared.image.as_bytes(0).unwrap()[..4] else {
+            unreachable!()
+        };
+        assert_eq!(a, 255);
+        assert!(b > 160 && r < 24 && g < 90, "{b} {g} {r}");
+        assert_ne!(ArtworkSize::Backdrop.key(), ArtworkSize::Small.key());
     }
 
     #[gpui_kit::test]

@@ -528,7 +528,6 @@ impl MusicDemo {
     pub(crate) fn close_lyrics(&mut self, cx: &mut Context<Self>) {
         if self.lyrics_open {
             self.lyrics_open = false;
-            self.lyrics_settings_open = false;
             self.lyrics_sequence += 1;
             cx.notify();
         }
@@ -1734,7 +1733,11 @@ impl MusicDemo {
     /// 本地音乐排序：下拉按钮，选项浮层锚定在按钮下方；Esc 或外部点击关闭。
     fn library_sort(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let menu = motion::menu_presence("library-sort-menu", self.library_sort_open, window, cx);
+        let menu = if self.lyrics_open {
+            None
+        } else {
+            motion::menu_presence("library-sort-menu", self.library_sort_open, window, cx)
+        };
         div()
             .id("library-sort-control")
             .relative()
@@ -3228,7 +3231,7 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    pub(crate) fn shell(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -3239,6 +3242,15 @@ impl MusicDemo {
             && !self.account_open
             && self.selected_source().is_some();
         let gutter = content_gutter(main_width);
+        let lyrics_reveal = motion::lyrics_reveal_progress(self.lyrics_open, window, cx);
+        let closing_lyrics = !self.lyrics_open && lyrics_reveal > 0.0;
+        if !self.lyrics_open && !closing_lyrics {
+            self.lyrics_settings_open = false;
+        }
+        let revealing_lyrics = self.lyrics_open && lyrics_reveal < 1.0;
+        if self.lyrics_open || closing_lyrics {
+            self.drive_lyrics_follow(window, cx);
+        }
         let notice = self.bar_notice(window, cx).map(|notice| {
             h_flex()
                 .absolute()
@@ -3255,12 +3267,7 @@ impl MusicDemo {
             .h_full()
             .relative()
             .bg(p.content);
-        let main = if self.lyrics_open {
-            main.child(motion::reveal_lyrics(
-                self.lyrics_view(gutter, cx),
-                px(main_width),
-            ))
-        } else {
+        let main = main.when(!self.lyrics_open || revealing_lyrics, |main| {
             let page_key = format!(
                 "page-{:?}-{}-{}",
                 self.page as u8, self.filter as u8, home as u8
@@ -3289,12 +3296,31 @@ impl MusicDemo {
                     )
                     .page_in(ElementId::Name(page_key.into())),
             )
-        };
+        });
+        let main = main
+            // 展开时挡住后方页面，收回时挡住正在退出的歌词控件。
+            .when(revealing_lyrics, |main| {
+                main.child(div().absolute().inset_0().occlude())
+            })
+            .when(self.lyrics_open || closing_lyrics, |main| {
+                main.child(motion::reveal_lyrics(
+                    self.lyrics_view(gutter, cx),
+                    px(main_width),
+                    lyrics_reveal,
+                    &p,
+                ))
+            })
+            .when(closing_lyrics, |main| {
+                main.child(div().absolute().inset_0().occlude())
+            });
         let root = h_flex()
             .size_full()
             .relative()
             .text_color(p.text)
             .font_family(".AppleSystemUIFont")
+            .when(revealing_lyrics || closing_lyrics, |root| {
+                root.key_context(shortcuts::LYRICS_REVEAL_CONTEXT)
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.open_search_page(window, cx);
@@ -3529,40 +3555,46 @@ impl MusicDemo {
         .into_any_element()
     }
 
-    /// 歌词占满右栏，顶部使用歌词设置和收起按钮。
+    /// 歌词占满右栏：背景为当前封面的模糊放大，顶部只保留歌词设置和收起按钮。
     fn lyrics_view(&self, gutter: f32, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
+        let button = |id: &'static str, icon: &'static str, size: f32, on: bool, cx: &App| {
+            ui::immersive_icon_button(id, icon, size, 34.0, on, cx)
+        };
         v_flex()
             .id("lyrics-view")
             .test_support()
+            .relative()
             .size_full()
             .min_h_0()
-            .px(px(gutter))
-            .pt(px(12.0))
-            .pb(px(20.0))
-            .items_center()
+            .overflow_hidden()
+            .child(self.lyrics_backdrop(cx))
             .child(
                 v_flex()
-                    .w_full()
-                    .max_w(px(880.0))
-                    .flex_1()
+                    .relative()
+                    .size_full()
                     .min_h_0()
-                    .gap(px(12.0))
+                    .px(px(gutter))
+                    .pt(px(12.0))
+                    .pb(px(20.0))
+                    .items_center()
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .flex_shrink_0()
-                            .justify_between()
-                            .child(page_title("歌词", None, &p))
+                            .max_w(px(880.0))
+                            .flex_1()
+                            .min_h_0()
+                            .gap(px(12.0))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .justify_end()
                                     .gap(px(6.0))
                                     .child(
-                                        ui::icon_button(
+                                        button(
                                             "lyrics-settings",
                                             "icons/settings-2.svg",
                                             16.0,
-                                            34.0,
                                             self.lyrics_settings_open,
                                             cx,
                                         )
@@ -3578,11 +3610,10 @@ impl MusicDemo {
                                         ),
                                     )
                                     .child(
-                                        ui::icon_button(
+                                        button(
                                             "hide-lyrics",
                                             "icons/chevron-down.svg",
                                             18.0,
-                                            34.0,
                                             false,
                                             cx,
                                         )
@@ -3594,10 +3625,56 @@ impl MusicDemo {
                                             }),
                                         ),
                                     ),
-                            ),
-                    )
-                    .child(self.lyrics_panel(cx)),
+                            )
+                            .child(self.lyrics_panel(cx)),
+                    ),
             )
+            .into_any_element()
+    }
+
+    /// 歌词背景：曲目色压暗作底，封面模糊图换歌时淡入，再叠上下加深的遮罩保证白字可读。
+    /// 减少透明度时只保留实色底，不加载模糊图。
+    fn lyrics_backdrop(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
+        let track = self.current_track();
+        let tint = Hsla::from(rgb(track.map_or(0x3a3a3c, |track| track.color)));
+        let base = Hsla {
+            s: tint.s.min(0.45),
+            l: 0.16,
+            a: 1.0,
+            ..tint
+        };
+        let url = track.and_then(|track| track.cover_url.clone());
+        let image = url.as_deref().filter(|_| !p.solid).and_then(|url| {
+            self.artwork
+                .update(cx, |cache, cx| cache.get(url, ArtworkSize::Backdrop, cx))
+        });
+        let black: Hsla = rgb(0x000000).into();
+        let (top, bottom) = if p.contrast {
+            (0.50, 0.66)
+        } else {
+            (0.30, 0.48)
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .bg(base)
+            .when_some(image, |layer, image| {
+                layer.child(
+                    div()
+                        .absolute()
+                        .inset(px(-48.0))
+                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .panel_in(ElementId::Name(
+                            format!("lyrics-backdrop-{}", url.unwrap_or_default()).into(),
+                        )),
+                )
+            })
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.0,
+                linear_color_stop(black.opacity(top), 0.0),
+                linear_color_stop(black.opacity(bottom), 1.0),
+            )))
             .into_any_element()
     }
 }

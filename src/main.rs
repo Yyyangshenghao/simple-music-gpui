@@ -255,6 +255,9 @@ enum QueueAction {
     Clear,
 }
 
+/// 当前句在歌词视口中的位置（自顶部起的比例），略偏上便于预读下一句。
+const LYRICS_ANCHOR: f32 = 0.42;
+
 struct MusicDemo {
     page: Page,
     home: bool,
@@ -309,6 +312,9 @@ struct MusicDemo {
     lyrics_scroll: UniformListScrollHandle,
     /// 用户手动滚动歌词后暂停自动跟随，直到点“回到当前句”、点击某句或换歌。
     lyrics_browsing: bool,
+    /// 自动跟随的滚动动画；`lyrics_frame` 为本帧时钟，供各行计算错峰滞后。
+    lyrics_follow: motion::LyricFollow,
+    lyrics_frame: Option<std::time::Instant>,
     queue_open: bool,
     queue_scroll: UniformListScrollHandle,
     /// 曲目列表共用的滚动句柄，用于定位到当前播放。
@@ -570,6 +576,8 @@ impl MusicDemo {
             lyrics_offset_ms: 0,
             lyrics_scroll: UniformListScrollHandle::new(),
             lyrics_browsing: false,
+            lyrics_follow: motion::LyricFollow::default(),
+            lyrics_frame: None,
             queue_open: false,
             queue_scroll: UniformListScrollHandle::new(),
             tracks_scroll: UniformListScrollHandle::new(),
@@ -1553,6 +1561,7 @@ impl MusicDemo {
         self.lyrics_offset_ms = 0;
         self.lyrics_scroll = UniformListScrollHandle::new();
         self.lyrics_browsing = false;
+        self.lyrics_follow.cancel();
         // 旧请求仍占用唯一歌词任务；结束后才为最新播放会话重发。
     }
 
@@ -1660,13 +1669,75 @@ impl MusicDemo {
         cx.notify();
     }
 
-    fn scroll_lyrics_to_current(&self) {
-        if let Some(index) = self.lyrics_current {
-            self.lyrics_scroll
-                .scroll_to_item_strict(index, ScrollStrategy::Center);
-        } else if !self.lyrics.lines.is_empty() {
-            self.lyrics_scroll
-                .scroll_to_item_strict(0, ScrollStrategy::Top);
+    /// 当前句停在视口偏上处。已知上次布局时直接设置偏移并记录位移，
+    /// 由各行错峰滑回；首次打开还没有布局时交给列表按居中定位。
+    fn scroll_lyrics_to_current(&mut self) {
+        let index = match self.lyrics_current {
+            Some(index) => index,
+            None if !self.lyrics.lines.is_empty() => 0,
+            None => return,
+        };
+        let count = if self.lyrics.lines.is_empty() {
+            self.lyrics.plain.len()
+        } else {
+            self.lyrics.lines.len()
+        };
+        let state = self.lyrics_scroll.0.borrow();
+        let base = state.base_handle.clone();
+        // 列表记录的是上次布局的视口与内容尺寸；统一行高由两者换算。
+        let measured = state.last_item_size.map(|size| {
+            (
+                f32::from(size.item.height),
+                f32::from(size.contents.height) / count.max(1) as f32,
+            )
+        });
+        drop(state);
+        let Some((viewport, item)) =
+            measured.filter(|(viewport, item)| *item > 0.0 && *viewport > 0.0)
+        else {
+            self.lyrics_scroll.scroll_to_item_strict(
+                index,
+                if self.lyrics_current.is_some() {
+                    ScrollStrategy::Center
+                } else {
+                    ScrollStrategy::Top
+                },
+            );
+            return;
+        };
+        let max = f32::from(base.max_offset().y);
+        let old = f32::from(base.offset().y);
+        let target = if self.lyrics_current.is_some() {
+            index as f32 * item + item / 2.0 - viewport * LYRICS_ANCHOR
+        } else {
+            0.0
+        };
+        let new = -target.clamp(0.0, max.max(0.0));
+        // 当前句停留越短，切句动画越快，保证在下一句之前落位。
+        let dwell = match (
+            self.lyrics.lines.get(index),
+            self.lyrics.lines.get(index + 1),
+        ) {
+            (Some(line), Some(next)) => next.time.saturating_sub(line.time).as_secs_f32(),
+            _ => 1.0,
+        };
+        self.lyrics_follow.request(old, new, index, viewport, dwell);
+    }
+
+    /// 每帧推进歌词跟随：设置真实滚动偏移，动画未结束时继续请求下一帧。
+    fn drive_lyrics_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lyrics_browsing {
+            self.lyrics_follow.cancel();
+        }
+        let now = cx.background_executor().now();
+        self.lyrics_frame = Some(now);
+        let (offset, running) = self.lyrics_follow.sample(now, cx);
+        if let Some(offset) = offset {
+            let base = self.lyrics_scroll.0.borrow().base_handle.clone();
+            base.set_offset(point(base.offset().x, px(offset)));
+        }
+        if running {
+            window.request_animation_frame();
         }
     }
 
@@ -2620,95 +2691,146 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    /// 歌词行：当前句满色，其余弱化；切句时短暂淡变，点击定位立即提交。
-    fn lyric_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
+    /// 用文字明度区分当前句与上下文，切句时保持每行的文字布局和命中区稳定。
+    fn lyric_row(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        // 歌词页铺压暗的模糊封面，深浅外观都用白字。
+        let p = ui::lyrics_palette(ui::palette(cx));
         let row = v_flex()
-            .h(px(100.0))
+            .h(height)
             .w_full()
             .px(px(12.0))
-            .py(px(8.0))
+            .py(px(10.0))
             .gap(px(4.0))
             .justify_center()
             .overflow_hidden();
         if let Some(line) = self.lyrics.lines.get(index) {
-            let active = self.lyrics_current == Some(index);
-            let rest = if p.contrast { 0.78 } else { 0.64 };
             let key = ("lyric", index);
-            let hovered = self.home_hover == Some(key);
-            // 悬停时右侧淡入“跳到 mm:ss”，告诉用户点下去会到哪里；文字右侧预留位置，不被遮住。
-            let target = self.lyric_target(index).map(|time| {
-                h_flex()
-                    .absolute()
-                    .right(px(12.0))
-                    .top_0()
-                    .bottom_0()
-                    .gap(px(4.0))
-                    .text_size(px(12.0))
-                    .text_color(p.secondary)
-                    .child(ui::glyph("glyphs/play.svg", 9.0).text_color(p.secondary))
-                    .child(format_time(time))
-                    .hover_motion(("lyric-time", index), hovered, |time, hover| {
-                        time.opacity(hover)
-                    })
-            });
-            row.id(key)
+            let target = self.lyric_target(index);
+            let hovered = target.is_some() && self.home_hover == Some(key);
+            let distance = self.lyrics_current.map(|current| current.abs_diff(index));
+            let emphasis = match distance {
+                Some(0) => 1.0,
+                _ if hovered => 0.88,
+                _ if p.contrast => 0.80,
+                None => 0.72,
+                _ if self.lyrics_browsing => 0.72,
+                Some(1) => 0.52,
+                _ => 0.36,
+            };
+            // 翻译与音译随主句明度一起淡变，整体比主句再弱一档。
+            let subtitle = p.text.opacity(0.78);
+            // 错峰跟随：整行（含命中区）相对列表滞后，不裁切行内文字。
+            let lag = self
+                .lyrics_frame
+                .map_or(0.0, |now| self.lyrics_follow.lag(index, now));
+            let row = row
+                .id(key)
                 .test_support()
                 .relative()
-                .pr(px(76.0))
-                .rounded(px(10.0))
-                .cursor_pointer()
-                .active(move |row| row.bg(p.pressed))
-                .on_hover(self.hover_listener(key, cx))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.seek_lyric(index, window, cx)),
-                )
-                .child(div().absolute().inset_0().rounded(px(10.0)).hover_motion(
-                    ("lyric-veil", index),
-                    hovered,
-                    move |veil, hover| veil.bg(p.hover.opacity(p.hover.a * hover)),
-                ))
-                .children(target)
+                .when_some(target, |row, time| {
+                    row.pr(px(68.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .active(move |row| row.bg(p.pressed))
+                        .on_hover(self.hover_listener(key, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.seek_lyric(index, window, cx);
+                        }))
+                        .child(div().absolute().inset_0().rounded(px(10.0)).hover_motion(
+                            ("lyric-veil", index),
+                            hovered,
+                            move |veil, hover| veil.bg(p.hover.opacity(hover)),
+                        ))
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .right(px(12.0))
+                                .top_0()
+                                .bottom_0()
+                                .gap(px(4.0))
+                                .text_size(px(12.0))
+                                .text_color(p.secondary)
+                                .child(ui::glyph("glyphs/play.svg", 9.0).text_color(p.secondary))
+                                .child(format_time(time))
+                                .hover_motion(("lyric-time", index), hovered, |time, hover| {
+                                    time.opacity(hover)
+                                }),
+                        )
+                })
+                .when(lag.abs() >= 0.1, |row| row.top(px(lag)))
                 .child(
-                    div()
-                        .text_size(px(28.0))
-                        .line_height(relative(1.25))
-                        .font_weight(FontWeight::BOLD)
-                        .line_clamp(2)
-                        .child(line.text.clone())
-                        .hover_motion(("lyric-fade", index), active, move |text, lit| {
-                            text.text_color(p.text.opacity(rest + (1.0 - rest) * lit))
-                        }),
-                )
-                .when(
-                    self.lyrics_translation && !line.translation.is_empty(),
-                    |row| {
-                        row.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.0))
+                        .child(
                             div()
-                                .text_size(px(14.0))
+                                .flex_shrink_0()
+                                .text_size(px(34.0))
+                                .line_height(px(38.0))
+                                .font_weight(FontWeight::EXTRA_BOLD)
                                 .line_clamp(2)
-                                .text_color(p.secondary)
-                                .child(line.translation.clone()),
+                                .child(line.text.clone())
+                                .slide_to(("lyric-fade", index), emphasis, move |text, lit| {
+                                    text.text_color(p.text.opacity(lit.clamp(0.36, 1.0)))
+                                }),
                         )
-                    },
-                )
-                .when(
-                    self.lyrics_romanization && !line.romanization.is_empty(),
-                    |row| {
-                        row.child(
-                            div()
-                                .text_size(px(13.0))
-                                .truncate()
-                                .text_color(p.secondary)
-                                .child(line.romanization.clone()),
+                        .when(
+                            self.lyrics_translation && !line.translation.is_empty(),
+                            |body| {
+                                body.child(
+                                    div()
+                                        .id(("lyric-translation", index))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .text_size(px(15.0))
+                                        .line_height(px(19.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .line_clamp(2)
+                                        .child(line.translation.clone())
+                                        .slide_to(
+                                            ("lyric-translation-fade", index),
+                                            emphasis,
+                                            move |text, lit| {
+                                                text.text_color(
+                                                    subtitle.opacity(lit.clamp(0.36, 1.0)),
+                                                )
+                                            },
+                                        ),
+                                )
+                            },
                         )
-                    },
-                )
-                .into_any_element()
+                        .when(
+                            self.lyrics_romanization && !line.romanization.is_empty(),
+                            |body| {
+                                body.child(
+                                    div()
+                                        .id(("lyric-romanization", index))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .text_size(px(13.0))
+                                        .line_height(px(16.0))
+                                        .truncate()
+                                        .child(line.romanization.clone())
+                                        .slide_to(
+                                            ("lyric-romanization-fade", index),
+                                            emphasis,
+                                            move |text, lit| {
+                                                text.text_color(
+                                                    subtitle.opacity(lit.clamp(0.36, 1.0)),
+                                                )
+                                            },
+                                        ),
+                                )
+                            },
+                        ),
+                );
+            // 外层占住虚拟列表的格子且不裁切，内层整行按滞后量移动。
+            div().h(height).w_full().child(row).into_any_element()
         } else {
             row.child(
                 div()
                     .text_size(px(15.0))
+                    .line_height(px(16.0))
                     .text_color(p.secondary)
                     .line_clamp(5)
                     .child(self.lyrics.plain.get(index).cloned().unwrap_or_default()),
@@ -2719,6 +2841,26 @@ impl MusicDemo {
 
     fn lyrics_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
+        // 提示文字叠在模糊封面上；设置浮层仍随系统外观。
+        let lp = ui::lyrics_palette(p);
+        let has_translation = self
+            .lyrics
+            .lines
+            .iter()
+            .any(|line| !line.translation.is_empty());
+        let has_romanization = self
+            .lyrics
+            .lines
+            .iter()
+            .any(|line| !line.romanization.is_empty());
+        // 同一首歌的虚拟列表保持统一行高，切换翻译或音译时不会跳动滚动位置。
+        let row_height = if self.lyrics.lines.is_empty() {
+            px(100.0)
+        } else {
+            px(96.0
+                + if has_translation { 42.0 } else { 0.0 }
+                + if has_romanization { 20.0 } else { 0.0 })
+        };
         let count = if self.lyrics.lines.is_empty() {
             self.lyrics.plain.len()
         } else {
@@ -2731,10 +2873,13 @@ impl MusicDemo {
                 .items_center()
                 .justify_center()
                 .text_size(px(14.0))
-                .text_color(p.secondary)
+                .text_color(lp.secondary)
                 .child(text)
         };
-        let content = if self.lyrics_loading {
+        // 收起后会丢弃过期回执，退场中的加载提示留到歌词页消失。
+        let closing_while_loading =
+            !self.lyrics_open && !self.lyrics_loaded && self.current_track().is_some();
+        let content = if self.lyrics_loading || closing_while_loading {
             hint("正在读取歌词…".into()).into_any_element()
         } else if let Some(error) = &self.lyrics_error {
             v_flex()
@@ -2745,7 +2890,7 @@ impl MusicDemo {
                 .child(
                     div()
                         .text_size(px(14.0))
-                        .text_color(p.secondary)
+                        .text_color(lp.secondary)
                         .child(error.clone()),
                 )
                 .child(
@@ -2789,9 +2934,9 @@ impl MusicDemo {
                     uniform_list(
                         "lyrics",
                         count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                             range
-                                .map(|index| this.lyric_row(index, cx))
+                                .map(|index| this.lyric_row(index, row_height, cx))
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -2808,17 +2953,19 @@ impl MusicDemo {
                             .bottom(px(8.0))
                             .justify_center()
                             .child(
-                                ui::glass(
-                                    ui::push_button("follow-lyrics", "回到当前句", false, cx)
-                                        .icon(ui::icon("icons/locate-fixed.svg").size(px(13.0)))
-                                        .tooltip("恢复歌词自动跟随")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.follow_lyrics(cx)),
-                                        ),
-                                    &p,
-                                    8.0,
-                                )
-                                .rise_in("follow-lyrics-in"),
+                                div()
+                                    .block_mouse_except_scroll()
+                                    .child(ui::glass(
+                                        ui::push_button("follow-lyrics", "回到当前句", false, cx)
+                                            .icon(ui::icon("icons/locate-fixed.svg").size(px(13.0)))
+                                            .tooltip("恢复歌词自动跟随")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.follow_lyrics(cx);
+                                            })),
+                                        &p,
+                                        8.0,
+                                    ))
+                                    .rise_in("follow-lyrics-in"),
                             ),
                     )
                 })
@@ -2835,16 +2982,6 @@ impl MusicDemo {
                 button.bg(p.accent.opacity(0.16)).text_color(p.accent)
             })
         };
-        let has_translation = self
-            .lyrics
-            .lines
-            .iter()
-            .any(|line| !line.translation.is_empty());
-        let has_romanization = self
-            .lyrics
-            .lines
-            .iter()
-            .any(|line| !line.romanization.is_empty());
         v_flex()
             .flex_1()
             .min_h_0()
@@ -2918,7 +3055,7 @@ impl MusicDemo {
                     panel.child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(p.secondary)
+                            .text_color(lp.secondary)
                             .child("点击歌词定位 · 正偏移表示提前"),
                     )
                 },
@@ -3261,6 +3398,9 @@ fn open_main_window(cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(16.0), px(14.0))),
         }),
+        // 听歌时常在别的应用里看歌词：窗口不在前台也按显示器刷新率出动画帧，
+        // 否则切句跟随被限到 30 帧会明显卡顿。帧只在动画进行时请求，空闲时不增加开销。
+        inactive_frame_interval: None,
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
@@ -3711,6 +3851,101 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn lyrics_reveal_opens_closes_and_reverses_at_the_current_width(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shortcuts::bind(cx);
+        });
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.playback
+                    .update(cx, |core, cx| {
+                        core.enqueue(crate::library::demo_tracks(), false, cx)
+                    })
+                    .unwrap();
+                view.receive_playback(window, cx);
+            });
+            cx.set_reduce_motion(false);
+            window.render_frame(cx);
+            window.click("cover-lyrics", cx);
+            let mask = window.find("lyrics-reveal-mask").bounds();
+            assert_eq!(mask.origin.x, window.find("deck").bounds().right());
+            assert_eq!(mask.size.width, px(0.0));
+            assert!(window.find("search").visible());
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(130));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let mask = window.find("lyrics-reveal-mask").bounds();
+            let lyrics = window.find("lyrics-view").bounds();
+            assert_eq!(mask.origin, lyrics.origin);
+            assert!(mask.size.width > px(0.0) && mask.right() < lyrics.right());
+            window.press("shift-tab", cx);
+            assert!(view.read(cx).focus.is_focused(window));
+            window.click("search", cx);
+            assert!(view.read(cx).lyrics_open);
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(130));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let mask = window.find("lyrics-reveal-mask").bounds();
+            assert_eq!(mask, window.find("lyrics-view").bounds());
+            assert!(window.try_find("search").is_none());
+            window.click("lyrics-settings", cx);
+            window.click("hide-lyrics", cx);
+            assert!(!view.read(cx).lyrics_open);
+            assert!(view.read(cx).lyrics_settings_open);
+            assert_eq!(window.find("lyrics-reveal-mask").bounds(), mask);
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let mask = window.find("lyrics-reveal-mask").bounds();
+            let lyrics = window.find("lyrics-view").bounds();
+            assert_eq!(mask.origin, lyrics.origin);
+            assert!(mask.size.width > px(0.0) && mask.right() < lyrics.right());
+            assert!(window.find("search").visible());
+            window.click("cover-lyrics", cx);
+            assert!(view.read(cx).lyrics_open);
+            assert_eq!(window.find("lyrics-reveal-mask").bounds(), mask);
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(260));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("hide-lyrics", cx);
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("lyrics-reveal-mask").is_none());
+            assert!(!view.read(cx).lyrics_settings_open);
+            assert!(window.find("search").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn compact_lyrics_covers_the_right_pane_and_toolbar(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = cx.update(|cx| {
@@ -3760,8 +3995,12 @@ mod ui_tests {
                     &batch,
                     crate::interface::HomeReply::Playlists(Ok(Vec::new())),
                 ));
-                view.lyrics =
-                    crate::lyrics::Lyrics::parse("[00:00]紧凑窗口中的歌词", "", "").unwrap();
+                view.lyrics = crate::lyrics::Lyrics::parse(
+                    "[00:00]把那些还未说完的话留给正在慢慢苏醒的清晨",
+                    "[00:00]Leave all the words we never had a chance to say for the morning that is slowly waking up.",
+                    "[00:00]bǎ nà xiē hái wèi shuō wán de huà",
+                )
+                .unwrap();
                 view.lyrics_loaded = true;
             });
             window.render_frame(cx);
@@ -3782,6 +4021,11 @@ mod ui_tests {
             window.render_frame(cx);
             let lyrics_view = window.find("lyrics-view").bounds();
             let lyric = window.find(("lyric", 0usize)).bounds();
+            let translation = window.find(("lyric-translation", 0usize)).bounds();
+            let romanization = window.find(("lyric-romanization", 0usize)).bounds();
+            assert_eq!(translation.size.height, px(38.0));
+            assert!(translation.bottom() <= romanization.origin.y);
+            assert!(romanization.bottom() <= lyric.bottom());
             assert_eq!(window.find("deck").bounds(), deck);
             assert_eq!(window.find("cover-lyrics").bounds(), cover);
             assert_eq!(window.find("play-pause").bounds(), play);
@@ -3793,6 +4037,10 @@ mod ui_tests {
             assert_eq!(lyrics_view.bottom(), deck.bottom());
             assert!(lyric.origin.y >= window.find("lyrics-earlier").bounds().bottom());
             assert!(lyric.bottom() <= lyrics_view.bottom());
+            window.click("lyrics-romanization", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("lyric-romanization", 0usize)).is_none());
+            assert_eq!(window.find(("lyric", 0usize)).bounds(), lyric);
             window.click("next", cx);
             assert_eq!(view.read(cx).playback.read(cx).state().current, Some(1));
             assert!(view.read(cx).lyrics_open);
@@ -4160,6 +4408,81 @@ mod ui_tests {
                 view.reset_lyrics();
                 assert!(!view.lyrics_browsing);
             });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn following_the_next_line_scrolls_and_lines_glide_back_in_order(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        let text: String = (0..30)
+            .map(|second| format!("[00:{second:02}.00]第{second}句\n"))
+            .collect();
+        cx.update_window(handle, |_, window, cx| {
+            cx.set_reduce_motion(false);
+            view.update(cx, |view, _| {
+                view.lyrics = crate::Lyrics::parse(&text, "", "").unwrap();
+                view.lyrics_loaded = true;
+                view.lyrics_open = true;
+                let session = view.playback_state.session;
+                view.playback_state.snapshot.session = session;
+                view.playback_state.snapshot.duration = Some(std::time::Duration::from_secs(60));
+            });
+            window.render_frame(cx);
+            view.update(cx, |view, _| {
+                view.playback_state.snapshot.position = std::time::Duration::from_millis(10_500);
+                view.sync_lyrics();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(800));
+        let settled = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.find(("lyric", 10usize)).bounds();
+                let view_bounds = view.read(cx).lyrics_scroll.0.borrow().base_handle.bounds();
+                // 当前句停在视口偏上处。
+                let center = f32::from(row.center().y - view_bounds.origin.y);
+                let ratio = center / f32::from(view_bounds.size.height);
+                assert!((ratio - crate::LYRICS_ANCHOR).abs() < 0.05, "{ratio}");
+                view.update(cx, |view, _| {
+                    view.playback_state.snapshot.position =
+                        std::time::Duration::from_millis(11_500);
+                    view.sync_lyrics();
+                });
+                window.render_frame(cx);
+                row
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(120));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // 自然推进到下一句：列表在滚动途中，后面的行比已唱过的行滞后（位于列表位置下方）。
+            let view = view.read(cx);
+            let now = view.lyrics_frame.unwrap();
+            assert_eq!(view.lyrics_follow.lag(8, now), 0.0);
+            assert!(view.lyrics_follow.lag(14, now) > view.lyrics_follow.lag(11, now));
+            assert!(view.lyrics_follow.lag(11, now) > 0.0);
+            let row = window.find(("lyric", 11usize)).bounds();
+            assert!(row.origin.y > settled.origin.y, "仍在从旧位置滑向新位置");
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1_000));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let row = window.find(("lyric", 11usize)).bounds();
+            assert_eq!(row.origin.y, settled.origin.y);
         })
         .unwrap();
     }
