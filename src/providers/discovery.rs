@@ -35,6 +35,8 @@ pub trait DiscoveryAdapter: Sync {
     -> Result<DiscoveryContent, String>;
 }
 
+pub(crate) const NETEASE_RADAR_ID: &str = "3136952023";
+
 struct NeteaseDiscovery;
 static NETEASE: NeteaseDiscovery = NeteaseDiscovery;
 const SURFACES: &[DiscoverySurface] = &[
@@ -127,7 +129,7 @@ fn load_netease(
     let result = match id {
         "radar" => Ok(DiscoveryContent::Playlist(DiscoveryPlaylist {
             source,
-            id: "3136952023".into(),
+            id: NETEASE_RADAR_ID.into(),
             title: surface.title.into(),
             creator: String::new(),
             cover_url: None,

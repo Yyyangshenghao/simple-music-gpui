@@ -12,6 +12,168 @@ const TILE_MIN: f32 = 236.0;
 const TILE_GAP: f32 = 12.0;
 pub(crate) const CONTENT_MAX: f32 = 1240.0;
 
+#[derive(Default)]
+pub(crate) struct HomeFeed {
+    pub(crate) key: Option<(OnlineSource, u64)>,
+    visible: bool,
+    pub(crate) scroll: ScrollHandle,
+    recommendations: HomeSection<Vec<DiscoveryPlaylist>>,
+    pub(crate) playlists: HomeSection<Vec<providers::UserPlaylist>>,
+    daily: HomeSection<HomeDaily>,
+    radar: HomeSection<HomeRadar>,
+}
+
+impl HomeFeed {
+    fn enter(&mut self) {
+        self.visible = true;
+        self.playlists.enter();
+        self.recommendations.enter();
+        self.daily.enter();
+        self.radar.enter();
+    }
+}
+
+pub(crate) struct HomeSection<T> {
+    pub(crate) shown: Option<T>,
+    next: Option<T>,
+    error: Option<String>,
+}
+
+impl<T> Default for HomeSection<T> {
+    fn default() -> Self {
+        Self {
+            shown: None,
+            next: None,
+            error: None,
+        }
+    }
+}
+
+impl<T> HomeSection<T> {
+    fn unrequested(&self) -> bool {
+        self.shown.is_none() && self.error.is_none()
+    }
+
+    fn receive(&mut self, result: Result<T, String>) {
+        match result {
+            Ok(items) => {
+                self.error = None;
+                if self.shown.is_some() {
+                    self.next = Some(items);
+                } else {
+                    self.shown = Some(items);
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn enter(&mut self) {
+        if let Some(items) = self.next.take() {
+            self.shown = Some(items);
+        }
+    }
+}
+
+enum HomePart {
+    Playlists,
+    Recommendations,
+    Daily,
+    Radar,
+}
+
+#[derive(Clone)]
+pub(crate) struct HomeDaily {
+    pub(crate) title: String,
+    pub(crate) tracks: Vec<Track>,
+    pub(crate) skipped: usize,
+}
+
+pub(crate) struct HomeRadar {
+    tracks: Vec<Track>,
+    total: Option<usize>,
+}
+
+pub(crate) enum HomeReply {
+    Playlists(Result<Vec<providers::UserPlaylist>, String>),
+    Recommendations(Result<Vec<DiscoveryPlaylist>, String>),
+    Daily(Result<HomeDaily, String>),
+    Radar(Result<HomeRadar, String>),
+}
+
+impl HomePart {
+    fn load(
+        self,
+        providers: &Providers,
+        source: OnlineSource,
+        epoch: u64,
+        cancel: &AtomicBool,
+    ) -> HomeReply {
+        let discovery = |id| providers.load_discovery(source, id, epoch);
+        let invalid = || "推荐响应与入口不匹配".to_string();
+        match self {
+            Self::Playlists => HomeReply::Playlists(
+                providers
+                    .user_playlists(source, epoch)
+                    .map(|page| page.playlists),
+            ),
+            Self::Recommendations => {
+                HomeReply::Recommendations(discovery("playlists").and_then(|content| {
+                    match content {
+                        DiscoveryContent::Playlists(mut items)
+                            if items.iter().all(|item| item.source == source) =>
+                        {
+                            // 提交前去重，雷达回执不会改变已显示卡片的次序。
+                            if source == OnlineSource::Netease {
+                                items.retain(|item| item.id != providers::NETEASE_RADAR_ID);
+                            }
+                            Ok(items)
+                        }
+                        _ => Err(invalid()),
+                    }
+                }))
+            }
+            Self::Daily => HomeReply::Daily(discovery("daily").and_then(|content| {
+                match content {
+                    DiscoveryContent::Tracks {
+                        title,
+                        tracks,
+                        skipped,
+                    } if tracks
+                        .iter()
+                        .all(|track| track.online_source() == Some(source)) =>
+                    {
+                        Ok(HomeDaily {
+                            title,
+                            tracks,
+                            skipped,
+                        })
+                    }
+                    _ => Err(invalid()),
+                }
+            })),
+            Self::Radar => HomeReply::Radar(discovery("radar").and_then(|content| {
+                match content {
+                    DiscoveryContent::Playlist(playlist)
+                        if playlist.source == source && !cancel.load(Ordering::Relaxed) =>
+                    {
+                        providers
+                            .open_playlist(source, &playlist.id, epoch)
+                            .map(|mut page| {
+                                page.tracks.truncate(3);
+                                HomeRadar {
+                                    tracks: page.tracks,
+                                    total: page.total,
+                                }
+                            })
+                    }
+                    _ => Err(invalid()),
+                }
+            })),
+        }
+    }
+}
+
 /// 我的库歌单架：一次读完当前平台账号的全部歌单（至多 2000 项），歌单/收藏两页按 `subscribed` 分开展示。
 pub(crate) struct LibraryShelf {
     source: OnlineSource,
@@ -273,6 +435,10 @@ impl MusicDemo {
     }
 
     pub(crate) fn go_history(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.lyrics_open && !forward {
+            self.close_lyrics(cx);
+            return;
+        }
         // 从探索首页进入的歌单/搜索结果，后退先回到首页。
         if !forward && self.page == Page::Explore && !self.home {
             let filter = self.filter;
@@ -285,6 +451,7 @@ impl MusicDemo {
             self.navigation_back.pop()
         };
         if let Some((page, filter)) = route {
+            self.close_lyrics(cx);
             let current = (self.page, self.filter);
             if forward {
                 self.navigation_back.push(current);
@@ -319,6 +486,7 @@ impl MusicDemo {
             if self.search_page.source != source {
                 self.search_page.source = source;
                 self.library_source = source;
+                self.rebuild_track_list();
                 cx.notify();
             }
             return;
@@ -340,31 +508,34 @@ impl MusicDemo {
     }
 
     pub(crate) fn toggle_lyrics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.lyrics_open = !self.lyrics_open;
-        // 浮层不跟着换页：听歌台和歌词页各有一个“更多”，留着会盖住另一页的控件。
         self.close_menus();
-        self.queue_clear_confirm = false;
-        self.lyrics_settings_open = false;
-        // 歌词页没有工具栏，焦点留在搜索框上时快捷键就派发不到主视图了。
+        // 从搜索框进入歌词时，把播放和退出快捷键交还给主视图。
         window.focus(&self.focus, cx);
         if self.lyrics_open {
-            self.queue_open = false;
-            // 重新打开总是从当前句开始跟随。
-            self.lyrics_browsing = false;
-            // 没有歌词时允许重新读取刚添加的本地 LRC。
-            if self.lyrics.is_empty() {
-                self.lyrics_loaded = false;
-            }
-            self.request_lyrics(window, cx);
-            self.sync_lyrics();
-        } else {
-            self.lyrics_sequence += 1;
+            self.close_lyrics(cx);
+            return;
         }
-        cx.notify();
+        self.lyrics_open = true;
+        self.cancel_home_request();
+        if self.lyrics.is_empty() {
+            self.lyrics_loaded = false;
+        }
+        self.request_lyrics(window, cx);
+        self.sync_lyrics();
+        self.follow_lyrics(cx);
+    }
+
+    pub(crate) fn close_lyrics(&mut self, cx: &mut Context<Self>) {
+        if self.lyrics_open {
+            self.lyrics_open = false;
+            self.lyrics_settings_open = false;
+            self.lyrics_sequence += 1;
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_queue(&mut self, cx: &mut Context<Self>) {
-        self.queue_open = !self.queue_open;
+        self.set_queue_open(!self.queue_open);
         self.queue_clear_confirm = false;
         if self.queue_open
             && let Some(index) = self.playback_state.current
@@ -375,6 +546,7 @@ impl MusicDemo {
     }
 
     pub(crate) fn toggle_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_lyrics(cx);
         if self.selected_source().is_none() {
             let filter = source_filter(self.library_source);
             self.push_history();
@@ -388,117 +560,193 @@ impl MusicDemo {
         cx.notify();
     }
 
-    pub(crate) fn ensure_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != Page::Explore || !self.home {
-            return;
-        }
-        let Some(source) = self.selected_source() else {
-            return;
-        };
-        let epoch = self.providers.epoch(source);
-        if self.home_key == Some((source, epoch)) {
-            return;
-        }
+    fn on_home_route(&self) -> bool {
+        self.page == Page::Explore && self.home && !self.account_open
+    }
+
+    pub(crate) fn cancel_home(&mut self) {
+        self.cancel_home_request();
+        self.home_feed.visible = false;
+    }
+
+    fn cancel_home_request(&mut self) {
         if let Some(cancel) = self.home_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.home_key = Some((source, epoch));
-        self.home_loading = false;
-        self.home_recommendations.clear();
-        self.home_playlists.clear();
-        self.home_daily.clear();
-        self.home_radar = None;
-        self.home_error = None;
-        if !self.providers.has_cookie(source) {
+    }
+
+    pub(crate) fn ensure_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 离页时保留同账号的内容；平台或凭据变化使缓存失效。
+        let key = self
+            .selected_source()
+            .or_else(|| self.home_feed.key.map(|(source, _)| source))
+            .map(|source| (source, self.providers.epoch(source)));
+        if self.home_feed.key != key {
+            self.cancel_home();
+            self.home_feed = HomeFeed {
+                key,
+                ..HomeFeed::default()
+            };
+            self.home_hover = None;
+        }
+        if !self.on_home_route() || !window.is_visible() {
+            self.cancel_home();
             return;
         }
-        self.home_loading = true;
+        if self.lyrics_open {
+            // 歌词临时替换内容区，先暂停加载，保留首页已展示的内容与滚动位置。
+            self.cancel_home_request();
+            return;
+        }
+        let Some((source, epoch)) = key else {
+            return;
+        };
+        if !self.home_feed.visible {
+            self.home_feed.enter();
+        }
+        if self.home_cancel.is_none() && self.providers.has_cookie(source) {
+            self.request_home(source, epoch, false, window, cx);
+        }
+    }
+
+    fn home_matches(&self, source: OnlineSource, epoch: u64) -> bool {
+        self.on_home_route()
+            && !self.lyrics_open
+            && self.selected_source() == Some(source)
+            && self.home_feed.key == Some((source, epoch))
+            && self.providers.is_current(source, epoch)
+    }
+
+    pub(crate) fn cached_home_daily(&self, source: OnlineSource, epoch: u64) -> Option<HomeDaily> {
+        if self.home_cancel.is_some() && self.home_matches(source, epoch) {
+            // 预览已到但仍有其他分区等待时可直接打开。空结果或已完成的批次走正常重试。
+            self.home_feed
+                .daily
+                .shown
+                .as_ref()
+                .filter(|daily| !daily.tracks.is_empty())
+                .cloned()
+        } else {
+            None
+        }
+    }
+
+    fn refresh_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, epoch)) = self.home_feed.key else {
+            return;
+        };
+        if self.home_cancel.is_none()
+            && self.home_matches(source, epoch)
+            && self.providers.has_cookie(source)
+        {
+            self.request_home(source, epoch, true, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn request_home(
+        &mut self,
+        source: OnlineSource,
+        epoch: u64,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surfaces = self.providers.discovery_surfaces(source);
+        let mut parts = Vec::new();
+        if refresh || self.home_feed.playlists.unrequested() {
+            parts.push(HomePart::Playlists);
+        }
+        for (id, part, unrequested) in [
+            (
+                "playlists",
+                HomePart::Recommendations,
+                self.home_feed.recommendations.unrequested(),
+            ),
+            ("daily", HomePart::Daily, self.home_feed.daily.unrequested()),
+            ("radar", HomePart::Radar, self.home_feed.radar.unrequested()),
+        ] {
+            if (refresh || unrequested) && surfaces.iter().any(|surface| surface.id == id) {
+                parts.push(part);
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.home_cancel = Some(cancel.clone());
-        let background_cancel = cancel.clone();
         let providers = self.providers.clone();
-        let task = io_pool::run(move || {
-            if background_cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let playlists = providers.user_playlists(source, epoch);
-            if background_cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let discovery = !providers.discovery_surfaces(source).is_empty();
-            let recommendations = if discovery {
-                providers.load_discovery(source, "playlists", epoch)
-            } else {
-                Ok(DiscoveryContent::Playlists(Vec::new()))
-            };
-            if background_cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let daily = if discovery {
-                providers.load_discovery(source, "daily", epoch)
-            } else {
-                Ok(DiscoveryContent::Playlists(Vec::new()))
-            };
-            if background_cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let radar = if discovery {
-                providers
-                    .load_discovery(source, "radar", epoch)
-                    .ok()
-                    .and_then(|content| {
-                        if background_cancel.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        let DiscoveryContent::Playlist(reference) = content else {
-                            return None;
-                        };
-                        providers
-                            .open_playlist(source, &reference.id, epoch)
-                            .ok()
-                            .map(|page| (reference, page))
-                    })
-            } else {
-                None
-            };
-            Some((playlists, recommendations, daily, radar))
-        });
         cx.spawn_in(window, async move |view, cx| {
-            let Some((playlists, recommendations, daily, radar)) = task.await else {
-                return;
-            };
-            view.update_in(cx, |this, _, cx| {
-                // 平台或账号已切换时丢弃旧回执。
-                if cancel.load(Ordering::Relaxed)
-                    || this.home_key != Some((source, epoch))
-                    || !this.providers.is_current(source, epoch)
+            let mut completed = true;
+            for part in parts {
+                let providers = providers.clone();
+                let canceled = cancel.clone();
+                let reply = io_pool::run(move || {
+                    if canceled.load(Ordering::Relaxed) || !providers.is_current(source, epoch) {
+                        return None;
+                    }
+                    Some(part.load(&providers, source, epoch, &canceled))
+                })
+                .await;
+                let Some(reply) = reply else {
+                    completed = false;
+                    break;
+                };
+                let accepted = view.update_in(cx, |this, window, cx| {
+                    if !window.is_visible()
+                        || !this.accept_home_reply(source, epoch, &cancel, reply)
+                    {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(accepted, Ok(true)) {
+                    completed = false;
+                    break;
+                }
+            }
+            view.update(cx, |this, cx| {
+                if this
+                    .home_cancel
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
                 {
-                    return;
+                    if completed {
+                        this.home_cancel = None;
+                    } else {
+                        this.cancel_home();
+                    }
+                    cx.notify();
                 }
-                this.home_loading = false;
-                match playlists {
-                    Ok(page) => this.home_playlists = page.playlists,
-                    Err(error) => this.home_error = Some(error),
-                }
-                match recommendations {
-                    Ok(DiscoveryContent::Playlists(items)) => this.home_recommendations = items,
-                    Err(error) => this.home_error = Some(error),
-                    _ => {}
-                }
-                if let Ok(DiscoveryContent::Tracks { tracks, .. }) = daily {
-                    this.home_daily = tracks;
-                }
-                if let Some((reference, page)) = radar {
-                    // 雷达已有独立入口，推荐歌单不重复展示它。
-                    this.home_recommendations
-                        .retain(|item| item.id != reference.id);
-                    this.home_radar = Some(page);
-                }
-                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn accept_home_reply(
+        &mut self,
+        source: OnlineSource,
+        epoch: u64,
+        batch: &Arc<AtomicBool>,
+        reply: HomeReply,
+    ) -> bool {
+        if !self.home_matches(source, epoch)
+            || !self
+                .home_cancel
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, batch))
+        {
+            return false;
+        }
+        match reply {
+            HomeReply::Playlists(result) => self.home_feed.playlists.receive(result),
+            HomeReply::Recommendations(result) => self.home_feed.recommendations.receive(result),
+            HomeReply::Daily(result) => self.home_feed.daily.receive(result),
+            HomeReply::Radar(result) => self.home_feed.radar.receive(result),
+        }
+        true
     }
 
     pub(crate) fn cover(
@@ -807,11 +1055,9 @@ impl MusicDemo {
                                 .accessibility_label(source.label())
                                 .when(compact, |button| button.tooltip(source.label()))
                                 .toggled(selected)
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.switch_source(source, cx)
-                                    }),
-                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.switch_source(source, cx);
+                                }))
                         }),
                 )
                 .into_any_element(),
@@ -1049,6 +1295,7 @@ impl MusicDemo {
     fn today_card(&self, index: usize, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let source = self.selected_source().unwrap_or(OnlineSource::Netease);
+        let epoch = self.providers.epoch(source);
         let (id, title, hint, icon) = if index == 0 {
             (
                 "daily",
@@ -1060,19 +1307,45 @@ impl MusicDemo {
             ("radar", "私人雷达", "根据你的口味", "icons/radio.svg")
         };
         let tracks: &[Track] = if index == 0 {
-            &self.home_daily
+            self.home_feed
+                .daily
+                .shown
+                .as_ref()
+                .map_or(&[], |daily| daily.tracks.as_slice())
         } else {
-            self.home_radar
+            self.home_feed
+                .radar
+                .shown
                 .as_ref()
                 .map_or(&[], |page| page.tracks.as_slice())
         };
         let count = if index == 1 {
-            self.home_radar
+            self.home_feed
+                .radar
+                .shown
                 .as_ref()
                 .and_then(|page| page.total)
                 .map(|count| format!("{count} 首 · {hint}"))
         } else {
             (!tracks.is_empty()).then(|| format!("{} 首 · {hint}", tracks.len()))
+        };
+        let (error, unrequested) = if index == 0 {
+            (
+                &self.home_feed.daily.error,
+                self.home_feed.daily.unrequested(),
+            )
+        } else {
+            (
+                &self.home_feed.radar.error,
+                self.home_feed.radar.unrequested(),
+            )
+        };
+        let card_hint = if error.is_some() {
+            "读取失败，点击重试"
+        } else if unrequested && self.home_cancel.is_some() {
+            "正在读取…"
+        } else {
+            hint
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1166,21 +1439,24 @@ impl MusicDemo {
                                     .text_size(px(12.0))
                                     .text_color(p.secondary)
                                     .truncate()
-                                    .child(count.unwrap_or_else(|| hint.into())),
+                                    .child(count.unwrap_or_else(|| card_hint.into())),
                             ),
                     )
                     .child(self.open_chevron(key, 16.0, cx)),
             )
             .accessibility_label(title)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.load_discovery(source, id, window, cx)),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.home_matches(source, epoch) {
+                    this.load_discovery(source, id, window, cx);
+                }
+            }))
             .into_any_element()
     }
 
     fn home_view(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let source = self.selected_source().unwrap_or(OnlineSource::Netease);
+        let epoch = self.providers.epoch(source);
         let signed_in = self.providers.has_cookie(source);
         let discovery = !self.providers.discovery_surfaces(source).is_empty();
         let gutter = content_gutter(width);
@@ -1190,12 +1466,30 @@ impl MusicDemo {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
         let (_, hour) = ui::local_day_hour(now);
-        let subtitle = if self.home_loading {
+        let loading = self.home_cancel.is_some();
+        let feed = &self.home_feed;
+        let has_error = [
+            &feed.playlists.error,
+            &feed.recommendations.error,
+            &feed.daily.error,
+            &feed.radar.error,
+        ]
+        .into_iter()
+        .any(Option::is_some);
+        let has_updates = feed.playlists.next.is_some()
+            || feed.recommendations.next.is_some()
+            || feed.daily.next.is_some()
+            || feed.radar.next.is_some();
+        let subtitle = if loading {
             format!("{} · 正在读取{}…", ui::greeting(hour), source.label())
+        } else if has_error {
+            format!("{} · 部分内容读取失败", ui::greeting(hour))
+        } else if has_updates {
+            format!("{} · 重新进入后显示更新", ui::greeting(hour))
         } else {
             format!("{} · 来自{}", ui::greeting(hour), source.label())
         };
-        let placeholder = |text: &'static str| {
+        let placeholder = |text: SharedString| {
             div()
                 .w_full()
                 .py(px(18.0))
@@ -1265,21 +1559,8 @@ impl MusicDemo {
                     .into_any_element(),
             );
         }
-        if let Some(error) = &self.home_error {
-            sections.push(
-                notice(format!("部分推荐暂时无法读取：{error}"), &p)
-                    .child(
-                        ui::push_button("home-retry", "重试", false, cx)
-                            .h(px(26.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.home_key = None;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
         if discovery {
+            let recommendations = feed.recommendations.shown.as_deref().unwrap_or_default();
             let card_width = (inner - TILE_GAP) / 2.0;
             sections.push(
                 h_flex()
@@ -1291,27 +1572,26 @@ impl MusicDemo {
             );
             let all = ui::push_button("home-all-recommend", "全部", false, cx)
                 .h(px(26.0))
-                .disabled(self.home_recommendations.is_empty())
+                .disabled(recommendations.is_empty())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.load_discovery(source, "playlists", window, cx)
+                    if this.home_matches(source, epoch) {
+                        this.load_discovery(source, "playlists", window, cx);
+                    }
                 }));
-            let body = if self.home_recommendations.is_empty() {
-                placeholder(if self.home_loading {
-                    "正在获取推荐歌单…"
+            let body = if recommendations.is_empty() {
+                placeholder(if let Some(error) = &feed.recommendations.error {
+                    error.clone().into()
+                } else if loading && feed.recommendations.unrequested() {
+                    "正在获取推荐歌单…".into()
                 } else if signed_in {
-                    "暂时没有推荐歌单"
+                    "暂时没有推荐歌单".into()
                 } else {
-                    "登录后显示为你推荐的歌单"
+                    "登录后显示为你推荐的歌单".into()
                 })
             } else {
                 let mut tiles = Vec::new();
                 // 推荐只预览两行，完整列表从“全部”进入。
-                for (index, item) in self
-                    .home_recommendations
-                    .iter()
-                    .take(columns * 2)
-                    .enumerate()
-                {
+                for (index, item) in recommendations.iter().take(columns * 2).enumerate() {
                     let playlist = item.clone();
                     // 部分推荐歌单（如雷达类）接口返回 0 首，不展示这个误导性的数字。
                     let subtitle = match (
@@ -1334,7 +1614,9 @@ impl MusicDemo {
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.open_discovery_playlist(playlist.clone(), window, cx)
+                                if this.home_matches(source, epoch) {
+                                    this.open_discovery_playlist(playlist.clone(), window, cx);
+                                }
                             },
                         )),
                     );
@@ -1346,29 +1628,41 @@ impl MusicDemo {
                     .w_full()
                     .gap(px(8.0))
                     .child(section_header("为你推荐的歌单", Some(all), &p))
-                    .child(body)
+                    // 先到的「我的歌单」不会被随后填入的推荐卡片推走。
+                    .child(
+                        div()
+                            .when(signed_in, |body| {
+                                body.min_h(px(TILE_HEIGHT * 2.0 + TILE_GAP))
+                            })
+                            .child(body),
+                    )
                     .into_any_element(),
             );
         }
         let all_playlists = ui::push_button("home-all-playlists", "全部", false, cx)
             .h(px(26.0))
             .disabled(!signed_in)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.home = false;
-                this.load_user_playlists(false, window, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.home_matches(source, epoch) {
+                    this.home = false;
+                    this.load_user_playlists(false, window, cx);
+                }
             }));
-        let playlists = if self.home_playlists.is_empty() {
-            placeholder(if self.home_loading {
-                "正在读取我的歌单…"
+        let my_playlists = feed.playlists.shown.as_deref().unwrap_or_default();
+        let playlists = if my_playlists.is_empty() {
+            placeholder(if let Some(error) = &feed.playlists.error {
+                error.clone().into()
+            } else if loading && feed.playlists.unrequested() {
+                "正在读取我的歌单…".into()
             } else if signed_in {
-                "暂时没有读取到歌单"
+                "暂时没有读取到歌单".into()
             } else {
-                "登录后查看你的歌单"
+                "登录后查看你的歌单".into()
             })
         } else {
             let mut tiles = Vec::new();
             // 首页只预览前 12 张，完整列表从“全部”进入。
-            for (index, item) in self.home_playlists.iter().take(12).enumerate() {
+            for (index, item) in my_playlists.iter().take(12).enumerate() {
                 let id = item.id.clone();
                 tiles.push(
                     self.playlist_tile(
@@ -1380,9 +1674,11 @@ impl MusicDemo {
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.playlist_input
-                            .update(cx, |input, cx| input.set_value(id.clone(), window, cx));
-                        this.load_playlist(false, window, cx);
+                        if this.home_matches(source, epoch) {
+                            this.playlist_input
+                                .update(cx, |input, cx| input.set_value(id.clone(), window, cx));
+                            this.load_playlist(false, window, cx);
+                        }
                     })),
                 );
             }
@@ -1398,8 +1694,10 @@ impl MusicDemo {
         );
         h_flex()
             .id("explore-scroll")
+            .test_support()
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&feed.scroll)
             .items_start()
             .justify_center()
             .px(px(gutter))
@@ -1410,7 +1708,22 @@ impl MusicDemo {
                     .pt(px(6.0))
                     .pb(px(28.0))
                     .gap(px(22.0))
-                    .child(page_title("今日", Some(subtitle), &p))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .child(page_title("今日", Some(subtitle), &p))
+                            .when(signed_in, |header| {
+                                header.child(
+                                    ui::push_button("home-refresh", "刷新", false, cx)
+                                        .h(px(26.0))
+                                        .disabled(loading)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.refresh_home(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
                     .children(sections)
                     // 切换平台时内容短暂淡入，不移动布局。
                     .page_in(ElementId::Name(format!("home-source-{source:?}").into())),
@@ -1485,7 +1798,10 @@ impl MusicDemo {
                                                 )
                                                 .toggled(selected)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.track_sort = sort;
+                                                    if this.track_sort != sort {
+                                                        this.track_sort = sort;
+                                                        this.rebuild_track_list();
+                                                    }
                                                     this.library_sort_open = false;
                                                     cx.notify();
                                                 }))
@@ -1776,6 +2092,7 @@ impl MusicDemo {
                         .collect::<Vec<_>>()
                 }),
             )
+            .track_scroll(&self.playlists_scroll)
             .flex_1()
             .h_full()
             .into_any_element()
@@ -1801,18 +2118,9 @@ impl MusicDemo {
     ) -> AnyElement {
         let p = ui::palette(cx);
         let shelf = matches!(self.filter, Filter::Playlists | Filter::Collected);
-        let visible = self.visible_tracks(cx);
-        let count = visible.len();
+        let count = self.visible_tracks(cx).len();
         let recent = self.filter == Filter::Recent;
-        let total = if recent {
-            self.recent.len()
-        } else {
-            self.tracks
-                .iter()
-                .filter(|track| matches!(track.input, AudioInput::File(_)))
-                .count()
-        };
-        let summary = format!("{total} 首");
+        let summary = format!("{count} 首");
         let notices = self
             .message
             .clone()
@@ -1860,11 +2168,11 @@ impl MusicDemo {
         } else if recent {
             ui::push_button("clear-recent", "清空记录", false, cx)
                 .tooltip("只清空本机播放记录，不影响曲库与队列")
-                .disabled(total == 0)
+                .disabled(count == 0)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.library
                         .update(cx, |library, cx| library.clear_recent(cx));
-                    this.recent = this.library.read(cx).recent().clone();
+                    this.refresh_library_tracks(cx);
                     cx.notify();
                 }))
                 .into_any_element()
@@ -1955,10 +2263,8 @@ impl MusicDemo {
                     uniform_list(
                         "tracks",
                         count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|row| this.track_row(visible[row], row, cx))
-                                .collect::<Vec<_>>()
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|row| this.track_row(row, cx)).collect::<Vec<_>>()
                         }),
                     )
                     .track_scroll(&self.tracks_scroll)
@@ -2052,8 +2358,7 @@ impl MusicDemo {
             return self.library_view(gutter, width, window, cx);
         }
         let p = ui::palette(cx);
-        let visible = self.visible_tracks(cx);
-        let count = visible.len();
+        let count = self.visible_tracks(cx).len();
         let source = self.selected_source();
         let inner = (width - gutter * 2.0).min(CONTENT_MAX);
         let default_title = match self.filter {
@@ -2241,6 +2546,7 @@ impl MusicDemo {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.browse_scroll)
                 .child(self.account_panel(source, cx))
                 .into_any_element()
         } else {
@@ -2277,10 +2583,8 @@ impl MusicDemo {
                 uniform_list(
                     "tracks",
                     count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|row| this.track_row(visible[row], row, cx))
-                            .collect::<Vec<_>>()
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|row| this.track_row(row, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.tracks_scroll)
@@ -2498,6 +2802,16 @@ impl MusicDemo {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
+        static PLAYBACK_GLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let experiment = *PLAYBACK_GLASS.get_or_init(|| {
+            cfg!(target_os = "macos")
+                && std::env::var("SIMPLE_MUSIC_PLAYBACK_GLASS").as_deref() == Ok("1")
+        });
+        let controls = if experiment {
+            ui::playback_palette(p)
+        } else {
+            p
+        };
         let track = self.current_track();
         let loading = self.playback_state.loading();
         let expanded = self.queue_open;
@@ -2508,6 +2822,11 @@ impl MusicDemo {
         let edge = motion::lerp(48.0, large, open);
         let radius = motion::lerp(8.0, 14.0, open);
         let white: Hsla = rgb(0xffffff).into();
+        let lyrics_label = if self.lyrics_open {
+            "收起歌词"
+        } else {
+            "展开歌词"
+        };
         let cover_key = ("deck-cover", 0);
         let hovered = self.home_hover == Some(cover_key);
         let cover = Button::new("cover-lyrics")
@@ -2560,7 +2879,7 @@ impl MusicDemo {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(white)
-                                    .child("展开歌词"),
+                                    .child(lyrics_label),
                             )
                         })
                         .hover_motion("deck-cover-hint", hovered, |hint, hover| {
@@ -2568,9 +2887,9 @@ impl MusicDemo {
                         }),
                 )
             })
-            // 悬停已有“展开歌词”提示，不再叠加 tooltip（同一按钮不能同时注册两种悬停）。
-            .accessibility_label("展开歌词")
-            .disabled(track.is_none())
+            // 封面已有悬停提示，同一按钮不再叠加 tooltip。
+            .accessibility_label(lyrics_label)
+            .disabled(track.is_none() && !self.lyrics_open)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_lyrics(window, cx)));
         let title = v_flex()
             .flex_1()
@@ -2696,6 +3015,7 @@ impl MusicDemo {
                         false,
                         "音量",
                         "volume",
+                        &controls,
                         cx,
                     )))
                     // 悬停音量区时淡入百分比，滚轮或拖动时直接读数；固定列宽，数字变化不挤动滑块。
@@ -2876,9 +3196,19 @@ impl MusicDemo {
             .pb(px(12.0))
             .gap(px(12.0))
             .child(now_playing)
-            .child(self.progress_line(cx))
-            .child(self.transport_controls(false, window, cx))
-            .child(utility)
+            .child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap(px(12.0))
+                    .when(experiment, |group| {
+                        group.child(ui::playback_glass(&controls))
+                    })
+                    .child(self.progress_line(&controls, cx))
+                    .child(self.transport_controls(window, cx))
+                    .child(utility),
+            )
             .child(div().h(px(1.0)).w_full().flex_shrink_0().bg(p.separator))
             .child(queue_header.fade_in(ElementId::Name(
                 format!("queue-header-{expanded}-{}", self.queue_clear_confirm).into(),
@@ -2909,10 +3239,6 @@ impl MusicDemo {
             && !self.account_open
             && self.selected_source().is_some();
         let gutter = content_gutter(main_width);
-        let page_key = format!(
-            "page-{:?}-{}-{}",
-            self.page as u8, self.filter as u8, home as u8
-        );
         let notice = self.bar_notice(window, cx).map(|notice| {
             h_flex()
                 .absolute()
@@ -2922,64 +3248,47 @@ impl MusicDemo {
                 .justify_center()
                 .child(notice)
         });
-        // 收起歌词时只淡出一层底色，不保留歌词页的控件：听歌台立即可操作，动画不挡输入。
-        let stage_exit = motion::panel_presence("lyrics-stage", self.lyrics_open, window, cx)
-            .filter(|_| !self.lyrics_open)
-            .map(|progress| div().absolute().inset_0().bg(p.content).opacity(progress));
-        let body = if self.lyrics_open {
-            // 歌词页由听歌台向右展开占满窗口；收起后重新投影最新状态，播放核心不受影响。
-            self.lyrics_stage(width, height, window, cx)
+        let main = v_flex()
+            .id("main")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .bg(p.content);
+        let main = if self.lyrics_open {
+            main.child(motion::reveal_lyrics(
+                self.lyrics_view(gutter, cx),
+                px(main_width),
+            ))
         } else {
+            let page_key = format!(
+                "page-{:?}-{}-{}",
+                self.page as u8, self.filter as u8, home as u8
+            );
             let content = if self.page == Page::Search && !self.account_open {
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .w_full()
-                    .pb(px(16.0))
-                    .child(self.search_view(gutter, main_width, cx))
-                    .into_any_element()
+                self.search_view(gutter, main_width, cx)
             } else if home {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.home_view(main_width, cx))
-                    .into_any_element()
+                self.home_view(main_width, cx)
             } else {
-                div()
-                    .flex()
+                self.list_view(gutter, main_width, height, window, cx)
+            };
+            main.child(self.toolbar(main_width, cx)).child(
+                v_flex()
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
                     .w_full()
-                    .pb(px(16.0))
-                    .child(self.list_view(gutter, main_width, height, window, cx))
-                    .into_any_element()
-            };
-            let main = v_flex()
-                .id("main")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .relative()
-                .bg(p.content)
-                .child(self.toolbar(main_width, cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(content)
-                        .page_in(ElementId::Name(page_key.into())),
-                );
-            h_flex()
-                .size_full()
-                .child(self.deck(deck, height, window, cx))
-                .child(main)
-                .into_any_element()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .when(!home, |content| content.pb(px(16.0)))
+                            .child(content),
+                    )
+                    .page_in(ElementId::Name(page_key.into())),
+            )
         };
         let root = h_flex()
             .size_full()
@@ -2988,17 +3297,14 @@ impl MusicDemo {
             .font_family(".AppleSystemUIFont")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if this.lyrics_open {
-                    this.toggle_lyrics(window, cx);
-                }
-                this.open_search_page(window, cx)
+                this.open_search_page(window, cx);
             }))
             // macOS 由系统窗口模糊透出听歌台；实色降级或其他平台由这里提供不透明底。
             .when(p.solid || !cfg!(target_os = "macos"), |root| {
                 root.bg(p.deck)
             })
-            .child(body)
-            .children(stage_exit)
+            .child(self.deck(deck, height, window, cx))
+            .child(main)
             .children(notice)
             .children(self.menu_scrim(cx));
         self.with_shortcuts(root, cx).into_any_element()
@@ -3021,13 +3327,8 @@ impl MusicDemo {
         self.playback_state.snapshot.position
     }
 
-    // 播放条与歌词页共用：模式、上一首、主播放、下一首、歌词，左右对称，主播放对齐进度条中线。
-    fn transport_controls(
-        &self,
-        large: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    // 左右对称，主播放按钮对齐进度条中线。
+    fn transport_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let loading = self.playback_state.loading();
         let playing = self.playback_state.snapshot.playing && !loading;
@@ -3048,16 +3349,12 @@ impl MusicDemo {
         } else {
             "播放"
         };
-        let (play_edge, skip, skip_hit, hit) = if large {
-            (44.0, 24.0, 40.0, 36.0)
-        } else {
-            (44.0, 22.0, 38.0, 32.0)
-        };
+        let (play_edge, skip, skip_hit, hit) = (44.0, 22.0, 38.0, 32.0);
         let round_skip = |id: &'static str, glyph: &'static str, cx: &App| {
             ui::tinted_icon_button(id, glyph, skip, skip_hit, Some(p.text), cx).rounded_full()
         };
         h_flex()
-            .gap(px(if large { 16.0 } else { 6.0 }))
+            .gap(px(6.0))
             .items_center()
             .justify_center()
             .child(
@@ -3068,7 +3365,7 @@ impl MusicDemo {
                     hit,
                     lit,
                     None,
-                    motion::Swap::Fade(ElementId::Name(format!("mode-{large}-{mode_icon}").into())),
+                    motion::Swap::Fade(ElementId::Name(format!("mode-{mode_icon}").into())),
                     cx,
                 )
                 .accessibility_label(format!("播放模式：{}", mode.label()))
@@ -3085,11 +3382,7 @@ impl MusicDemo {
                     .on_click(cx.listener(|this, _, window, cx| this.skip(false, window, cx))),
             )
             .child(motion::play_button(
-                if large {
-                    "play-pause-face-stage"
-                } else {
-                    "play-pause-face"
-                },
+                "play-pause-face",
                 motion::PlayFace {
                     edge: play_edge,
                     disc: p.text,
@@ -3136,15 +3429,14 @@ impl MusicDemo {
                 })
                 .tooltip("歌词")
                 .toggled(self.lyrics_open)
-                .disabled(self.current_track().is_none())
+                .disabled(self.current_track().is_none() && !self.lyrics_open)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_lyrics(window, cx))),
             )
             .into_any_element()
     }
 
     // 时间弱化，悬停进度条时提亮；拖动中当前时间高亮，提示松手跳到这里。未知时长禁用 seek。
-    fn progress_line(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
+    fn progress_line(&self, p: &ui::Palette, cx: &mut Context<Self>) -> AnyElement {
         let loading = self.playback_state.loading();
         let scrubbing = self.dragging && self.drag_session == Some(self.playback_state.session);
         let time = |text: String, lit: bool| {
@@ -3169,6 +3461,7 @@ impl MusicDemo {
                 scrubbing,
                 "播放进度",
                 "progress",
+                p,
                 cx,
             )))
             .child(time(
@@ -3236,186 +3529,75 @@ impl MusicDemo {
         .into_any_element()
     }
 
-    /// 专注阅读的歌词页：左侧封面与播放控制，右侧普通歌词；关闭不影响播放核心。
-    fn lyrics_stage(
-        &self,
-        width: f32,
-        height: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// 歌词占满右栏，顶部使用歌词设置和收起按钮。
+    fn lyrics_view(&self, gutter: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let track = self.current_track();
-        // 矮窗口先为曲目信息和实际播放控件留出空间，再决定封面尺寸。
-        let edge = (height * 0.44)
-            .min(width * 0.27)
-            .min(height - 340.0)
-            .clamp(132.0, 400.0);
-        let left_padding = (width * 0.05).clamp(32.0, 120.0);
-        let gap = (width * 0.04).clamp(28.0, 88.0);
-        let cover_column = ((width - left_padding * 2.0) * 0.42 - gap).max(edge);
-        let title = track
-            .map_or("未在播放", |track| track.title.as_str())
-            .to_string();
-        let artist = track.map_or("—", |track| track.artist.as_str()).to_string();
-        let tint: Hsla = rgb(track.map_or(0x8e8e93, |track| track.color)).into();
-        // 歌词页遮挡了根元素的鼠标事件，这里同样在点击后交还焦点。
-        self.returns_focus_on_click(v_flex(), cx)
-            .id("lyrics-stage")
+        v_flex()
+            .id("lyrics-view")
             .test_support()
-            .occlude()
             .size_full()
-            .bg(p.content)
-            // 曲目色调只做低饱和静态晕染，不重定义交互强调色。
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                160.0,
-                linear_color_stop(tint.opacity(if p.dark { 0.22 } else { 0.14 }), 0.0),
-                linear_color_stop(tint.opacity(0.0), 0.7),
-            )))
+            .min_h_0()
+            .px(px(gutter))
+            .pt(px(12.0))
+            .pb(px(20.0))
+            .items_center()
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .h(px(64.0))
-                    .flex_shrink_0()
-                    .pl(px(84.0))
-                    .pr(px(20.0))
-                    .pt(px(6.0))
-                    .justify_between()
-                    .child(
-                        ui::icon_button(
-                            "hide-lyrics",
-                            "icons/chevron-down.svg",
-                            18.0,
-                            34.0,
-                            false,
-                            cx,
-                        )
-                        .accessibility_label("收起歌词")
-                        .tooltip("收起歌词")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_lyrics(window, cx)),
-                        ),
-                    )
-                    .child(
-                        ui::icon_button(
-                            "lyrics-settings",
-                            "icons/settings-2.svg",
-                            16.0,
-                            34.0,
-                            self.lyrics_settings_open,
-                            cx,
-                        )
-                        .accessibility_label("歌词设置")
-                        .tooltip("歌词设置：偏移、翻译与音译")
-                        .toggled(self.lyrics_settings_open)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.lyrics_settings_open = !this.lyrics_settings_open;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                h_flex()
+                    .max_w(px(880.0))
                     .flex_1()
                     .min_h_0()
-                    .w_full()
-                    .gap(px(gap))
-                    .pl(px(left_padding))
-                    .pr(px(left_padding * 0.6))
+                    .gap(px(12.0))
                     .child(
-                        v_flex()
-                            .w(px(cover_column))
+                        h_flex()
+                            .w_full()
                             .flex_shrink_0()
-                            .h_full()
-                            .min_h_0()
-                            .justify_center()
-                            .items_center()
-                            .gap(px(14.0))
-                            .child(
-                                div()
-                                    .id("stage-cover")
-                                    .test_support()
-                                    .size(px(edge))
-                                    .flex_shrink_0()
-                                    .rounded(px(12.0))
-                                    .shadow(vec![
-                                        BoxShadow::new(px(0.0), px(16.0), p.shadow)
-                                            .blur_radius(px(40.0))
-                                            .spread_radius(px(-12.0)),
-                                    ])
-                                    .child(self.cover(
-                                        track.and_then(|track| track.cover_url.as_deref()),
-                                        track.map_or(0x8e8e93, |track| track.color),
-                                        edge,
-                                        12.0,
-                                        cx,
-                                    )),
-                            )
-                            // 歌名与进度条和封面同宽，左右边缘对齐。
-                            .child(
-                                v_flex()
-                                    .w(px(edge))
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px((width * 0.016)
-                                                .min(height * 0.032)
-                                                .clamp(18.0, 26.0)))
-                                            .font_weight(FontWeight::BOLD)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(15.0))
-                                            .text_color(p.secondary)
-                                            .truncate()
-                                            .child(artist),
-                                    ),
-                            )
-                            .child(div().w(px(edge)).child(self.progress_line(cx)))
-                            .child(self.transport_controls(true, window, cx))
+                            .justify_between()
+                            .child(page_title("歌词", None, &p))
                             .child(
                                 h_flex()
-                                    .gap(px(8.0))
+                                    .gap(px(6.0))
                                     .child(
                                         ui::icon_button(
-                                            "stage-queue",
-                                            "icons/list-music.svg",
+                                            "lyrics-settings",
+                                            "icons/settings-2.svg",
                                             16.0,
-                                            32.0,
-                                            false,
+                                            34.0,
+                                            self.lyrics_settings_open,
                                             cx,
                                         )
-                                        .accessibility_label("收起歌词并展开播放队列")
-                                        .tooltip("播放队列")
+                                        .accessibility_label("歌词设置")
+                                        .tooltip("歌词设置：偏移、翻译与音译")
+                                        .toggled(self.lyrics_settings_open)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
-                                                this.lyrics_open = false;
-                                                this.lyrics_sequence += 1;
-                                                this.queue_open = true;
+                                                this.lyrics_settings_open =
+                                                    !this.lyrics_settings_open;
                                                 cx.notify();
                                             }),
                                         ),
                                     )
-                                    .child(self.more_control(32.0, window, cx)),
+                                    .child(
+                                        ui::icon_button(
+                                            "hide-lyrics",
+                                            "icons/chevron-down.svg",
+                                            18.0,
+                                            34.0,
+                                            false,
+                                            cx,
+                                        )
+                                        .accessibility_label("收起歌词")
+                                        .tooltip("收起歌词 · Esc")
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.toggle_lyrics(window, cx);
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .id("now-playing-panel")
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .min_h_0()
-                            .pb(px(28.0))
-                            .child(self.lyrics_panel(cx)),
-                    ),
+                    .child(self.lyrics_panel(cx)),
             )
-            .child(div().h(px(40.0)).flex_shrink_0())
-            .stage_in("lyrics-in")
             .into_any_element()
     }
 }

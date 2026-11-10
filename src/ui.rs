@@ -600,6 +600,30 @@ pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {
         ])
 }
 
+/// 播放控制的材质原型，单独加深滑轨并提高时间文字对比度。
+pub(crate) fn playback_palette(mut p: Palette) -> Palette {
+    if !p.solid {
+        p.glass = c(if p.dark { 0x25252aeb } else { 0xf9f9fbe6 });
+    }
+    p.secondary = p.text;
+    p.slider_track = c(if p.dark { 0x858590ff } else { 0x787880ff });
+    p.slider_fill = p.text;
+    p
+}
+
+pub(crate) fn playback_glass(p: &Palette) -> Div {
+    glass(
+        div()
+            .absolute()
+            .top(px(-4.0))
+            .bottom(px(-4.0))
+            .left(px(-6.0))
+            .right(px(-6.0)),
+        p,
+        14.0,
+    )
+}
+
 /// 菜单与提示浮层：与玻璃层同一高光方向，底色更实。
 pub fn popover<E: Styled>(element: E, p: &Palette) -> E {
     element
@@ -624,11 +648,11 @@ pub fn slider(
     engaged: bool,
     label: &'static str,
     group: &'static str,
+    p: &Palette,
     cx: &App,
 ) -> impl IntoElement {
     let engaged = engaged && !disabled;
     use gpui_kit::base::slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
-    let p = palette(cx);
     let percentage = state.read(cx).percentage().end;
     div()
         .group(group)
@@ -723,6 +747,7 @@ mod tests {
                 false,
                 "滑块回归",
                 "slider-regression",
+                &super::palette(cx),
                 cx,
             ))
         }

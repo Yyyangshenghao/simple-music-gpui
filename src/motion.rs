@@ -51,8 +51,6 @@ const SLIDE_SPRING: SpringConfig = SpringConfig::new(520.0, 46.0, 1.0);
 const MENU_SHIFT: f32 = 6.0;
 /// 回执从下方升入的距离。
 const NOTICE_SHIFT: f32 = 8.0;
-/// 歌词页从听歌台一侧展开的距离。
-const STAGE_SHIFT: f32 = 32.0;
 /// 页面切换时内容的起始不透明度：只提示变化，不让内容完全消失。
 const PAGE_FLOOR: f32 = 0.5;
 
@@ -93,15 +91,6 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
         )
     }
 
-    /// 歌词页从听歌台所在的左侧展开，方向与空间关系一致。
-    fn stage_in(self, id: impl Into<ElementId>) -> AnimationElement<Self> {
-        self.with_animation(
-            id,
-            Animation::new(PANEL).with_easing(ease_out_quint()),
-            |element, t| element.opacity(t).ml(px(-STAGE_SHIFT * (1.0 - t))),
-        )
-    }
-
     /// 骨架屏呼吸；只在元素可见时运行。
     fn pulse(self, id: impl Into<ElementId>) -> AnimationElement<Self> {
         self.with_animation(id, Animation::new(PULSE).repeat(), |element, t| {
@@ -134,6 +123,30 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
     }
 }
 
+/// 从左边缘揭开歌词。内层保持最终宽度，过渡只改变可见范围。
+pub(crate) fn reveal_lyrics(content: impl IntoElement, width: Pixels) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .h_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(width)
+                .h_full()
+                .child(content),
+        )
+        .with_animation(
+            "lyrics-reveal",
+            Animation::new(PANEL).with_easing(ease_out_quint()),
+            move |mask, progress| mask.w(width * progress),
+        )
+}
+
 impl<E: IntoElement + Styled + Sized + 'static> MotionExt for E {}
 
 /// 菜单类浮层的显隐：`Some(进度)` 时渲染，配合 `menu_frame` 使用。
@@ -143,32 +156,12 @@ pub(crate) fn menu_presence(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<f32> {
-    presence(id, open, MENU, window, cx)
-}
-
-/// 面板类内容的显隐。
-pub(crate) fn panel_presence(
-    id: &'static str,
-    open: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<f32> {
-    presence(id, open, PANEL, window, cx)
-}
-
-fn presence(
-    id: &'static str,
-    open: bool,
-    enter: Duration,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<f32> {
     let sample = Presence::new(id, open)
-        .transition(Transition::new(if open { enter } else { EXIT }).ease(ease_out_quint()))
+        .transition(Transition::new(if open { MENU } else { EXIT }).ease(ease_out_quint()))
         .sample(window, cx);
-    sample
-        .should_render()
-        .then_some(sample.progress.clamp(0.0, 1.0))
+    let progress = sample.progress.clamp(0.0, 1.0);
+    // 初始关闭也可能处于退出阶段。完全透明的菜单不能挡住底下的控件。
+    (sample.should_render() && (open || progress > 0.0)).then_some(progress)
 }
 
 /// 把菜单内容放进带淡变和短位移的框里，方向朝锚点收拢。

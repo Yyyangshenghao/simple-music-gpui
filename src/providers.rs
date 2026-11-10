@@ -10,6 +10,8 @@ mod discovery;
 mod favorite;
 mod login;
 mod lyric;
+#[cfg(test)]
+mod progressive_probe;
 pub mod qishui;
 mod search;
 mod vault;
@@ -19,6 +21,7 @@ use aes::{
     cipher::{Block, BlockEncrypt, KeyInit},
 };
 pub use catalog::PlaylistPage;
+pub(crate) use discovery::NETEASE_RADAR_ID;
 pub use discovery::{DiscoveryContent, DiscoveryPlaylist};
 pub use login::{QrLogin, QrStatus, qr_modules};
 use md5::{Digest, Md5};

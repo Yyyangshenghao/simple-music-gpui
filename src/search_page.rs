@@ -95,19 +95,25 @@ impl SearchPage {
         sequence: u64,
         current_account: bool,
         result: Result<Vec<Track>, String>,
-    ) {
+    ) -> bool {
         let results = &mut self.results[source.index()];
         if results.sequence != sequence {
-            return;
+            return false;
         }
         results.loading = false;
         if !current_account {
             results.epoch = u64::MAX;
-            return;
+            return false;
         }
         match result {
-            Ok(tracks) => results.tracks = tracks,
-            Err(error) => results.error = Some(error),
+            Ok(tracks) => {
+                results.tracks = tracks;
+                true
+            }
+            Err(error) => {
+                results.error = Some(error);
+                false
+            }
         }
     }
 }
@@ -115,6 +121,7 @@ impl SearchPage {
 impl MusicDemo {
     /// 进入搜索页并聚焦页内搜索框；默认显示最近选中平台的分栏。
     pub(crate) fn open_search_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_lyrics(cx);
         if self.page != Page::Search {
             self.push_history();
             self.search_page.source = self.library_source;
@@ -153,6 +160,9 @@ impl MusicDemo {
 
     /// 渲染时补齐当前分栏：未搜索读热搜，关键词或账号变化后重搜。
     pub(crate) fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lyrics_open {
+            return;
+        }
         let was_search = std::mem::replace(
             &mut self.search_page.rendered_search,
             self.page == Page::Search,
@@ -185,6 +195,9 @@ impl MusicDemo {
     fn run_search(&mut self, source: OnlineSource, window: &mut Window, cx: &mut Context<Self>) {
         let epoch = self.providers.epoch(source);
         let sequence = self.search_page.begin(source, epoch);
+        if self.filter == Filter::Search && self.search_page.source == source {
+            self.rebuild_track_list();
+        }
         let query = self.search_page.query.clone();
         let providers = self.providers.clone();
         let task = io_pool::run(move || providers.search(source, &query, epoch));
@@ -217,7 +230,12 @@ impl MusicDemo {
             tracks
         });
         let current = self.providers.is_current(source, epoch);
-        self.search_page.finish(source, sequence, current, result);
+        if self.search_page.finish(source, sequence, current, result)
+            && self.filter == Filter::Search
+            && self.search_page.source == source
+        {
+            self.rebuild_track_list();
+        }
     }
 
     fn load_hot(&mut self, source: OnlineSource, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,7 +336,6 @@ impl MusicDemo {
             )
             .into_any_element()
         } else {
-            let visible = self.visible_tracks(cx);
             v_flex()
                 .relative()
                 .flex_1()
@@ -355,10 +372,8 @@ impl MusicDemo {
                     uniform_list(
                         "tracks",
                         count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|row| this.track_row(visible[row], row, cx))
-                                .collect::<Vec<_>>()
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|row| this.track_row(row, cx)).collect::<Vec<_>>()
                         }),
                     )
                     .track_scroll(&self.tracks_scroll)
@@ -463,6 +478,7 @@ impl MusicDemo {
             .w_full()
             .gap(px(24.0))
             .overflow_y_scroll()
+            .track_scroll(&self.browse_scroll)
             .children(recent)
             .child(
                 v_flex()

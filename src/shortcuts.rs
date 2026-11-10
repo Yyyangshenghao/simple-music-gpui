@@ -122,24 +122,17 @@ impl MusicDemo {
                 cx.listener(|this, _: &LocateCurrent, window, cx| this.locate_current(window, cx)),
             )
             .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
-                if !this.lyrics_open {
-                    this.go_history(false, cx);
-                }
+                this.go_history(false, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigateForward, _, cx| {
-                if !this.lyrics_open {
-                    this.go_history(true, cx);
-                }
+                this.go_history(true, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLyrics, window, cx| {
                 if this.lyrics_open || this.current_track().is_some() {
                     this.toggle_lyrics(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleQueue, window, cx| {
-                if this.lyrics_open {
-                    this.toggle_lyrics(window, cx);
-                }
+            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| {
                 this.toggle_queue(cx);
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)));
@@ -189,7 +182,7 @@ impl MusicDemo {
         self.acknowledge(result, window, cx);
     }
 
-    /// 键盘调音量时音量读数可能不在视野内（歌词页没有滑块），用回执告知结果。
+    /// 键盘调音量时直接给出音量读数。
     fn nudge_volume(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
         let volume = (self.playback_state.volume + delta).clamp(0.0, 1.0);
         self.set_volume(volume, window, cx);
@@ -254,7 +247,8 @@ impl MusicDemo {
 
     /// 页面上此刻是否真的显示着曲目列表；首页、账号页、歌单列表页和热搜状态都没有。
     pub(crate) fn track_list_visible(&self) -> bool {
-        !(self.account_open
+        !(self.lyrics_open
+            || self.account_open
             || self.user_playlists_open
             || self.discovery_items.is_some()
             || (self.page == Page::Explore && self.home)
@@ -262,15 +256,12 @@ impl MusicDemo {
     }
 
     /// 当前页面列表里正在播放的那一行。
-    pub(crate) fn current_row(&self, cx: &App) -> Option<usize> {
-        let current = self.current_track()?;
-        if !self.track_list_visible() {
-            return None;
+    pub(crate) fn current_row(&self, _cx: &App) -> Option<usize> {
+        if self.track_list_visible() {
+            self.track_list.current_row
+        } else {
+            None
         }
-        let tracks = self.displayed_tracks();
-        self.visible_tracks(cx)
-            .iter()
-            .position(|index| tracks[*index].same_song(current))
     }
 
     /// 定位到当前播放：页面列表里有就滚过去，没有则展开队列；队列已展开时一并对齐。
@@ -285,7 +276,7 @@ impl MusicDemo {
             Some(row) => self
                 .tracks_scroll
                 .scroll_to_item(row, ScrollStrategy::Center),
-            None => self.queue_open = true,
+            None => self.set_queue_open(true),
         }
         if self.queue_open {
             self.queue_scroll
@@ -339,6 +330,18 @@ impl MusicDemo {
         if std::mem::replace(&mut self.list_identity, identity) != identity {
             self.tracks_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
+        // 歌词暂时隐藏浏览内容，只有实际换页才重置歌单架、账号与热搜的滚动位置。
+        (
+            self.account_open,
+            self.user_playlists_open,
+            self.library_source,
+        )
+            .hash(&mut hasher);
+        let identity = hasher.finish();
+        if std::mem::replace(&mut self.browse_identity, identity) != identity {
+            self.playlists_scroll = Default::default();
+            self.browse_scroll = Default::default();
+        }
     }
 }
 
@@ -348,7 +351,7 @@ mod tests {
     use crate::MusicDemo;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AnyWindowHandle, App, AppContext, Entity, TestAppContext, Window, WindowOptions,
+        AnyWindowHandle, App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions,
     };
 
     fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MusicDemo>) {
@@ -502,7 +505,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.select_filter(crate::Filter::Netease, cx);
                 view.home = false;
-                view.online_results = crate::library::demo_tracks();
+                view.replace_online_results(crate::library::demo_tracks());
                 view.account_open = true;
             });
             window.render_frame(cx);
@@ -522,6 +525,7 @@ mod tests {
                 let tracks = crate::library::demo_tracks();
                 view.select_filter(crate::Filter::Recent, cx);
                 view.recent = std::sync::Arc::new((0..40).map(|_| tracks[0].clone()).collect());
+                view.rebuild_track_list();
                 view.playback
                     .update(cx, |core, cx| {
                         core.enqueue(vec![tracks[0].clone()], false, cx)
@@ -530,6 +534,7 @@ mod tests {
                 view.receive_playback(window, cx);
             });
             window.render_frame(cx);
+            assert_eq!(view.read(cx).current_row(cx), Some(0));
             let session = view.read(cx).playback_state.session;
             window.click("locate-current", cx);
             view.update(cx, |view, cx| view.receive_playback(window, cx));
@@ -550,9 +555,21 @@ mod tests {
             window.click("cover-lyrics", cx);
             assert!(view.read(cx).lyrics_open);
             window.press("escape", cx);
+            assert!(!view.read(cx).lyrics_open);
+            assert!(view.read(cx).page == crate::Page::Search);
+            window.click("cover-lyrics", cx);
+            assert!(view.read(cx).lyrics_open);
+            let focus = view.read(cx).focus.clone();
+            focus.dispatch_action(&crate::FocusSearch, window, cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).lyrics_open);
+            assert!(view.read(cx).page == crate::Page::Search);
             assert!(
-                !view.read(cx).lyrics_open,
-                "搜索框不在页面上时 Esc 仍能收起歌词"
+                view.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
             );
         })
         .unwrap();
