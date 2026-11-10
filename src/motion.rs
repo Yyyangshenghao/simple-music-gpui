@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 const MENU: Duration = Duration::from_millis(160);
 /// 面板、队列展开。
 const PANEL: Duration = Duration::from_millis(220);
-/// 从听歌台分界线向右揭开歌词页。
+/// 从右侧内容区左缘向右揭开歌词页。
 const LYRICS_REVEAL: Duration = Duration::from_millis(260);
 /// 歌词页沿原路收回，略快于展开。
 const LYRICS_RETRACT: Duration = Duration::from_millis(200);
@@ -152,7 +152,7 @@ pub(crate) fn lyrics_reveal_progress(open: bool, window: &mut Window, cx: &mut A
     )
 }
 
-/// 从左边缘揭开歌词。内层保持最终宽度，过渡只改变可见范围。
+/// 从左边缘揭开歌词。内层保持最终宽度，过渡只改变可见范围；内容自带不透明背景。
 pub(crate) fn reveal_lyrics(
     content: impl IntoElement,
     width: Pixels,
@@ -168,7 +168,6 @@ pub(crate) fn reveal_lyrics(
         .w(width * progress)
         .h_full()
         .overflow_hidden()
-        .bg(p.content)
         .child(
             div()
                 .absolute()
@@ -189,6 +188,20 @@ pub(crate) fn reveal_lyrics(
                     .bg(p.separator),
             )
         })
+}
+
+/// 铺满整窗的歌词背景层，随揭开进度淡入；听歌台卡片叠在它上面。
+pub(crate) fn lyrics_scene(backdrop: impl IntoElement, progress: f32) -> Div {
+    div().absolute().inset_0().opacity(progress).child(backdrop)
+}
+
+/// 被歌词覆盖的浏览页面随揭开进度淡出，收回时淡入。
+pub(crate) fn behind_lyrics(page: Div, progress: f32) -> Div {
+    if progress > 0.0 {
+        page.opacity(1.0 - progress)
+    } else {
+        page
+    }
 }
 
 /// 歌词跟随滚动。列表偏移由这里逐帧给出，行只叠加相对列表的滞后量：
@@ -419,6 +432,18 @@ pub(crate) fn panel_value(id: &'static str, target: f32, window: &mut Window, cx
 
 pub(crate) fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
+}
+
+/// 颜色按进度逐分量线性混合（含透明度），用于跨状态的连续底色过渡。
+pub(crate) fn lerp_color(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let (a, b, t) = (from.to_rgb(), to.to_rgb(), t.clamp(0.0, 1.0));
+    Rgba {
+        r: lerp(a.r, b.r, t),
+        g: lerp(a.g, b.g, t),
+        b: lerp(a.b, b.b, t),
+        a: lerp(a.a, b.a, t),
+    }
+    .into()
 }
 
 /// 图标替换的进场方式。`id` 随图标语义变化（如播放/暂停、喜欢/未喜欢），
@@ -686,7 +711,23 @@ fn add_rounded_quad(path: &mut PathBuilder, corners: [Point<Pixels>; 4], radii: 
 
 #[cfg(test)]
 mod tests {
-    use super::{GLYPH_BOX, morph_quads};
+    use super::{GLYPH_BOX, lerp_color, morph_quads};
+    use gpui_kit::{Hsla, rgb};
+
+    #[test]
+    fn color_lerp_hits_both_ends_and_mixes_alpha() {
+        let from: Hsla = rgb(0xffffff).into();
+        let to = Hsla::from(rgb(0x000000)).opacity(0.0);
+        assert_eq!(lerp_color(from, to, 0.0).to_rgb(), from.to_rgb());
+        assert_eq!(lerp_color(from, to, 1.0).to_rgb(), to.to_rgb());
+        let mid = lerp_color(from, to, 0.5).to_rgb();
+        assert!((mid.r - 0.5).abs() < 1e-4 && (mid.a - 0.5).abs() < 1e-4);
+        assert_eq!(
+            lerp_color(from, to, 2.0).to_rgb(),
+            to.to_rgb(),
+            "进度越界时夹到终点"
+        );
+    }
 
     #[test]
     fn morph_ends_on_pause_bars_and_a_seamless_triangle() {

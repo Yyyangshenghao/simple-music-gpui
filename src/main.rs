@@ -3875,7 +3875,9 @@ mod ui_tests {
             window.render_frame(cx);
             window.click("cover-lyrics", cx);
             let mask = window.find("lyrics-reveal-mask").bounds();
-            assert_eq!(mask.origin.x, window.find("deck").bounds().right());
+            // 听歌台是带留白的浮动卡片，歌词从右侧内容区的左缘揭开。
+            assert_eq!(mask.origin.x, window.find("main").bounds().origin.x);
+            assert!(mask.origin.x > window.find("deck").bounds().right());
             assert_eq!(mask.size.width, px(0.0));
             assert!(window.find("search").visible());
         })
@@ -4032,9 +4034,10 @@ mod ui_tests {
             assert!(window.try_find("search").is_none());
             assert!(window.try_find("account").is_none());
             assert!(window.try_find("explore-scroll").is_none());
-            assert_eq!(lyrics_view.origin.x, deck.right());
-            assert_eq!(lyrics_view.origin.y, deck.origin.y);
-            assert_eq!(lyrics_view.bottom(), deck.bottom());
+            let main = window.find("main").bounds();
+            assert_eq!(lyrics_view.origin, main.origin);
+            assert_eq!(lyrics_view.bottom(), main.bottom());
+            assert!(lyrics_view.origin.x > deck.right() && lyrics_view.origin.y < deck.origin.y);
             assert!(lyric.origin.y >= window.find("lyrics-earlier").bounds().bottom());
             assert!(lyric.bottom() <= lyrics_view.bottom());
             window.click("lyrics-romanization", cx);

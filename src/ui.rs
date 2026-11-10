@@ -111,7 +111,7 @@ pub struct Palette {
     pub dark: bool,
     pub solid: bool,
     pub contrast: bool,
-    /// 听歌台着色：叠在系统窗口模糊上；实色降级或不支持模糊时为不透明底。
+    /// 听歌台卡片底：浮在内容画布上的玻璃卡片，实色降级时不透明。
     pub deck: Hsla,
     /// 内容表面：列表、歌词与表单使用的稳定底色。
     pub content: Hsla,
@@ -157,7 +157,7 @@ impl Palette {
                 dark,
                 solid,
                 contrast,
-                deck: c(if solid { 0x232326ff } else { 0x1d1d209e }),
+                deck: c(if solid { 0x2a2a2dff } else { 0x2e2e33d9 }),
                 content: c(0x1c1c1eff),
                 fill: c(0x2c2c2eff),
                 glass: c(if solid { 0x2c2c2fff } else { 0x2a2a2ed1 }),
@@ -188,7 +188,7 @@ impl Palette {
                 dark,
                 solid,
                 contrast,
-                deck: c(if solid { 0xebebeeff } else { 0xececf0a3 }),
+                deck: c(if solid { 0xf0f0f3ff } else { 0xeeeef2e6 }),
                 content: c(0xffffffff),
                 fill: c(0xf2f2f5ff),
                 glass: c(if solid { 0xf7f7f9ff } else { 0xfcfcfdd6 }),
@@ -223,7 +223,32 @@ struct Appearance(Palette);
 
 impl Global for Appearance {}
 
+thread_local! {
+    /// 构建某个子树期间临时替换的语义色，见 [`with_palette`]。
+    static OVERRIDE: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
+}
+
+/// 在 `build` 期间让 [`palette`] 返回 `scoped`（为空时不替换），结束后恢复。
+/// 元素颜色在构建时取值，因此可用于让一块区域整体换用另一套语义色，例如歌词态的听歌台。
+pub fn with_palette<R>(scoped: Option<Palette>, build: impl FnOnce() -> R) -> R {
+    let Some(scoped) = scoped else {
+        return build();
+    };
+    /// 离开作用域即恢复，构建中途 panic 也不会把替换色留给后续渲染。
+    struct Restore(Option<Palette>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.0);
+        }
+    }
+    let _restore = Restore(OVERRIDE.replace(Some(scoped)));
+    build()
+}
+
 pub fn palette(cx: &App) -> Palette {
+    if let Some(scoped) = OVERRIDE.get() {
+        return scoped;
+    }
     cx.try_global::<Appearance>().map_or_else(
         || Palette::new(true, false, false),
         |appearance| appearance.0,
@@ -307,8 +332,8 @@ fn system_preferences() -> Preferences {
     Preferences::default()
 }
 
-/// 按窗口外观与辅助偏好更新全局语义色、组件主题、减少动态及窗口背景。
-/// 只有 macOS 使用系统窗口模糊（NSVisualEffectView）承托听歌台；实色降级时改回不透明窗口。
+/// 按窗口外观与辅助偏好更新全局语义色、组件主题及减少动态。
+/// 窗口整面由应用自绘（内容画布与浮动听歌台），不再请求系统窗口模糊。
 pub fn sync_appearance(window: &mut Window, cx: &mut App) {
     let preferences = Preferences::read();
     let dark = match std::env::var("SIMPLE_MUSIC_APPEARANCE").as_deref() {
@@ -325,11 +350,7 @@ pub fn sync_appearance(window: &mut Window, cx: &mut App) {
         preferences.increase_contrast,
     );
     cx.set_reduce_motion(preferences.reduce_motion);
-    window.set_background_appearance(if cfg!(target_os = "macos") && !next.solid {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        WindowBackgroundAppearance::Opaque
-    });
+    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
     if cx.try_global::<Appearance>().map(|current| current.0) == Some(next) {
         return;
     }
@@ -501,6 +522,16 @@ pub fn lyrics_palette(p: Palette) -> Palette {
     lyrics.pressed = c(0xffffff24);
     lyrics.selection = c(0xffffff26);
     lyrics
+}
+
+/// 歌词态听歌台的语义色：与歌词页同为深色，卡片退成叠在模糊封面上的薄玻璃；实色降级保持不透明。
+pub fn lyrics_deck_palette(p: Palette) -> Palette {
+    let mut deck = Palette::new(true, p.solid, p.contrast);
+    if !deck.solid {
+        deck.deck = c(0x1c1c1e66);
+        deck.separator = c(0xffffff1f);
+    }
+    deck
 }
 
 /// 带固定图标色的图标按钮，例如已喜欢的红心；`tint` 为空时与普通图标按钮一致。
@@ -840,6 +871,20 @@ mod tests {
         assert_eq!(super::greeting(18), "晚上好");
         let (day, hour) = super::local_day_hour(1_700_000_000);
         assert!((1..=31).contains(&day) && hour < 24);
+    }
+
+    #[test]
+    fn scoped_palette_applies_only_inside_the_build() {
+        let lyrics = super::lyrics_deck_palette(super::Palette::new(false, false, false));
+        assert!(
+            lyrics.dark && lyrics.deck.a < 1.0,
+            "歌词态听歌台为深色薄玻璃"
+        );
+        let inside = super::with_palette(Some(lyrics), || super::OVERRIDE.get());
+        assert!(inside == Some(lyrics));
+        assert!(super::OVERRIDE.get().is_none());
+        let solid = super::lyrics_deck_palette(super::Palette::new(false, true, false));
+        assert_eq!(solid.deck.a, 1.0, "实色降级保持不透明");
     }
 
     #[test]

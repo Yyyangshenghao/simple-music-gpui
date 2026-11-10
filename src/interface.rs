@@ -6,6 +6,10 @@ use crate::artwork::ArtworkSize;
 use crate::*;
 
 const TOOLBAR_HEIGHT: f32 = 52.0;
+/// 听歌台卡片与窗口边缘、右侧内容之间的留白；卡片浮在内容画布上，不用竖分隔线。
+const DECK_INSET: f32 = 8.0;
+const DECK_PADDING: f32 = 14.0;
+const DECK_RADIUS: f32 = 20.0;
 /// 歌单磁贴高度：封面在左、文字在右，长标题不撑高网格。
 pub(crate) const TILE_HEIGHT: f32 = 72.0;
 const TILE_MIN: f32 = 236.0;
@@ -223,8 +227,9 @@ fn tile_columns(inner: f32) -> (usize, f32) {
     (columns, width)
 }
 
+/// 听歌台所占的左栏宽度，含卡片四周的留白。
 fn deck_width(width: f32) -> f32 {
-    if width < 1200.0 { 272.0 } else { 300.0 }
+    if width < 1200.0 { 280.0 } else { 308.0 }
 }
 
 fn content_gutter(width: f32) -> f32 {
@@ -2795,12 +2800,14 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    /// 听歌台：常驻左侧的玻璃功能层，当前曲、播放控制、音量与队列放在一起。
+    /// 听歌台：浮在内容画布左侧的玻璃卡片，当前曲、播放控制、音量与队列放在一起。
     /// 收起队列时封面大、只预览接下来几首；展开队列时封面收成一行，队列可编辑与拖动排序。
+    /// `surface` 为卡片底色：歌词揭开时由外部渐变为叠在模糊封面上的薄玻璃，与歌词页成为同一画面。
     fn deck(
         &self,
         width: f32,
         height: f32,
+        surface: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2818,7 +2825,7 @@ impl MusicDemo {
         let track = self.current_track();
         let loading = self.playback_state.loading();
         let expanded = self.queue_open;
-        let inner = width - 32.0;
+        let inner = width - (DECK_INSET + DECK_PADDING) * 2.0;
         // 队列展开时封面收成一行：尺寸、位置和文字沿同一进度移动，不是两套布局切换。
         let large = inner.min((height * 0.34).max(120.0));
         let open = motion::panel_value("deck-cover", if expanded { 0.0 } else { 1.0 }, window, cx);
@@ -3184,18 +3191,22 @@ impl MusicDemo {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_queue(cx))),
                 )
         };
-        v_flex()
+        let card = v_flex()
             .id("deck")
             .test_support()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
-            .bg(p.deck)
-            .border_r_1()
-            .border_color(p.separator)
+            .size_full()
+            .rounded(px(DECK_RADIUS))
+            .bg(surface)
+            .border_1()
+            .border_color(p.glass_edge)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(8.0), p.shadow.opacity(0.6))
+                    .blur_radius(px(28.0))
+                    .spread_radius(px(-12.0)),
+            ])
             // 顶部留给系统交通灯与窗口拖动。
-            .pt(px(TOOLBAR_HEIGHT))
-            .px(px(16.0))
+            .pt(px(TOOLBAR_HEIGHT - DECK_INSET))
+            .px(px(DECK_PADDING))
             .pb(px(12.0))
             .gap(px(12.0))
             .child(now_playing)
@@ -3227,7 +3238,13 @@ impl MusicDemo {
                         self.up_next(cx)
                     })
                     .panel_in(ElementId::Name(format!("queue-body-{expanded}").into())),
-            )
+            );
+        div()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .p(px(DECK_INSET))
+            .child(card)
             .into_any_element()
     }
 
@@ -3260,13 +3277,14 @@ impl MusicDemo {
                 .justify_center()
                 .child(notice)
         });
+        // 内容不再自带底色：整窗共用一张内容画布，听歌台浮在其上；歌词背景由窗口层铺满。
         let main = v_flex()
             .id("main")
+            .test_support()
             .flex_1()
             .min_w_0()
             .h_full()
-            .relative()
-            .bg(p.content);
+            .relative();
         let main = main.when(!self.lyrics_open || revealing_lyrics, |main| {
             let page_key = format!(
                 "page-{:?}-{}-{}",
@@ -3279,22 +3297,26 @@ impl MusicDemo {
             } else {
                 self.list_view(gutter, main_width, height, window, cx)
             };
-            main.child(self.toolbar(main_width, cx)).child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
+            main.child(
+                motion::behind_lyrics(v_flex().size_full().min_h_0(), lyrics_reveal)
+                    .child(self.toolbar(main_width, cx))
                     .child(
-                        div()
-                            .flex()
+                        v_flex()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
                             .w_full()
-                            .when(!home, |content| content.pb(px(16.0)))
-                            .child(content),
-                    )
-                    .page_in(ElementId::Name(page_key.into())),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .w_full()
+                                    .when(!home, |content| content.pb(px(16.0)))
+                                    .child(content),
+                            )
+                            .page_in(ElementId::Name(page_key.into())),
+                    ),
             )
         });
         let main = main
@@ -3304,7 +3326,7 @@ impl MusicDemo {
             })
             .when(self.lyrics_open || closing_lyrics, |main| {
                 main.child(motion::reveal_lyrics(
-                    self.lyrics_view(gutter, cx),
+                    self.lyrics_view(gutter, deck, width, cx),
                     px(main_width),
                     lyrics_reveal,
                     &p,
@@ -3313,6 +3335,10 @@ impl MusicDemo {
             .when(closing_lyrics, |main| {
                 main.child(div().absolute().inset_0().occlude())
             });
+        // 歌词揭开时听歌台底色渐变为薄玻璃，过半后换用歌词页的深色语义色。
+        let immersed = ui::lyrics_deck_palette(p);
+        let deck_surface = motion::lerp_color(p.deck, immersed.deck, lyrics_reveal);
+        let deck_palette = (lyrics_reveal > 0.5).then_some(immersed);
         let root = h_flex()
             .size_full()
             .relative()
@@ -3325,11 +3351,17 @@ impl MusicDemo {
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.open_search_page(window, cx);
             }))
-            // macOS 由系统窗口模糊透出听歌台；实色降级或其他平台由这里提供不透明底。
-            .when(p.solid || !cfg!(target_os = "macos"), |root| {
-                root.bg(p.deck)
+            .bg(p.content)
+            // 歌词背景铺满整窗，听歌台叠在其上，左右成为同一幅画面。
+            .when(lyrics_reveal > 0.0, |root| {
+                root.child(motion::lyrics_scene(
+                    self.lyrics_backdrop(cx),
+                    lyrics_reveal,
+                ))
             })
-            .child(self.deck(deck, height, window, cx))
+            .child(ui::with_palette(deck_palette, || {
+                self.deck(deck, height, deck_surface, window, cx)
+            }))
             .child(main)
             .children(notice)
             .children(self.menu_scrim(cx));
@@ -3555,8 +3587,15 @@ impl MusicDemo {
         .into_any_element()
     }
 
-    /// 歌词占满右栏：背景为当前封面的模糊放大，顶部只保留歌词设置和收起按钮。
-    fn lyrics_view(&self, gutter: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// 歌词占满右栏，顶部只保留歌词设置和收起按钮。背景与窗口层同一张模糊封面，
+    /// 按整窗尺寸左移 `offset` 对齐，揭开过程中与听歌台下方的背景无缝相接。
+    fn lyrics_view(
+        &self,
+        gutter: f32,
+        offset: f32,
+        window_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let button = |id: &'static str, icon: &'static str, size: f32, on: bool, cx: &App| {
             ui::immersive_icon_button(id, icon, size, 34.0, on, cx)
         };
@@ -3567,7 +3606,15 @@ impl MusicDemo {
             .size_full()
             .min_h_0()
             .overflow_hidden()
-            .child(self.lyrics_backdrop(cx))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-offset))
+                    .w(px(window_width))
+                    .child(self.lyrics_backdrop(cx)),
+            )
             .child(
                 v_flex()
                     .relative()
