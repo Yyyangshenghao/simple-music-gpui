@@ -598,6 +598,25 @@ impl MusicDemo {
         cx.notify();
     }
 
+    fn wheel_queue(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let vertical = match event.delta {
+            ScrollDelta::Lines(lines) => lines.y,
+            ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+        };
+        if self.queue_open || vertical == 0.0 || self.playback_state.queue.is_empty() {
+            return;
+        }
+        self.set_queue_open(true);
+        self.queue_clear_confirm = false;
+        // 延续预览的第一首；最后一首没有后续项时，定位当前项。
+        let index = self.playback_state.current.map_or(0, |current| {
+            (current + 1).min(self.playback_state.queue.len() - 1)
+        });
+        self.queue_scroll.scroll_to_item(index, ScrollStrategy::Top);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub(crate) fn toggle_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_lyrics(cx);
         if self.selected_source().is_none() {
@@ -3457,7 +3476,7 @@ impl MusicDemo {
             .gap(px(2.0))
             .child(
                 div()
-                    .text_size(px(if expanded { 13.0 } else { 16.0 }))
+                    .text_size(px(motion::lerp(13.0, 16.0, open)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if track.is_some() { p.text } else { p.secondary })
                     .truncate()
@@ -3779,9 +3798,13 @@ impl MusicDemo {
             )))
             .child(
                 v_flex()
+                    .id("queue-body")
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when(!expanded, |body| {
+                        body.on_scroll(cx.listener(Self::wheel_queue))
+                    })
                     .child(if expanded {
                         self.queue_panel(cx)
                     } else {
