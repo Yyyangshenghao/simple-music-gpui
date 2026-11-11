@@ -1125,17 +1125,16 @@ impl MusicDemo {
     ) -> Stateful<Div> {
         let p = ui::palette(cx);
         let key = ("playlist-row", index);
+        let hovered = self.home_hover == Some(key);
         h_flex()
             .id(id)
             .relative()
-            .group("playlist-row")
             .h(px(60.0))
             .w_full()
             .px(px(12.0))
             .gap(px(12.0))
             .rounded(px(8.0))
             .cursor_pointer()
-            .active(move |row| row.bg(p.pressed))
             .on_hover(self.hover_listener(key, cx))
             .child(self.veil(key, 8.0, p.hover, p.pressed))
             .child(
@@ -1175,13 +1174,13 @@ impl MusicDemo {
                     .text_color(p.secondary)
                     .child(text)
             }))
-            .child(
-                ui::glyph("icons/chevron-right.svg", 14.0)
-                    .text_color(p.tertiary)
-                    .group_hover("playlist-row", move |chevron| {
-                        chevron.text_color(p.secondary)
-                    }),
-            )
+            .child(ui::glyph("icons/chevron-right.svg", 14.0).hover_motion(
+                ("playlist-chevron", index),
+                hovered,
+                move |chevron, amount| {
+                    chevron.text_color(motion::lerp_color(p.tertiary, p.secondary, amount))
+                },
+            ))
     }
 
     fn discovery_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2748,14 +2747,9 @@ impl MusicDemo {
             .cursor_pointer()
             // 当前曲目的底色是持续状态，与悬停蒙层叠加、互不覆盖。
             .when(active, |row| row.bg(p.selection))
-            .active(move |row| row.bg(p.pressed))
             .on_hover(self.hover_listener(key, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.play_track(index, window, cx)))
-            .child(div().absolute().inset_0().rounded(px(8.0)).hover_motion(
-                ("track-veil", index),
-                hovered,
-                move |veil, hover| veil.bg(p.hover.opacity(p.hover.a * hover)),
-            ))
+            .child(self.veil(key, 8.0, p.hover, p.pressed))
             .child(index_cell)
             .child(self.cover(track.cover_url.as_deref(), track.color, 38.0, 6.0, cx))
             .child(
@@ -2980,16 +2974,11 @@ impl MusicDemo {
                     row.pr(px(68.0))
                         .rounded(px(10.0))
                         .cursor_pointer()
-                        .active(move |row| row.bg(p.pressed))
                         .on_hover(self.hover_listener(key, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.seek_lyric(index, window, cx);
                         }))
-                        .child(div().absolute().inset_0().rounded(px(10.0)).hover_motion(
-                            ("lyric-veil", index),
-                            hovered,
-                            move |veil, hover| veil.bg(p.hover.opacity(hover)),
-                        ))
+                        .child(self.veil(key, 10.0, p.hover, p.pressed))
                         .child(
                             h_flex()
                                 .absolute()
@@ -3906,7 +3895,6 @@ impl MusicDemo {
                     .id(key)
                     .test_support()
                     .relative()
-                    .group("queue-row")
                     .h(px(52.0))
                     .w_full()
                     .pr(px(4.0))
@@ -3937,10 +3925,10 @@ impl MusicDemo {
                         this.acknowledge(result, window, cx);
                     }))
                     .when(!active, |row| {
-                        row.child(div().absolute().inset_0().rounded(px(10.0)).hover_motion(
+                        row.child(div().absolute().inset_0().rounded(px(10.0)).hover_surface(
                             ("queue-veil", index),
                             hovered,
-                            move |veil, hover| veil.bg(p.hover.opacity(p.hover.a * hover)),
+                            p.hover,
                         ))
                     })
                     .child(
@@ -3965,13 +3953,17 @@ impl MusicDemo {
                                 |payload, _, _, cx| cx.new(|_| payload.clone()),
                             )
                             // 静止时手柄很淡，行悬停时提亮，提示这一行可以拖动。
-                            .child(
-                                ui::glyph("icons/grip-vertical.svg", 13.0)
-                                    .text_color(p.tertiary.opacity(0.5))
-                                    .group_hover("queue-row", move |grip| {
-                                        grip.text_color(p.secondary)
-                                    }),
-                            ),
+                            .child(ui::glyph("icons/grip-vertical.svg", 13.0).hover_motion(
+                                ("queue-grip", index),
+                                hovered,
+                                move |grip, amount| {
+                                    grip.text_color(motion::lerp_color(
+                                        p.tertiary.opacity(0.5),
+                                        p.secondary,
+                                        amount,
+                                    ))
+                                },
+                            )),
                     )
                     .child(
                         h_flex()
@@ -4934,7 +4926,7 @@ mod ui_tests {
             assert_eq!(
                 view.read(cx)
                     .home_feed
-                    .playlists
+                    .recommendations
                     .shown
                     .as_ref()
                     .unwrap()

@@ -18,7 +18,7 @@ pub struct Control {
     pressed: Hsla,
     disabled: bool,
     loading: bool,
-    group: Option<SharedString>,
+    hover_foreground: Option<Hsla>,
     icon: Option<Icon>,
     label: Option<SharedString>,
     labelled: bool,
@@ -30,13 +30,15 @@ impl Control {
         let id = id.into();
         let p = ui::palette(cx);
         Self {
-            button: Button::new(id.clone()).custom(ButtonCustomVariant::new(cx).foreground(p.text)),
+            button: Button::new(id.clone())
+                .custom(ButtonCustomVariant::new(cx).foreground(p.text))
+                .text_color(p.text),
             id,
             hover: p.hover,
             pressed: p.pressed,
             disabled: false,
             loading: false,
-            group: None,
+            hover_foreground: None,
             icon: None,
             label: None,
             labelled: false,
@@ -44,7 +46,7 @@ impl Control {
         }
     }
 
-    /// 状态层的悬停与按下颜色；已选中项可把悬停设为透明，表示再点不会有变化。
+    /// 状态层颜色：普通控件沿用默认反馈，导航选中项可减轻蒙层，强调底色单独配色。
     pub fn surface(mut self, hover: Hsla, pressed: Hsla) -> Self {
         self.hover = hover;
         self.pressed = pressed;
@@ -57,9 +59,9 @@ impl Control {
         self
     }
 
-    /// 悬停组，用于图标或文字随按钮一起提亮；禁用时不加入。
-    pub fn group(mut self, group: impl Into<SharedString>) -> Self {
-        self.group = Some(group.into());
+    /// 图标和文字与状态底色使用同一悬停节奏，避免瞬间跳色。
+    pub fn hover_foreground(mut self, color: Hsla) -> Self {
+        self.hover_foreground = Some(color);
         self
     }
 
@@ -129,12 +131,34 @@ impl RenderOnce for Control {
             cx,
             |_, _| false,
         );
+        if !interactive && *state.read(cx) {
+            state.update(cx, |hovered, _| *hovered = false);
+        }
         let hovered = interactive && *state.read(cx);
 
         // 内边距挪到内层，状态层才能铺满整个按钮；圆角跟随按钮。
         let style = self.button.style();
+        // 基色交给 variant 持有，否则组件库的 hover/active 会用透明背景和默认前景覆盖它。
+        // 同时移除实例覆盖，让组件库的禁用弱化仍然生效。
+        let background = style
+            .background
+            .as_ref()
+            .and_then(|fill| fill.color())
+            .and_then(|color| color.as_solid());
+        if background.is_some() {
+            style.background = None;
+        }
+        let foreground = style.text.color.take().unwrap_or(ui::palette(cx).text);
         let padding = std::mem::take(&mut style.padding);
         let corners = style.corner_radii.clone();
+        let background = background.unwrap_or_else(transparent_black);
+        self.button = self.button.custom(
+            ButtonCustomVariant::new(cx)
+                .color(background)
+                .hover(background)
+                .active(background)
+                .foreground(foreground),
+        );
         let mut content = h_flex()
             .relative()
             .size_full()
@@ -158,9 +182,7 @@ impl RenderOnce for Control {
                     }
                 });
             })
-            .hover_motion("state-layer-fade", hovered, move |layer, amount| {
-                layer.bg(hover.opacity(hover.a * amount))
-            });
+            .hover_surface("state-layer-fade", hovered, hover);
 
         if let Some(label) = self.label.clone().filter(|_| !self.labelled) {
             self.button = self.button.accessibility_label(label);
@@ -172,18 +194,20 @@ impl RenderOnce for Control {
                 .text_ellipsis()
                 .child(label)
         });
-        let button = self.button.p_0().disabled(self.disabled);
-        let button = match self.group.filter(|_| interactive) {
-            Some(group) => button.group(group),
-            None => button,
+        let content = content
+            .when(interactive, |content| content.child(layer))
+            .children(self.icon)
+            .children(label)
+            .children(self.children);
+        let content = match self.hover_foreground.filter(|_| interactive) {
+            Some(hover_color) => content
+                .hover_motion("foreground-fade", hovered, move |content, amount| {
+                    content.text_color(crate::motion::lerp_color(foreground, hover_color, amount))
+                })
+                .into_any_element(),
+            None => content.into_any_element(),
         };
-        button.child(
-            content
-                .when(interactive, |content| content.child(layer))
-                .children(self.icon)
-                .children(label)
-                .children(self.children),
-        )
+        self.button.p_0().disabled(self.disabled).child(content)
     }
 }
 
@@ -198,19 +222,34 @@ mod tests {
 
     struct Fixture {
         disabled: bool,
+        loading: bool,
         clicks: std::rc::Rc<std::cell::Cell<u32>>,
+        color: std::rc::Rc<std::cell::Cell<gpui_kit::Hsla>>,
     }
 
     impl Render for Fixture {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let clicks = self.clicks.clone();
+            let color = self.color.clone();
             div().p(px(24.0)).child(
                 Control::new("control", cx)
                     .tooltip("提示和悬停共存")
                     .disabled(self.disabled)
+                    .loading(self.loading)
+                    .foreground(gpui_kit::rgb(0x334455).into())
+                    .hover_foreground(gpui_kit::rgb(0xeeeeee).into())
                     .px(px(14.0))
                     .h(px(30.0))
                     .label("按钮")
+                    .child(
+                        gpui_kit::canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                color.set(window.text_style().color);
+                            },
+                        )
+                        .size(px(1.0)),
+                    )
                     .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
             )
         }
@@ -219,13 +258,18 @@ mod tests {
     #[gpui_kit::test]
     fn state_layer_fills_the_button_and_disabled_has_no_feedback(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
         let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let color = std::rc::Rc::new(std::cell::Cell::new(gpui_kit::transparent_black()));
         let (handle, view) = cx.update(|cx| {
             let clicks = clicks.clone();
+            let color = color.clone();
             gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
                 cx.new(|_| Fixture {
                     disabled: false,
+                    loading: false,
                     clicks,
+                    color,
                 })
             })
             .unwrap()
@@ -234,6 +278,15 @@ mod tests {
             window.render_frame(cx);
             // 带提示的按钮可以悬停（组件库 on_hover 与 tooltip 同用会断言失败）。
             window.hover("control", cx);
+            window.render_frame(cx);
+            let actual = color.get().to_rgb();
+            let expected = gpui_kit::rgb(0xeeeeee);
+            assert!(
+                (actual.r - expected.r).abs() < 1e-5
+                    && (actual.g - expected.g).abs() < 1e-5
+                    && (actual.b - expected.b).abs() < 1e-5,
+                "减少动态时前景直接呈现悬停终态"
+            );
             let button = window.find("control").bounds();
             let layer = window.find("state-layer").bounds();
             assert_eq!(layer, button, "内边距挪到内层后，状态层铺满按钮");
@@ -248,6 +301,18 @@ mod tests {
             );
             window.click("control", cx);
             assert_eq!(clicks.get(), 1, "禁用时不响应点击");
+
+            view.update(cx, |view, _| {
+                view.disabled = false;
+                view.loading = true;
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("state-layer").is_none(),
+                "等待时不出现悬停层"
+            );
+            window.click("control", cx);
+            assert_eq!(clicks.get(), 1, "等待时不重复提交");
         })
         .unwrap();
     }

@@ -64,7 +64,7 @@
 | `src/lyrics/sources.rs` | 网易云、QQ、酷狗（签名请求与 KRC 解密）、汽水四个来源的游客搜索与取词 |
 | `src/lyrics/text.rs` | QQ 文本解码与本地同名 LRC 读取 |
 | `src/motion.rs` | 全部动效的唯一入口：时长、曲线、弹簧参数与动画写法；源码扫描测试禁止动画代码出现在其他文件 |
-| `src/control.rs` | 统一按钮外壳 `Control`：状态层（悬停淡变、按下加深、禁用无反馈），方法名沿用组件库 `Button` |
+| `src/control.rs` | 统一按钮外壳 `Control`：状态层与前景同步淡变、按下加深、禁用/等待无反馈，基色由 variant 保持；保存构建期局部主题，方法名沿用组件库 `Button` |
 | `src/shortcuts.rs` | 快捷键绑定、macOS 菜单栏、空格与点击后的焦点归还、Esc 逐层返回、定位当前播放 |
 | `src/transport.rs` | 窗口外的播放入口（媒体键、菜单栏图标、无窗口时的菜单共用）；判定何时把状态推给系统 |
 | `src/system_media.rs` | 仅 macOS：媒体键与控制中心“正在播放”、菜单栏图标；只做原生对象翻译，业务走 `transport` |

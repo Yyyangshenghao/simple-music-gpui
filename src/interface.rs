@@ -928,11 +928,12 @@ impl MusicDemo {
             .absolute()
             .inset_0()
             .rounded(px(radius))
+            .active(move |style| style.bg(pressed))
             .group_active("card", move |style| style.bg(pressed))
-            .hover_motion(
+            .hover_surface(
                 ElementId::NamedInteger(format!("{name}-veil").into(), index as u64),
                 hovered,
-                move |veil, hover| veil.bg(color.opacity(color.a * hover)),
+                color,
             )
     }
 
@@ -962,10 +963,9 @@ impl MusicDemo {
             let active = selected == Some(index);
             buttons.push(
                 Control::new(id, cx)
-                    .when(active, |item| {
-                        item.surface(gpui_kit::transparent_black(), p.pressed)
-                    })
-                    .group("nav-item")
+                    .when(active, |item| item.surface(p.hover.opacity(0.5), p.pressed))
+                    .foreground(if active { p.text } else { p.secondary })
+                    .hover_foreground(p.text)
                     .w(px(item_width))
                     .h(px(28.0))
                     .rounded(px(8.0))
@@ -977,8 +977,6 @@ impl MusicDemo {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(if active { p.text } else { p.secondary })
-                            .group_hover("nav-item", move |label| label.text_color(p.text))
                             .child(label),
                     )
                     .accessibility_label(label)
@@ -1025,10 +1023,9 @@ impl MusicDemo {
             .children(items.into_iter().map(|(id, label, filter)| {
                 let active = origin == Some(filter);
                 Control::new(id, cx)
-                    .when(active, |tab| {
-                        tab.surface(gpui_kit::transparent_black(), p.pressed)
-                    })
-                    .group("library-tab")
+                    .when(active, |item| item.surface(p.hover.opacity(0.5), p.pressed))
+                    .foreground(if active { p.text } else { p.secondary })
+                    .hover_foreground(p.text)
                     .w(px(TAB_WIDTH))
                     .h(px(28.0))
                     .rounded_full()
@@ -1040,8 +1037,6 @@ impl MusicDemo {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(if active { p.text } else { p.secondary })
-                            .group_hover("library-tab", move |label| label.text_color(p.text))
                             .child(label),
                     )
                     .accessibility_label(label)
@@ -1088,9 +1083,10 @@ impl MusicDemo {
                             let selected = source == current;
                             Control::new(id, cx)
                                 .when(selected, |item| {
-                                    item.surface(gpui_kit::transparent_black(), p.pressed)
+                                    item.surface(p.hover.opacity(0.5), p.pressed)
                                 })
-                                .group("source-item")
+                                .foreground(if selected { p.text } else { p.secondary })
+                                .hover_foreground(p.text)
                                 .w(px(item))
                                 .h(px(26.0))
                                 .rounded(px(6.0))
@@ -1106,14 +1102,6 @@ impl MusicDemo {
                                                         FontWeight::SEMIBOLD
                                                     } else {
                                                         FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(if selected {
-                                                        p.text
-                                                    } else {
-                                                        p.secondary
-                                                    })
-                                                    .group_hover("source-item", move |label| {
-                                                        label.text_color(p.text)
                                                     })
                                                     .child(if source == OnlineSource::Netease {
                                                         "网易云"
@@ -1336,16 +1324,27 @@ impl MusicDemo {
                                     .child(subtitle),
                             ),
                     )
-                    .child(self.open_chevron(key, 14.0, cx)),
+                    .child(self.open_chevron(key, 14.0, false, cx)),
             )
             .accessibility_label(title)
     }
 
-    /// 可打开项右侧的箭头：静止时弱化，悬停时提亮并向右轻移 2px，命中区与布局不变。
-    fn open_chevron(&self, key: (&'static str, usize), size: f32, cx: &App) -> AnyElement {
+    /// 普通项的箭头只提亮，重点推荐卡片另加轻推；减少动态时不位移。
+    fn open_chevron(
+        &self,
+        key: (&'static str, usize),
+        size: f32,
+        featured: bool,
+        cx: &App,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         let (name, index) = key;
         let hovered = self.home_hover == Some(key);
+        let shift = if featured && !cx.reduce_motion() {
+            motion::FEATURED_CHEVRON_SHIFT
+        } else {
+            0.0
+        };
         div()
             .w(px(size + 4.0))
             .flex_shrink_0()
@@ -1357,7 +1356,7 @@ impl MusicDemo {
             .hover_motion(
                 ElementId::NamedInteger(format!("{name}-chevron").into(), index as u64),
                 hovered,
-                move |chevron, hover| chevron.pl(px(2.0 * hover)).opacity(0.45 + 0.55 * hover),
+                move |chevron, hover| chevron.pl(px(shift * hover)).opacity(0.45 + 0.55 * hover),
             )
             .into_any_element()
     }
@@ -1424,7 +1423,12 @@ impl MusicDemo {
         let (day, _) = ui::local_day_hour(now);
         let key = ("discovery", index);
         let hovered = self.home_hover == Some(key);
-        // 预留展开后的宽度，悬停只移动封面，不推动右侧文字。
+        let spread = if cx.reduce_motion() {
+            0.0
+        } else {
+            motion::FEATURED_FAN_SPREAD
+        };
+        // 重点推荐保留小幅封面展开，预留空间保证文字、命中区与卡片布局不变。
         let mut mosaic = div()
             .relative()
             .w(px(52.0 + 30.0 * 2.0))
@@ -1456,7 +1460,7 @@ impl MusicDemo {
                     .hover_motion(
                         ElementId::NamedInteger("discovery-fan".into(), (index * 3 + slot) as u64),
                         hovered,
-                        move |cover, hover| cover.left(px(slot as f32 * (24.0 + 6.0 * hover))),
+                        move |cover, amount| cover.left(px(slot as f32 * (24.0 + spread * amount))),
                     ),
             );
         }
@@ -1466,7 +1470,12 @@ impl MusicDemo {
             .w(px(width))
             .h(px(84.0))
             .rounded(px(14.0))
-            .bg(p.fill)
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(p.fill)
+                    .hover(p.fill)
+                    .active(p.fill),
+            )
             .on_hover(self.hover_listener(key, cx))
             .child(self.veil(key, 14.0, p.hover, p.pressed))
             .child(
@@ -1513,7 +1522,7 @@ impl MusicDemo {
                                     .child(count.unwrap_or_else(|| card_hint.into())),
                             ),
                     )
-                    .child(self.open_chevron(key, 16.0, cx)),
+                    .child(self.open_chevron(key, 16.0, true, cx)),
             )
             .accessibility_label(title)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1643,7 +1652,7 @@ impl MusicDemo {
                                                         ),
                                                 ),
                                         )
-                                        .child(self.open_chevron(key, 13.0, cx)),
+                                        .child(self.open_chevron(key, 13.0, false, cx)),
                                 ),
                         )
                         .accessibility_label(format!("打开{}", item.title))
@@ -3003,15 +3012,15 @@ impl MusicDemo {
                     )
                     .when(self.playlist_loading, |view| {
                         view.child(
-                            ui::push_button("cancel-playlist", "停止读取", false, cx)
-                                .loading(true)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            ui::push_button("cancel-playlist", "停止读取", false, cx).on_click(
+                                cx.listener(|this, _, _, cx| {
                                     this.search_sequence += 1;
                                     this.playlist_loading = false;
                                     this.message =
                                         Some("已停止后续分页，保留已读取歌曲；可继续读取".into());
                                     cx.notify();
-                                })),
+                                }),
+                            ),
                         )
                     })
                     .into_any_element()
@@ -3291,7 +3300,6 @@ impl MusicDemo {
                     .gap(px(10.0))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .active(move |row| row.bg(p.pressed))
                     .on_hover(self.hover_listener(key, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit_queue(
@@ -4037,34 +4045,43 @@ impl MusicDemo {
 
     // 时间弱化，悬停进度条时提亮；拖动中当前时间高亮，提示松手跳到这里。未知时长禁用 seek。
     fn progress_line(&self, p: &ui::Palette, cx: &mut Context<Self>) -> AnyElement {
+        let p = *p;
         let loading = self.playback_state.loading();
         let scrubbing = self.dragging && self.drag_session == Some(self.playback_state.session);
-        let time = |text: String, lit: bool| {
+        let hover_key = ("progress-time", 0);
+        let hovered = self.home_hover == Some(hover_key);
+        let time = |id: &'static str, text: String, lit: bool| {
             div()
                 .w(px(40.0))
                 .flex_shrink_0()
                 .text_size(px(11.0))
-                .text_color(if lit { p.text } else { p.secondary })
-                .group_hover("progress-line", move |time| time.text_color(p.text))
                 .text_center()
                 .child(text)
+                .hover_motion(id, hovered || lit, move |time, amount| {
+                    time.text_color(motion::lerp_color(p.secondary, p.text, amount))
+                })
         };
         h_flex()
             .id("progress-line")
-            .group("progress-line")
+            .on_hover(self.hover_listener(hover_key, cx))
             .w_full()
             .gap(px(8.0))
-            .child(time(clock(self.playback_position(cx)), scrubbing))
+            .child(time(
+                "elapsed-time-hover",
+                clock(self.playback_position(cx)),
+                scrubbing,
+            ))
             .child(div().flex_1().min_w_0().child(ui::slider(
                 &self.progress,
                 loading || self.playback_state.snapshot.duration.is_none(),
                 scrubbing,
                 "播放进度",
                 "progress",
-                p,
+                &p,
                 cx,
             )))
             .child(time(
+                "duration-time-hover",
                 if loading {
                     "—".into()
                 } else {

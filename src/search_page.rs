@@ -497,7 +497,6 @@ impl MusicDemo {
         h_flex()
             .id(("recent-search", index))
             .test_support()
-            .group("recent-search")
             .h(px(28.0))
             .pl(px(10.0))
             .pr(px(4.0))
@@ -505,7 +504,6 @@ impl MusicDemo {
             .rounded_full()
             .bg(p.fill)
             .relative()
-            .active(|chip| chip.bg(p.pressed))
             .cursor_pointer()
             .on_hover(self.hover_listener(("recent-search", index), cx))
             .child(self.veil(("recent-search", index), 14.0, p.hover, p.pressed))
@@ -524,14 +522,13 @@ impl MusicDemo {
             )
             .child(
                 div()
-                    .opacity(0.0)
-                    .group_hover("recent-search", |zone| zone.opacity(1.0))
                     .child(
                         Control::new(("remove-search", index), cx)
-                            .surface(p.pressed, p.pressed)
+                            .foreground(p.secondary)
+                            .hover_foreground(p.text)
                             .size(px(20.0))
                             .rounded_full()
-                            .child(div().text_size(px(12.0)).text_color(p.secondary).child("×"))
+                            .child(div().text_size(px(12.0)).child("×"))
                             .accessibility_label(format!("移除最近搜索“{word}”"))
                             .tooltip("移除这条记录")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -540,6 +537,11 @@ impl MusicDemo {
                                 this.library
                                     .update(cx, |library, cx| library.remove_search(&remove, cx));
                             })),
+                    )
+                    .hover_motion(
+                        ("recent-search-remove", index),
+                        self.home_hover == Some(("recent-search", index)),
+                        |zone, amount| zone.opacity(amount),
                     ),
             )
             .on_click(

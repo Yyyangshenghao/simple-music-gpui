@@ -397,7 +397,6 @@ impl MusicDemo {
                             // 写入期间只保留等待中的一项高亮，其余不可再次提交。
                             .when(pending.is_none(), |row| {
                                 row.cursor_pointer()
-                                    .active(move |row| row.bg(p.pressed))
                                     .on_hover(self.hover_listener(("collect-target", index), cx))
                                     .child(self.veil(
                                         ("collect-target", index),

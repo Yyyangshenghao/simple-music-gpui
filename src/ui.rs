@@ -467,12 +467,13 @@ pub fn icon(name: &'static str) -> Icon {
 }
 
 /// 单色图形；颜色随 `text_color`，不受按钮固定图标尺寸限制。
-pub fn glyph(name: impl Into<SharedString>, size: f32) -> Svg {
-    svg().path(name).size(px(size)).flex_shrink_0()
+pub fn glyph(name: impl Into<SharedString>, size: f32) -> Icon {
+    // 原始 Svg 只绘制显式 text_color；Icon 在渲染时补入继承色，才能跟随按钮前景淡变。
+    Icon::default().path(name).size(px(size)).flex_shrink_0()
 }
 
 /// 图标按钮：命中区与图形分开，状态反馈由 `Control` 负责；`active` 表示持续的打开/开启状态。
-/// 同名分组只作用于最近的祖先，行内重复使用不会互相影响。
+/// 图形继承按钮前景，提亮与状态层共用悬停节奏。
 pub fn icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<SharedString>,
@@ -501,16 +502,13 @@ pub fn immersive_icon_button(
     };
     Control::new(id, cx)
         .surface(p.hover, p.pressed)
-        .group("icon-button")
+        .foreground(rest)
+        .hover_foreground(hover)
         .when(active, |button| button.bg(p.selection))
         .p_0()
         .size(px(hit))
         .rounded(px(hit / 2.0))
-        .child(
-            glyph(icon, icon_size)
-                .text_color(rest)
-                .group_hover("icon-button", move |glyph| glyph.text_color(hover)),
-        )
+        .child(glyph(icon, icon_size))
 }
 
 /// 歌词页语义色：背景是压暗的模糊封面，深浅外观都用浅色文字；保留减少透明度与增强对比度。
@@ -579,17 +577,13 @@ fn icon_button_with(
         None => (p.secondary, p.text),
     };
     Control::new(id, cx)
-        .group("icon-button")
+        .foreground(rest)
+        .hover_foreground(hover)
         .when(active, |button| button.bg(p.selection))
         .p_0()
         .size(px(hit))
         .rounded(px(8.0))
-        .child(motion::swap_glyph(
-            glyph(icon, icon_size)
-                .text_color(rest)
-                .group_hover("icon-button", move |glyph| glyph.text_color(hover)),
-            swap,
-        ))
+        .child(motion::swap_glyph(glyph(icon, icon_size), swap))
 }
 
 /// 文字按钮：`prominent` 为页面主操作（强调色），否则为次级填充按钮。圆角矩形，不做成胶囊。
@@ -710,7 +704,7 @@ pub fn popover<E: Styled>(element: E, p: &Palette) -> E {
         ])
 }
 
-// 复用 GPUI 的滑块状态、拖动与可访问语义：常态 4px 细轨，悬停加粗到 6px 并显出滑点，
+// 复用 GPUI 的滑块状态、拖动与可访问语义：常态 4px 细轨，悬停平滑加粗到 6px 并显出滑点，
 // 命中区固定 20px 高，悬停不改变布局。`engaged` 表示正在拖动：指针移出滑块时仍保持
 // 加粗与滑点，避免拖到一半控件“消失”；按下滑点时略微放大，确认已抓住。
 pub fn slider(
@@ -720,86 +714,169 @@ pub fn slider(
     label: &'static str,
     group: &'static str,
     p: &Palette,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement {
-    let engaged = engaged && !disabled;
-    use gpui_kit::base::slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
-    let percentage = state.read(cx).percentage().end;
-    div()
-        .group(group)
-        .w_full()
-        .h(px(20.0))
-        .when(disabled, |slider| slider.opacity(0.45))
-        .child(
-            Slider::new(state)
-                .axis(Axis::Horizontal)
-                .disabled(disabled)
-                .accessibility_label(label)
-                .flex()
-                .items_center()
-                .w_full()
-                .h(px(20.0))
-                .child(
-                    SliderTrack::new(state)
-                        .axis(Axis::Horizontal)
-                        .disabled(disabled)
-                        .flex()
-                        .items_center()
-                        .h(px(20.0))
-                        .w_full()
-                        .child(
-                            SliderIndicator::new(state)
-                                .relative()
-                                .h(px(if engaged { 6.0 } else { 4.0 }))
-                                .when(!disabled, |track| {
-                                    track.group_hover(group, |track| track.h(px(6.0)))
-                                })
-                                .w_full()
-                                .rounded_full()
-                                .bg(p.slider_track)
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .h_full()
-                                        .w(relative(percentage))
-                                        .rounded_full()
-                                        .bg(p.slider_fill),
-                                )
-                                .child(
-                                    SliderThumb::new(state)
-                                        .axis(Axis::Horizontal)
-                                        .disabled(disabled)
-                                        .absolute()
-                                        .left(relative(percentage))
-                                        .ml(px(-6.0))
-                                        .top(px(-3.0))
-                                        .size(px(12.0))
-                                        .rounded_full()
-                                        .bg(c(0xffffffff))
-                                        .shadow(vec![
-                                            BoxShadow::new(px(0.0), px(1.0), c(0x00000040))
-                                                .blur_radius(px(3.0)),
-                                        ])
-                                        .opacity(if engaged { 1.0 } else { 0.0 })
-                                        .when(engaged, |thumb| {
-                                            thumb.size(px(14.0)).ml(px(-7.0)).top(px(-4.0))
-                                        })
-                                        .when(!disabled, |thumb| {
-                                            thumb.group_hover(group, |thumb| thumb.opacity(1.0))
-                                        }),
-                                ),
-                        ),
-                ),
-        )
+    MusicSlider {
+        state: state.clone(),
+        disabled,
+        engaged,
+        label,
+        group,
+        palette: *p,
+    }
+}
+
+#[derive(IntoElement)]
+struct MusicSlider {
+    state: Entity<gpui_kit::component::slider::SliderState>,
+    disabled: bool,
+    engaged: bool,
+    label: &'static str,
+    group: &'static str,
+    palette: Palette,
+}
+
+impl RenderOnce for MusicSlider {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            state,
+            disabled,
+            engaged,
+            label,
+            group,
+            palette: p,
+        } = self;
+        let state = &state;
+        let hover =
+            window.use_keyed_state((ElementId::Name(group.into()), "hover"), cx, |_, _| false);
+        let pressed =
+            window.use_keyed_state((ElementId::Name(group.into()), "pressed"), cx, |_, _| false);
+        if disabled {
+            pressed.update(cx, |pressed, _| *pressed = false);
+        }
+        let hovered = !disabled && *hover.read(cx);
+        let engaged = (engaged || *pressed.read(cx)) && !disabled;
+        let release = pressed.clone();
+        use gpui_kit::base::slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+        let percentage = state.read(cx).percentage().end;
+        div()
+            .id(group)
+            .relative()
+            .capture_any_mouse_down(move |event, _, cx| {
+                if event.button == MouseButton::Left && !disabled {
+                    pressed.update(cx, |pressed, cx| {
+                        *pressed = true;
+                        cx.notify();
+                    });
+                }
+            })
+            .on_hover(move |entered, _, cx| {
+                hover.update(cx, |hovered, cx| {
+                    if *hovered != *entered {
+                        *hovered = *entered;
+                        cx.notify();
+                    }
+                });
+            })
+            .w_full()
+            .h(px(20.0))
+            .when(disabled, |slider| slider.opacity(0.45))
+            // 在捕获阶段清除按住状态，滑点内部停止冒泡或移出后松开也能恢复。
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let release = release.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                release.update(cx, |pressed, cx| {
+                                    if *pressed {
+                                        *pressed = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                Slider::new(state)
+                    .axis(Axis::Horizontal)
+                    .disabled(disabled)
+                    .accessibility_label(label)
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(20.0))
+                    .child(
+                        SliderTrack::new(state)
+                            .axis(Axis::Horizontal)
+                            .disabled(disabled)
+                            .flex()
+                            .items_center()
+                            .h(px(20.0))
+                            .w_full()
+                            .child(
+                                SliderIndicator::new(state)
+                                    .relative()
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(p.slider_track)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .h_full()
+                                            .w(relative(percentage))
+                                            .rounded_full()
+                                            .bg(p.slider_fill),
+                                    )
+                                    .child(
+                                        SliderThumb::new(state)
+                                            .axis(Axis::Horizontal)
+                                            .disabled(disabled)
+                                            .absolute()
+                                            .left(relative(percentage))
+                                            .ml(px(-6.0))
+                                            .top(relative(0.5))
+                                            .mt(px(-6.0))
+                                            .size(px(12.0))
+                                            .rounded_full()
+                                            .bg(c(0xffffffff))
+                                            .shadow(vec![
+                                                BoxShadow::new(px(0.0), px(1.0), c(0x00000040))
+                                                    .blur_radius(px(3.0)),
+                                            ])
+                                            .when(engaged, |thumb| {
+                                                thumb.size(px(14.0)).ml(px(-7.0)).mt(px(-7.0))
+                                            })
+                                            .hover_motion(
+                                                (ElementId::Name(group.into()), "thumb"),
+                                                hovered || engaged,
+                                                |thumb, amount| thumb.opacity(amount),
+                                            ),
+                                    )
+                                    .hover_motion(
+                                        (ElementId::Name(group.into()), "track"),
+                                        hovered || engaged,
+                                        |track, amount| track.h(px(4.0 + 2.0 * amount)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Assets;
     use gpui_kit::component::slider::SliderState;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestEventExt, TestWindowExt};
     use gpui_kit::{
         AppContext, AssetSource, Context, Entity, IntoElement, ParentElement, Render, Styled,
         TestAppContext, Window, WindowOptions, div, point, px,
@@ -827,6 +904,7 @@ mod tests {
     #[gpui_kit::test]
     fn thin_slider_maps_click_and_drag_to_the_visible_track(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
         let (handle, view) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| SliderFixture {
@@ -839,6 +917,40 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let track = window.find("slider-bar-container").bounds();
+            window.hover("slider-bar-container", cx);
+            let thumb = window.find(("slider-thumb", 0u32)).bounds();
+            window.pointer_down(thumb.center(), gpui_kit::MouseButton::Left, cx);
+            window.pointer_move(
+                point(
+                    track.origin.x + track.size.width * 0.8,
+                    track.origin.y - px(20.0),
+                ),
+                Some(gpui_kit::MouseButton::Left),
+                cx,
+            );
+            assert_eq!(
+                window.find(("slider-thumb", 0u32)).bounds().size.height,
+                px(14.0),
+                "拖出轨道时保持抓住反馈"
+            );
+            assert_eq!(
+                window.find("slider-bar-container").bounds(),
+                track,
+                "悬停与拖动不改变命中区"
+            );
+            window.pointer_up(
+                point(
+                    track.origin.x + track.size.width * 0.8,
+                    track.origin.y - px(20.0),
+                ),
+                gpui_kit::MouseButton::Left,
+                cx,
+            );
+            assert_eq!(
+                window.find(("slider-thumb", 0u32)).bounds().size.height,
+                px(12.0),
+                "区域外松开后清除按住反馈"
+            );
             window.click_at(
                 "slider-bar-container",
                 point(track.size.width * 0.5, track.size.height * 0.5),

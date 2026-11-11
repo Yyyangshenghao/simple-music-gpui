@@ -47,8 +47,11 @@ const LOADING_IN: Duration = Duration::from_millis(400);
 const LOADING_OUT: Duration = Duration::from_millis(120);
 
 /// 主播放键圆盘的缩放：悬停略大，按下略小，都不改变命中区。
-const PLAY_HOVER_SCALE: f32 = 1.04;
-const PLAY_PRESS_SCALE: f32 = 0.95;
+const PLAY_HOVER_SCALE: f32 = 1.02;
+const PLAY_PRESS_SCALE: f32 = 0.97;
+/// 重点推荐卡片的特色反馈：小幅展开封面，箭头轻推；普通列表保持稳定。
+pub(crate) const FEATURED_FAN_SPREAD: f32 = 4.0;
+pub(crate) const FEATURED_CHEVRON_SHIFT: f32 = 1.0;
 /// 图形占圆盘直径的比例。
 const PLAY_GLYPH_RATIO: f32 = 0.54;
 /// 转圈占圆盘直径的比例。
@@ -124,6 +127,18 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
         )
     }
 
+    /// 状态底色保留主题透明度；opacity 已经乘以原 alpha，不能再重复相乘。
+    fn hover_surface(
+        self,
+        id: impl Into<ElementId>,
+        on: bool,
+        color: Hsla,
+    ) -> SpringAnimationElement<Self> {
+        self.hover_motion(id, on, move |element, amount| {
+            element.bg(surface_color(color, amount))
+        })
+    }
+
     /// 选择指示器滑到新位置；回调收到当前位置。
     fn slide_to(
         self,
@@ -133,6 +148,10 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
     ) -> SpringAnimationElement<Self> {
         self.with_spring(id, SpringAnimation::new(SLIDE_SPRING).to(target), apply)
     }
+}
+
+fn surface_color(color: Hsla, amount: f32) -> Hsla {
+    color.opacity(amount.clamp(0.0, 1.0))
 }
 
 pub(crate) fn lyrics_reveal_progress(open: bool, window: &mut Window, cx: &mut App) -> f32 {
@@ -544,7 +563,7 @@ pub enum Swap {
 }
 
 /// 按 `Swap` 包装图形。
-pub fn swap_glyph(glyph: Svg, swap: Swap) -> AnyElement {
+pub fn swap_glyph(glyph: gpui_kit::component::Icon, swap: Swap) -> AnyElement {
     match swap {
         Swap::None => glyph.into_any_element(),
         Swap::Fade(id) => glyph
@@ -555,7 +574,7 @@ pub fn swap_glyph(glyph: Svg, swap: Swap) -> AnyElement {
                     let scale = 0.88 + 0.12 * t;
                     glyph
                         .opacity(0.35 + 0.65 * t)
-                        .with_transformation(Transformation::scale(size(scale, scale)))
+                        .transform(Transformation::scale(size(scale, scale)))
                 },
             )
             .into_any_element(),
@@ -567,7 +586,7 @@ pub fn swap_glyph(glyph: Svg, swap: Swap) -> AnyElement {
                 let scale = 0.6 + 0.4 * (1.0 + (k + 1.0) * u * u * u + k * u * u);
                 glyph
                     .opacity((t * 3.0).min(1.0))
-                    .with_transformation(Transformation::scale(size(scale, scale)))
+                    .transform(Transformation::scale(size(scale, scale)))
             })
             .into_any_element(),
     }
@@ -798,8 +817,21 @@ fn add_rounded_quad(path: &mut PathBuilder, corners: [Point<Pixels>; 4], radii: 
 
 #[cfg(test)]
 mod tests {
-    use super::{GLYPH_BOX, KaraokeClock, lerp_color, morph_quads};
+    use super::{GLYPH_BOX, KaraokeClock, lerp_color, morph_quads, surface_color};
     use gpui_kit::{Hsla, rgb};
+
+    #[test]
+    fn hover_surface_preserves_theme_alpha() {
+        // 深色、浅色与沉浸歌词的悬停色，任何中间帧都不能比主题终态更浓。
+        for color in [0xffffff0f, 0x0000000b, 0xffffff14] {
+            let color: Hsla = gpui_kit::rgba(color).into();
+            assert_eq!(surface_color(color, 0.0).a, 0.0);
+            assert_eq!(surface_color(color, 1.0), color);
+            assert_eq!(surface_color(color, -0.1).a, 0.0);
+            assert_eq!(surface_color(color, 1.1), color);
+            assert!((surface_color(color, 0.5).a - color.a * 0.5).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn color_lerp_hits_both_ends_and_mixes_alpha() {
@@ -886,7 +918,7 @@ mod tests {
 
     #[test]
     fn animation_code_stays_in_this_module() {
-        const BANNED: [&str; 10] = [
+        const BANNED: [&str; 11] = [
             ".with_animation(",
             ".with_animations(",
             ".with_spring(",
@@ -898,6 +930,8 @@ mod tests {
             // 瞬间切换的悬停底色：行用 `veil`，按钮用 `Control`。
             ".hover(|",
             ".hover(move |",
+            // 颜色、显隐和几何变化统一走 hover_motion，避免组悬停瞬间跳变。
+            ".group_hover(",
         ];
         fn visit(dir: &std::path::Path, offenders: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
