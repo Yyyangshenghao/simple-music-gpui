@@ -35,6 +35,88 @@ pub struct PlaylistCursor {
 }
 
 impl Providers {
+    /// 专辑使用专属接口；返回完整曲序，绝不把专辑 ID 传入歌单分页器。
+    pub fn open_album(
+        &self,
+        source: OnlineSource,
+        id: &str,
+        epoch: u64,
+    ) -> Result<PlaylistPage, String> {
+        let session = self.session_for(source, epoch)?;
+        let page = match source {
+            OnlineSource::Netease => {
+                let id = valid_id(id).ok_or("网易云专辑 ID 无效")?;
+                let value = netease(&format!("/api/v1/album/{id}"), json!({}), &session.cookie)?;
+                netease_album_page(&value)?
+            }
+            OnlineSource::Qq => {
+                let id = super::account::valid_album_mid(id).ok_or("QQ 专辑 MID 无效")?;
+                let mut tracks = Vec::new();
+                let mut loaded = 0;
+                let mut title = String::from("QQ 专辑");
+                let mut creator = String::new();
+                let total = loop {
+                    self.session_for(source, epoch)?;
+                    let value = qq_request(
+                        &json!({
+                            "comm": {"ct":24, "cv":0},
+                            "albumSongs": {"module":"music.musichallAlbum.AlbumSongList", "method":"GetAlbumSongList",
+                                "param":{"albumMid":id,"begin":loaded,"num":300,"order":2}}
+                        }),
+                        &session.cookie,
+                    )?;
+                    self.session_for(source, epoch)?;
+                    let (songs, total) = qq_album_songs(&value)?;
+                    if total > MAX_TRACKS || loaded + songs.len() > MAX_TRACKS {
+                        return Err("专辑超过 10000 首读取上限".into());
+                    }
+                    if loaded == 0
+                        && let Some(song) = songs.first()
+                    {
+                        let song = song.get("songInfo").unwrap_or(song);
+                        title = song["album"]["name"].as_str().unwrap_or("QQ 专辑").into();
+                        creator = song["singer"]
+                            .as_array()
+                            .map(|artists| {
+                                artists
+                                    .iter()
+                                    .filter_map(|artist| artist["name"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" / ")
+                            })
+                            .unwrap_or_default();
+                    }
+                    if songs.len() > 300
+                        || (songs.is_empty() && loaded < total)
+                        || loaded + songs.len() > total
+                    {
+                        return Err("QQ 专辑分页异常，已停止读取".into());
+                    }
+                    loaded += songs.len();
+                    tracks.extend(songs.iter().filter_map(|song| map_track(source, song)));
+                    if loaded >= total {
+                        break total;
+                    }
+                };
+                PlaylistPage {
+                    title,
+                    creator,
+                    cover_url: Some(format!(
+                        "https://y.gtimg.cn/music/photo_new/T002R300x300M000{id}.jpg"
+                    )),
+                    total: Some(total),
+                    loaded,
+                    skipped: loaded - tracks.len(),
+                    limited: false,
+                    tracks,
+                    next: None,
+                }
+            }
+        };
+        self.session_for(source, epoch)?;
+        Ok(page)
+    }
+
     pub fn open_playlist(
         &self,
         source: OnlineSource,
@@ -280,6 +362,64 @@ impl Providers {
     }
 }
 
+fn netease_album_page(value: &Value) -> Result<PlaylistPage, String> {
+    let album = value
+        .get("album")
+        .filter(|album| album.is_object())
+        .ok_or("网易云未返回专辑资料")?;
+    let songs = value["songs"].as_array().ok_or("网易云未返回专辑曲目")?;
+    let total = count(&album["size"]).unwrap_or(songs.len());
+    if songs.len() > MAX_TRACKS || total > MAX_TRACKS {
+        return Err("专辑超过 10000 首读取上限".into());
+    }
+    if total != songs.len() {
+        return Err("网易云专辑曲目未完整返回，请稍后重试".into());
+    }
+    let tracks: Vec<_> = songs
+        .iter()
+        .filter_map(|song| map_track(OnlineSource::Netease, song))
+        .collect();
+    Ok(PlaylistPage {
+        title: album["name"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+            .ok_or("网易云专辑缺少名称")?
+            .into(),
+        creator: album["artists"]
+            .as_array()
+            .map(|artists| {
+                artists
+                    .iter()
+                    .filter_map(|artist| artist["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .unwrap_or_default(),
+        cover_url: super::playlist_cover_url(OnlineSource::Netease, album),
+        total: Some(total),
+        loaded: songs.len(),
+        skipped: songs.len() - tracks.len(),
+        limited: false,
+        tracks,
+        next: None,
+    })
+}
+
+fn qq_album_songs(value: &Value) -> Result<(&[Value], usize), String> {
+    let block = &value["albumSongs"];
+    if [&value["code"], &block["code"], &block["data"]["code"]]
+        .iter()
+        .any(|code| !code.is_null() && code.as_i64() != Some(0))
+    {
+        return Err("QQ 专辑读取被拒绝，请检查账号与访问权限".into());
+    }
+    let songs = block["data"]["songList"]
+        .as_array()
+        .ok_or("QQ 未返回专辑曲目")?;
+    let total = count(&block["data"]["totalNum"]).ok_or("QQ 未返回专辑曲目总数")?;
+    Ok((songs, total))
+}
+
 pub(super) fn count(value: &Value) -> Option<usize> {
     value
         .as_u64()
@@ -419,6 +559,55 @@ fn playlist_id(source: OnlineSource, input: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use rodio::Source;
+
+    #[test]
+    fn album_tracks_preserve_duplicate_positions_and_report_unmapped_items() {
+        let song = json!({"id":123, "name":"曲目", "ar":[{"name":"歌手"}], "dt":123000});
+        let page = netease_album_page(&json!({
+            "album":{"name":"专辑","size":3}, "songs":[song.clone(), song, {"name":"缺少身份"}]
+        }))
+        .unwrap();
+        assert_eq!(page.loaded, 3);
+        assert_eq!(page.skipped, 1);
+        assert_eq!(page.tracks.len(), 2);
+        assert!(page.tracks[0].same_song(&page.tracks[1]));
+        assert!(page.next.is_none());
+        assert!(
+            netease_album_page(&json!({"album":{"name":"未完整专辑","size":4},"songs":[]}))
+                .is_err()
+        );
+        assert!(netease_album_page(&json!({"album":{"name":"缺曲目"}})).is_err());
+    }
+
+    #[test]
+    fn qq_album_response_rejects_denial_and_missing_totals() {
+        assert!(
+            qq_album_songs(
+                &json!({"code":0,"albumSongs":{"code":0,"data":{"songList":[],"totalNum":0}}})
+            )
+            .is_ok()
+        );
+        assert!(
+            qq_album_songs(
+                &json!({"code":0,"albumSongs":{"code":1000,"data":{"songList":[],"totalNum":0}}})
+            )
+            .is_err()
+        );
+        assert!(
+            qq_album_songs(&json!({"code":0,"albumSongs":{"code":0,"data":{"songList":[]}}}))
+                .is_err()
+        );
+        assert!(
+            Providers::default()
+                .open_album(OnlineSource::Netease, "001albumMID", 0)
+                .is_err()
+        );
+        assert!(
+            Providers::default()
+                .open_album(OnlineSource::Qq, "../path", 0)
+                .is_err()
+        );
+    }
 
     #[test]
     fn share_text_and_shortlink_redirects_remain_source_bound() {

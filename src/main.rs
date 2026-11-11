@@ -60,7 +60,7 @@ actions!(simple_music, [Quit, TogglePerfMonitor, FocusSearch]);
 enum Filter {
     /// 当前平台账号创建的歌单。
     Playlists,
-    /// 当前平台账号收藏的歌单。
+    /// 当前平台账号收藏的歌单与专辑。
     Collected,
     /// 本机最近播放记录。
     Recent,
@@ -384,6 +384,8 @@ struct MusicDemo {
     /// 主视图的根焦点；离开搜索页时焦点交还到这里。
     focus: FocusHandle,
     library_shelf: Option<interface::LibraryShelf>,
+    library_albums: bool,
+    album_shelf: Option<interface::AlbumShelf>,
     /// 一级导航“资料库”回到的分类：上次停留的歌单/收藏/最近/本地。
     library_section: Filter,
     library_shelf_cancel: Option<Arc<AtomicBool>>,
@@ -505,6 +507,7 @@ impl MusicDemo {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.search_sequence += 1;
+                        this.playlist_loading = false;
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => this.load_playlist(false, window, cx),
@@ -645,6 +648,8 @@ impl MusicDemo {
             library_sort_open: false,
             library_source: OnlineSource::Netease,
             library_shelf: None,
+            library_albums: false,
+            album_shelf: None,
             library_section: Filter::Playlists,
             library_shelf_cancel: None,
             search,
@@ -818,6 +823,7 @@ impl MusicDemo {
         self.clear_discovery();
         self.online_results.clear();
         self.playlist = None;
+        self.playlist_loading = false;
         self.user_playlists = None;
         self.user_playlists_open = false;
         self.cancel_qishui_qr();
@@ -1278,8 +1284,10 @@ impl MusicDemo {
                 .await;
                 let next = view
                     .update(cx, |this, cx| {
-                        if this.search_sequence != sequence
-                            || this.selected_source() != Some(source)
+                        if this.search_sequence != sequence {
+                            return None;
+                        }
+                        if this.selected_source() != Some(source)
                             || !this.providers.is_current(source, epoch)
                         {
                             this.playlist_loading = false;
@@ -2015,6 +2023,7 @@ impl MusicDemo {
         self.clear_discovery();
         self.replace_online_results(Vec::new());
         self.playlist = None;
+        self.playlist_loading = false;
         self.user_playlists = None;
         let result = self
             .playback
@@ -4212,25 +4221,26 @@ mod ui_tests {
                         .set_cookie(source, "MUSIC_U=fixture")
                         .unwrap();
                     view.home_feed.key = Some((source, view.providers.epoch(source)));
-                    view.home_feed.playlists.shown = Some(
+                    view.home_feed.recommendations.shown = Some(
                         (0..100)
-                            .map(|index| crate::providers::UserPlaylist {
+                            .map(|index| crate::providers::DiscoveryPlaylist {
+                                source,
                                 id: index.to_string(),
                                 title: "用于检查卡片两行换行的完整歌单名称".into(),
                                 creator: String::new(),
                                 cover_url: None,
                                 count: Some(10),
-                                subscribed: false,
                             })
                             .collect(),
                     );
                 });
                 window.render_frame(cx);
                 // 磁贴高度固定，长标题只换行到两行，不撑高网格。
-                let tile = window.find(("home-playlist", 0usize)).bounds().size;
+                let tile = window.find(("recommend", 0usize)).bounds().size;
                 assert_eq!(tile.height, px(crate::interface::TILE_HEIGHT));
-                assert!(window.try_find(("home-playlist", 11usize)).is_some());
-                assert!(window.try_find(("home-playlist", 12usize)).is_none());
+                assert!(window.try_find(("recommend", 1usize)).is_some());
+                assert!(window.try_find(("recommend", 10usize)).is_none());
+                assert!(window.try_find("home-all-playlists").is_none());
                 let play = window.find("play-pause").bounds();
                 let progress = window
                     .within("progress-line")
@@ -4257,7 +4267,7 @@ mod ui_tests {
             domain::NeteaseSongId,
             interface::{HomeDaily, HomeReply},
             library::{AudioInput, OnlineTrack, demo_tracks},
-            providers::{DiscoveryPlaylist, UserPlaylist},
+            providers::DiscoveryPlaylist,
         };
         cx.update(gpui_kit::init);
         let (handle, view) = cx.update(|cx| {
@@ -4280,8 +4290,9 @@ mod ui_tests {
                 )
             });
             let playlists = |id: &str| {
-                HomeReply::Playlists(Ok((0..12)
-                    .map(|index| UserPlaylist {
+                HomeReply::Recommendations(Ok((0..12)
+                    .map(|index| DiscoveryPlaylist {
+                        source,
                         id: if index == 0 {
                             id.into()
                         } else {
@@ -4291,7 +4302,6 @@ mod ui_tests {
                         creator: String::new(),
                         cover_url: None,
                         count: None,
-                        subscribed: false,
                     })
                     .collect()))
             };
@@ -4310,7 +4320,7 @@ mod ui_tests {
             window.render_frame(cx);
             let scrolled = view.read(cx).home_feed.scroll.offset();
             assert!(scrolled.y < px(0.0));
-            let original = window.find(("home-playlist", 0usize)).bounds();
+            let original = window.find(("recommend", 0usize)).bounds();
             view.update(cx, |this, _| {
                 let items = ["2", "3"].map(|id| DiscoveryPlaylist {
                     source,
@@ -4339,7 +4349,7 @@ mod ui_tests {
                 assert!(this.playback_state.queue.is_empty());
             });
             window.render_frame(cx);
-            assert_eq!(window.find(("home-playlist", 0usize)).bounds(), original);
+            assert_eq!(window.find(("recommend", 0usize)).bounds(), original);
             assert!(window.try_find(("recommend", 1usize)).is_some());
             view.update(cx, |this, _| {
                 assert!(this.accept_home_reply(
@@ -4351,18 +4361,21 @@ mod ui_tests {
                 this.home_cancel = None;
             });
             window.render_frame(cx);
-            assert_eq!(window.find(("home-playlist", 0usize)).bounds(), original);
+            assert_eq!(window.find(("recommend", 0usize)).bounds(), original);
             window.click("home-refresh", cx);
             let refresh = view.update(cx, |this, _| {
                 let refresh = this.home_cancel.clone().unwrap();
                 assert!(!this.accept_home_reply(source, epoch, &batch, playlists("3")));
                 assert!(this.accept_home_reply(source, epoch, &refresh, playlists("4")));
-                assert_eq!(this.home_feed.playlists.shown.as_ref().unwrap()[0].id, "1");
+                assert_eq!(
+                    this.home_feed.recommendations.shown.as_ref().unwrap()[0].id,
+                    "1"
+                );
                 refresh
             });
             window.render_frame(cx);
             assert_eq!(view.read(cx).home_feed.scroll.offset(), scrolled);
-            assert_eq!(window.find(("home-playlist", 0usize)).bounds(), original);
+            assert_eq!(window.find(("recommend", 0usize)).bounds(), original);
             window.click(("discovery", 0usize), cx);
             window.render_frame(cx);
             window.find("play-all");
@@ -4373,11 +4386,14 @@ mod ui_tests {
             view.update(cx, |this, cx| {
                 this.select_filter(Filter::Netease, cx);
                 this.ensure_home(window, cx);
-                assert_eq!(this.home_feed.playlists.shown.as_ref().unwrap()[0].id, "4");
+                assert_eq!(
+                    this.home_feed.recommendations.shown.as_ref().unwrap()[0].id,
+                    "4"
+                );
                 assert!(!this.accept_home_reply(source, epoch, &refresh, playlists("5")));
                 this.providers.clear_cookie(source);
                 this.ensure_home(window, cx);
-                assert!(this.home_feed.playlists.shown.is_none());
+                assert!(this.home_feed.recommendations.shown.is_none());
                 assert!(!this.accept_home_reply(source, epoch, &refresh, playlists("6")));
             });
             window.render_frame(cx);
@@ -4609,10 +4625,39 @@ mod ui_tests {
             assert!(window.try_find(("library-playlist", 0usize)).is_some());
             assert!(window.try_find(("library-playlist", 2usize)).is_some());
             assert!(window.try_find(("library-playlist", 1usize)).is_none());
+            view.update(cx, |view, _| {
+                let source = view.library_source;
+                view.album_shelf = Some(crate::interface::AlbumShelf::loaded(
+                    source,
+                    view.providers.epoch(source),
+                    vec![crate::providers::UserAlbum {
+                        id: "album-mid".into(),
+                        title: "收藏专辑".into(),
+                        artist: "歌手".into(),
+                        cover_url: None,
+                        count: Some(8),
+                    }],
+                ));
+            });
             window.click("collected", cx);
             window.render_frame(cx);
+            assert!(window.try_find("collection-albums").is_some());
             assert!(window.try_find(("library-playlist", 1usize)).is_some());
             assert!(window.try_find(("library-playlist", 0usize)).is_none());
+            window.click("collection-albums", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("library-album", 0usize)).is_some());
+            assert!(window.try_find(("library-playlist", 1usize)).is_none());
+            window.click("playlists", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("collection-albums").is_none());
+            assert!(window.try_find(("library-playlist", 0usize)).is_some());
+            window.click("collected", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("library-album", 0usize)).is_some());
+            window.click("collection-playlists", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("library-playlist", 1usize)).is_some());
             assert!(
                 view.read(cx)
                     .library_shelf
@@ -4805,15 +4850,15 @@ mod ui_tests {
                 view.receive_playback(window, cx);
                 view.select_filter(Filter::Netease, cx);
                 view.ensure_home(window, cx);
-                view.home_feed.playlists.shown = Some(
+                view.home_feed.recommendations.shown = Some(
                     (0..12)
-                        .map(|index| crate::providers::UserPlaylist {
+                        .map(|index| crate::providers::DiscoveryPlaylist {
+                            source: crate::OnlineSource::Netease,
                             id: index.to_string(),
                             title: format!("歌单 {index}"),
                             creator: String::new(),
                             cover_url: None,
                             count: None,
-                            subscribed: false,
                         })
                         .collect(),
                 );
@@ -4824,7 +4869,7 @@ mod ui_tests {
                     source,
                     view.providers.epoch(source),
                     &batch,
-                    crate::interface::HomeReply::Playlists(Ok(Vec::new())),
+                    crate::interface::HomeReply::Recommendations(Ok(Vec::new())),
                 ));
                 view.lyrics = crate::lyrics::Lyrics::parse(
                     "[00:00]把那些还未说完的话留给正在慢慢苏醒的清晨",
@@ -5180,6 +5225,15 @@ mod ui_tests {
             window.find("play-all");
             window.find("toggle-lyrics");
             assert!(window.try_find("my-playlists").is_none());
+            let sequence = view.update(cx, |view, _| {
+                view.playlist_loading = true;
+                view.search_sequence
+            });
+            window.render_frame(cx);
+            window.click("cancel-playlist", cx);
+            assert!(!view.read(cx).playlist_loading);
+            assert!(view.read(cx).search_sequence > sequence);
+            assert_eq!(view.read(cx).online_results.len(), 120);
             view.update(cx, |view, cx| view.load_user_playlists(false, window, cx));
             window.render_frame(cx);
             assert!(view.read(cx).account_open);

@@ -14,6 +14,15 @@ pub struct UserPlaylist {
     pub subscribed: bool,
 }
 
+/// 专辑 ID 只交给专辑读取入口，不作为歌单 ID 使用。
+pub struct UserAlbum {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub cover_url: Option<String>,
+    pub count: Option<usize>,
+}
+
 pub struct UserPlaylistPage {
     pub playlists: Vec<UserPlaylist>,
     pub next: Option<UserPlaylistCursor>,
@@ -31,6 +40,80 @@ pub struct UserPlaylistCursor {
 }
 
 impl Providers {
+    /// 参照 Simple Music 的收藏专辑读取；有界分页，每页绑定发起时的账号。
+    pub fn user_albums(&self, source: OnlineSource, epoch: u64) -> Result<Vec<UserAlbum>, String> {
+        let session = self.session_for(source, epoch)?;
+        if session.cookie.is_empty() {
+            return Err("请先登录当前平台，再读取收藏专辑".into());
+        }
+        let user = match source {
+            OnlineSource::Netease => netease_uid(&session.cookie)?,
+            OnlineSource::Qq => valid_id(&qq_uin(&cookie_map(&session.cookie)))
+                .ok_or("QQ Cookie 缺少有效的账号标识")?,
+        };
+        let page_size = if source == OnlineSource::Qq {
+            60
+        } else {
+            PAGE_SIZE
+        };
+        let mut albums = Vec::new();
+        let mut offset = 0;
+        loop {
+            self.session_for(source, epoch)?;
+            let value = match source {
+                OnlineSource::Netease => netease(
+                    "/api/album/sublist",
+                    json!({"limit": page_size, "offset": offset, "total": true}),
+                    &session.cookie,
+                )?,
+                OnlineSource::Qq => read_json(
+                    client()?
+                        .get("https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg")
+                        .header("Referer", "https://y.qq.com/portal/profile.html")
+                        .header("Cookie", &session.cookie)
+                        .query(&[
+                            ("userid", user.clone()),
+                            ("loginUin", user.clone()),
+                            ("ct", "20".into()),
+                            ("cid", "205360956".into()),
+                            ("reqtype", "2".into()),
+                            ("sin", offset.to_string()),
+                            ("ein", (offset + page_size - 1).to_string()),
+                            ("format", "json".into()),
+                            ("g_tk", "5381".into()),
+                            ("inCharset", "utf8".into()),
+                            ("outCharset", "utf-8".into()),
+                        ])
+                        .send()
+                        .map_err(|_| "QQ 收藏专辑请求失败或超时")?,
+                )?,
+            };
+            self.session_for(source, epoch)?;
+            let (items, more) = album_items(source, &value)?;
+            if items.len() > page_size || (items.is_empty() && more) {
+                return Err("收藏专辑分页异常，已停止读取".into());
+            }
+            if offset + items.len() > MAX_PLAYLISTS
+                || (more && offset + items.len() >= MAX_PLAYLISTS)
+            {
+                return Err("收藏专辑超过 2000 项读取上限".into());
+            }
+            for item in items {
+                let album = map_album(source, item).ok_or("收藏专辑包含无效的专辑资料")?;
+                if !albums
+                    .iter()
+                    .any(|existing: &UserAlbum| existing.id == album.id)
+                {
+                    albums.push(album);
+                }
+            }
+            if !more {
+                return Ok(albums);
+            }
+            offset += items.len();
+        }
+    }
+
     pub fn user_playlists(
         &self,
         source: OnlineSource,
@@ -149,6 +232,89 @@ impl Providers {
     }
 }
 
+fn album_items(source: OnlineSource, value: &Value) -> Result<(&[Value], bool), String> {
+    match source {
+        OnlineSource::Netease => Ok((
+            value["data"]
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or("网易云未返回收藏专辑列表")?,
+            value["hasMore"]
+                .as_bool()
+                .ok_or("网易云未返回专辑分页状态")?,
+        )),
+        OnlineSource::Qq => {
+            if [&value["code"], &value["subcode"], &value["data"]["code"]]
+                .iter()
+                .any(|code| !code.is_null() && code.as_i64() != Some(0))
+            {
+                return Err("QQ 收藏专辑读取被拒绝，请检查登录状态".into());
+            }
+            let data = &value["data"];
+            let more = data["has_more"]
+                .as_bool()
+                .or_else(|| count(&data["has_more"]).map(|n| n > 0))
+                .ok_or("QQ 未返回专辑分页状态")?;
+            Ok((
+                data["albumlist"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .ok_or("QQ 未返回收藏专辑列表")?,
+                more,
+            ))
+        }
+    }
+}
+
+pub(super) fn valid_album_mid(raw: &str) -> Option<String> {
+    ((1..=128).contains(&raw.len()) && raw.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| raw.to_string())
+}
+
+pub(super) fn map_album(source: OnlineSource, item: &Value) -> Option<UserAlbum> {
+    let (id, title, artist, cover_url, count) = match source {
+        OnlineSource::Netease => (
+            valid_id(&super::id_text(&item["id"])?)?,
+            item["name"].as_str()?,
+            item["artists"]
+                .as_array()
+                .map(|artists| {
+                    artists
+                        .iter()
+                        .filter_map(|artist| artist["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+                .unwrap_or_default(),
+            super::playlist_cover_url(source, item),
+            count(&item["size"]),
+        ),
+        OnlineSource::Qq => {
+            let id = valid_album_mid(item["albummid"].as_str()?)?;
+            let cover_url = Some(format!(
+                "https://y.gtimg.cn/music/photo_new/T002R300x300M000{id}.jpg"
+            ));
+            (
+                id,
+                item["albumname"].as_str()?,
+                item["singername"].as_str().unwrap_or_default().into(),
+                cover_url,
+                count(&item["songnum"]),
+            )
+        }
+    };
+    if title.trim().is_empty() {
+        return None;
+    }
+    Some(UserAlbum {
+        id,
+        title: title.into(),
+        artist,
+        cover_url,
+        count,
+    })
+}
+
 pub(super) fn netease_uid(cookie: &str) -> Result<String, String> {
     let value = netease("/api/nuser/account/get", json!({}), cookie)?;
     super::id_text(&value["profile"]["userId"])
@@ -227,6 +393,77 @@ pub(super) fn map_playlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collected_albums_keep_album_identity_and_sanitize_covers() {
+        let album = map_album(
+            OnlineSource::Netease,
+            &json!({
+                "id":123,"name":"专辑","size":2,"artists":[{"name":"甲"},{"name":"乙"}],
+                "picUrl":"http://p3.music.126.net/album.jpg?token=private"
+            }),
+        )
+        .unwrap();
+        assert_eq!(album.id, "123");
+        assert_eq!(album.artist, "甲 / 乙");
+        assert_eq!(album.count, Some(2));
+        assert_eq!(
+            album.cover_url.as_deref(),
+            Some("https://p3.music.126.net/album.jpg")
+        );
+        let album = map_album(
+            OnlineSource::Qq,
+            &json!({"albummid":"001albumMID", "albumname":"QQ 专辑","songnum":4}),
+        )
+        .unwrap();
+        assert_eq!(album.id, "001albumMID");
+        assert_eq!(album.count, Some(4));
+        assert!(
+            map_album(
+                OnlineSource::Qq,
+                &json!({"albummid":"../path", "albumname":"危险 ID"})
+            )
+            .is_none()
+        );
+        assert!(
+            map_album(
+                OnlineSource::Netease,
+                &json!({"id":"001albumMID", "name":"错误来源"})
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn albums_distinguish_empty_lists_from_denied_or_malformed_responses() {
+        assert!(
+            album_items(OnlineSource::Netease, &json!({"data":[],"hasMore":false}))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert!(album_items(OnlineSource::Netease, &json!({"data":[]})).is_err());
+        assert!(
+            album_items(
+                OnlineSource::Qq,
+                &json!({"code":1000,"data":{"albumlist":[],"has_more":0}})
+            )
+            .is_err()
+        );
+        assert!(
+            album_items(
+                OnlineSource::Qq,
+                &json!({"code":0,"data":{"albumlist":[],"has_more":0}})
+            )
+            .unwrap()
+            .0
+            .is_empty()
+        );
+        assert!(album_items(OnlineSource::Qq, &json!({"code":0,"data":{"has_more":0}})).is_err());
+        let providers = Providers::default();
+        assert!(providers.user_albums(OnlineSource::Netease, 0).is_err());
+        assert!(providers.user_albums(OnlineSource::Qq, 0).is_err());
+    }
 
     #[test]
     fn account_lists_preserve_private_playlists_and_distinguish_qq_liked() {

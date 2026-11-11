@@ -21,8 +21,7 @@ pub(crate) struct HomeFeed {
     pub(crate) key: Option<(OnlineSource, u64)>,
     visible: bool,
     pub(crate) scroll: ScrollHandle,
-    recommendations: HomeSection<Vec<DiscoveryPlaylist>>,
-    pub(crate) playlists: HomeSection<Vec<providers::UserPlaylist>>,
+    pub(crate) recommendations: HomeSection<Vec<DiscoveryPlaylist>>,
     daily: HomeSection<HomeDaily>,
     radar: HomeSection<HomeRadar>,
     charts: HomeSection<Vec<DiscoveryPlaylist>>,
@@ -32,7 +31,6 @@ pub(crate) struct HomeFeed {
 impl HomeFeed {
     fn enter(&mut self) {
         self.visible = true;
-        self.playlists.enter();
         self.recommendations.enter();
         self.daily.enter();
         self.radar.enter();
@@ -85,7 +83,6 @@ impl<T> HomeSection<T> {
 
 #[derive(Clone, Copy)]
 enum HomePart {
-    Playlists,
     Recommendations,
     Daily,
     Radar,
@@ -106,7 +103,6 @@ pub(crate) struct HomeRadar {
 }
 
 pub(crate) enum HomeReply {
-    Playlists(Result<Vec<providers::UserPlaylist>, String>),
     Recommendations(Result<Vec<DiscoveryPlaylist>, String>),
     Daily(Result<HomeDaily, String>),
     Radar(Result<HomeRadar, String>),
@@ -125,11 +121,6 @@ impl HomePart {
         let discovery = |id| providers.load_discovery(source, id, epoch);
         let invalid = || "推荐响应与入口不匹配".to_string();
         match self {
-            Self::Playlists => HomeReply::Playlists(
-                providers
-                    .user_playlists(source, epoch)
-                    .map(|page| page.playlists),
-            ),
             Self::Recommendations => {
                 HomeReply::Recommendations(discovery("playlists").and_then(|content| {
                     match content {
@@ -215,6 +206,34 @@ pub(crate) struct LibraryShelf {
     playlists: Vec<providers::UserPlaylist>,
     error: Option<String>,
     limited: bool,
+}
+
+/// 收藏专辑独立于账号歌单读取，响应只写回发起时的请求与账号。
+pub(crate) struct AlbumShelf {
+    source: OnlineSource,
+    epoch: u64,
+    loading: bool,
+    albums: Vec<providers::UserAlbum>,
+    error: Option<String>,
+    request: Arc<()>,
+}
+
+#[cfg(test)]
+impl AlbumShelf {
+    pub(crate) fn loaded(
+        source: OnlineSource,
+        epoch: u64,
+        albums: Vec<providers::UserAlbum>,
+    ) -> Self {
+        Self {
+            source,
+            epoch,
+            albums,
+            loading: false,
+            error: None,
+            request: Arc::new(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -693,10 +712,6 @@ impl MusicDemo {
     ) {
         let surfaces = self.providers.discovery_surfaces(source);
         let mut parts = Vec::new();
-        if self.providers.has_cookie(source) && (refresh || self.home_feed.playlists.unrequested())
-        {
-            parts.push(HomePart::Playlists);
-        }
         for (id, part, unrequested) in [
             (
                 "playlists",
@@ -796,7 +811,6 @@ impl MusicDemo {
             return false;
         }
         match reply {
-            HomeReply::Playlists(result) => self.home_feed.playlists.receive(result),
             HomeReply::Recommendations(result) => self.home_feed.recommendations.receive(result),
             HomeReply::Daily(result) => self.home_feed.daily.receive(result),
             HomeReply::Radar(result) => self.home_feed.radar.receive(result),
@@ -981,12 +995,12 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    /// 资料库内的二级分段：创建的歌单、收藏的歌单、最近播放与本地音乐同属“我的”。
+    /// 资料库内的二级分段；收藏内部再区分歌单与专辑。
     fn library_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let items: [(&'static str, &'static str, Filter); 4] = [
             ("playlists", "我的歌单", Filter::Playlists),
-            ("collected", "收藏歌单", Filter::Collected),
+            ("collected", "我的收藏", Filter::Collected),
             ("recent", "最近播放", Filter::Recent),
             ("local", "本地音乐", Filter::Local),
         ];
@@ -1774,7 +1788,6 @@ impl MusicDemo {
         let loading = self.home_cancel.is_some();
         let feed = &self.home_feed;
         let has_error = [
-            &feed.playlists.error,
             &feed.recommendations.error,
             &feed.daily.error,
             &feed.radar.error,
@@ -1783,8 +1796,7 @@ impl MusicDemo {
         ]
         .into_iter()
         .any(Option::is_some);
-        let has_updates = feed.playlists.next.is_some()
-            || feed.recommendations.next.is_some()
+        let has_updates = feed.recommendations.next.is_some()
             || feed.daily.next.is_some()
             || feed.radar.next.is_some()
             || feed.charts.next.is_some()
@@ -1848,7 +1860,7 @@ impl MusicDemo {
                             )
                             .child(div().text_size(px(12.0)).text_color(p.secondary).child(
                                 if discovery {
-                                    "先逛逛榜单与新歌，登录后还可获取每日推荐、私人雷达和你的歌单。"
+                                    "先逛逛榜单与新歌，登录后还可获取每日推荐和私人雷达。"
                                 } else {
                                     "登录后查看你的歌单；未登录仍可搜索与播放本地音乐。"
                                 },
@@ -1934,7 +1946,7 @@ impl MusicDemo {
                     .w_full()
                     .gap(px(8.0))
                     .child(section_header("为你推荐的歌单", Some(all), &p))
-                    // 先到的「我的歌单」不会被随后填入的推荐卡片推走。
+                    // 预留两行高度，推荐返回时不推移下方公共分区。
                     .child(
                         div()
                             .when(signed_in, |body| {
@@ -1942,61 +1954,6 @@ impl MusicDemo {
                             })
                             .child(body),
                     )
-                    .into_any_element(),
-            );
-        }
-        let all_playlists = ui::push_button("home-all-playlists", "全部", false, cx)
-            .h(px(26.0))
-            .disabled(!signed_in)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.home_matches(source, epoch) {
-                    this.home = false;
-                    this.load_user_playlists(false, window, cx);
-                }
-            }));
-        let my_playlists = feed.playlists.shown.as_deref().unwrap_or_default();
-        let playlists = if my_playlists.is_empty() {
-            placeholder(if let Some(error) = &feed.playlists.error {
-                error.clone().into()
-            } else if loading && feed.playlists.unrequested() {
-                "正在读取我的歌单…".into()
-            } else if signed_in {
-                "暂时没有读取到歌单".into()
-            } else {
-                "登录后查看你的歌单".into()
-            })
-        } else {
-            let mut tiles = Vec::new();
-            // 首页只预览前 12 张，完整列表从“全部”进入。
-            for (index, item) in my_playlists.iter().take(12).enumerate() {
-                let id = item.id.clone();
-                tiles.push(
-                    self.playlist_tile(
-                        ("home-playlist", index),
-                        item.cover_url.as_deref(),
-                        item.title.clone().into(),
-                        item.count.map_or("—".into(), |count| format!("{count} 首")),
-                        tile_width,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.home_matches(source, epoch) {
-                            this.playlist_input
-                                .update(cx, |input, cx| input.set_value(id.clone(), window, cx));
-                            this.load_playlist(false, window, cx);
-                        }
-                    })),
-                );
-            }
-            grid(tiles)
-        };
-        if signed_in {
-            sections.push(
-                v_flex()
-                    .w_full()
-                    .gap(px(8.0))
-                    .child(section_header("我的歌单", Some(all_playlists), &p))
-                    .child(playlists)
                     .into_any_element(),
             );
         }
@@ -2138,7 +2095,249 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    /// 进入我的库歌单/收藏页时按平台与账号 epoch 读取；已缓存或未登录时不发请求。
+    fn collection_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .gap(px(6.0))
+            .children(
+                [
+                    (false, "collection-playlists", "歌单"),
+                    (true, "collection-albums", "专辑"),
+                ]
+                .into_iter()
+                .map(|(albums, id, label)| {
+                    ui::push_button(id, label, self.library_albums == albums, cx)
+                        .h(px(28.0))
+                        .toggled(self.library_albums == albums)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.library_albums = albums;
+                            this.playlists_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            this.ensure_library_shelf(cx);
+                            cx.notify();
+                        }))
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn ensure_library_albums(&mut self, cx: &mut Context<Self>) {
+        let source = self.library_source;
+        let epoch = self.providers.epoch(source);
+        if self.providers.has_cookie(source)
+            && !self
+                .album_shelf
+                .as_ref()
+                .is_some_and(|shelf| shelf.source == source && shelf.epoch == epoch)
+        {
+            self.load_library_albums(cx);
+        }
+    }
+
+    fn load_library_albums(&mut self, cx: &mut Context<Self>) {
+        let source = self.library_source;
+        let epoch = self.providers.epoch(source);
+        let previous = self
+            .album_shelf
+            .take()
+            .filter(|shelf| shelf.source == source && shelf.epoch == epoch)
+            .map(|shelf| shelf.albums)
+            .unwrap_or_default();
+        let request = Arc::new(());
+        self.album_shelf = Some(AlbumShelf {
+            source,
+            epoch,
+            loading: true,
+            albums: previous,
+            error: None,
+            request: request.clone(),
+        });
+        let providers = self.providers.clone();
+        let task = io_pool::run(move || providers.user_albums(source, epoch));
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            view.update(cx, |this, cx| {
+                if !this.providers.is_current(source, epoch) {
+                    return;
+                }
+                let Some(shelf) = this
+                    .album_shelf
+                    .as_mut()
+                    .filter(|shelf| Arc::ptr_eq(&shelf.request, &request))
+                else {
+                    return;
+                };
+                shelf.loading = false;
+                match result {
+                    Ok(albums) => shelf.albums = albums,
+                    Err(error) => shelf.error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_library_album(
+        &mut self,
+        source: OnlineSource,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_history();
+        self.select_filter(source_filter(source), cx);
+        self.page = Page::Library;
+        self.home = false;
+        self.playlist_loading = true;
+        let sequence = self.search_sequence;
+        let epoch = self.providers.epoch(source);
+        let providers = self.providers.clone();
+        let task = io_pool::run(move || providers.open_album(source, &id, epoch));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            view.update(cx, |this, cx| {
+                if this.search_sequence != sequence
+                    || this.selected_source() != Some(source)
+                    || !this.providers.is_current(source, epoch)
+                {
+                    return;
+                }
+                this.playlist_loading = false;
+                match result {
+                    Ok(page) => this.accept_playlist_page(page, false),
+                    Err(error) => this.message = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn library_albums_view(&self, inner: f32, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
+        let source = self.library_source;
+        let signed_in = self.providers.has_cookie(source);
+        let shelf = self
+            .album_shelf
+            .as_ref()
+            .filter(|shelf| shelf.source == source && shelf.epoch == self.providers.epoch(source));
+        let (columns, tile_width) = tile_columns(inner);
+        if !signed_in {
+            return empty_state(
+                "icons/circle-user.svg",
+                format!("登录{}后查看收藏的专辑", source.label()),
+                "在音源与账号中登录后，可读取平台收藏。",
+                Some(
+                    ui::push_button("library-login", "去登录", true, cx).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.push_history();
+                            this.select_filter(source_filter(source), cx);
+                            this.account_open = true;
+                            cx.notify();
+                        },
+                    )),
+                ),
+                &p,
+            )
+            .into_any_element();
+        }
+        let albums = shelf
+            .map(|shelf| shelf.albums.as_slice())
+            .unwrap_or_default();
+        if albums.is_empty() {
+            let (title, hint) = if shelf.is_some_and(|shelf| shelf.loading) {
+                ("正在读取收藏的专辑", "请稍候。".to_string())
+            } else if let Some(error) = shelf.and_then(|shelf| shelf.error.clone()) {
+                ("暂时无法读取收藏的专辑", error)
+            } else {
+                (
+                    "还没有收藏的专辑",
+                    "在平台收藏的专辑会显示在这里。".to_string(),
+                )
+            };
+            return empty_state("icons/music.svg", title, hint, None, &p).into_any_element();
+        }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .children(
+                shelf
+                    .and_then(|shelf| shelf.error.as_ref())
+                    .map(|error| notice(error.clone(), &p)),
+            )
+            .child(
+                uniform_list(
+                    "library-album-grid",
+                    albums.len().div_ceil(columns),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|row| {
+                                let mut cards = Vec::new();
+                                if let Some(shelf) = this.album_shelf.as_ref().filter(|shelf| {
+                                    shelf.source == this.library_source
+                                        && shelf.epoch == this.providers.epoch(this.library_source)
+                                }) {
+                                    for (index, album) in shelf
+                                        .albums
+                                        .iter()
+                                        .enumerate()
+                                        .skip(row * columns)
+                                        .take(columns)
+                                    {
+                                        let source = shelf.source;
+                                        let id = album.id.clone();
+                                        cards.push(
+                                            this.playlist_tile(
+                                                ("library-album", index),
+                                                album.cover_url.as_deref(),
+                                                album.title.clone().into(),
+                                                album.count.map_or_else(
+                                                    || album.artist.clone(),
+                                                    |count| {
+                                                        if album.artist.is_empty() {
+                                                            format!("{count} 首")
+                                                        } else {
+                                                            format!("{count} 首 · {}", album.artist)
+                                                        }
+                                                    },
+                                                ),
+                                                tile_width,
+                                                cx,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_library_album(
+                                                        source,
+                                                        id.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        );
+                                    }
+                                }
+                                h_flex()
+                                    .h(px(TILE_HEIGHT + TILE_GAP))
+                                    .gap(px(TILE_GAP))
+                                    .items_start()
+                                    .children(cards)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.playlists_scroll)
+                .flex_1()
+                .h_full(),
+            )
+            .into_any_element()
+    }
+
+    /// 进入资料库时按平台与账号 epoch 读取，收藏专辑独立缓存。
     pub(crate) fn ensure_library_shelf(&mut self, cx: &mut Context<Self>) {
         if self.page != Page::Library
             || !matches!(self.filter, Filter::Playlists | Filter::Collected)
@@ -2147,6 +2346,10 @@ impl MusicDemo {
         }
         let source = self.library_source;
         let epoch = self.providers.epoch(source);
+        if self.filter == Filter::Collected && self.library_albums {
+            self.ensure_library_albums(cx);
+            return;
+        }
         if self
             .library_shelf
             .as_ref()
@@ -2160,6 +2363,10 @@ impl MusicDemo {
 
     /// 读取全部账号歌单分页；刷新时保留已有卡片，旧请求由取消标记与平台/epoch 双重丢弃。
     fn load_library_shelf(&mut self, cx: &mut Context<Self>) {
+        if self.filter == Filter::Collected && self.library_albums {
+            self.load_library_albums(cx);
+            return;
+        }
         let source = self.library_source;
         let epoch = self.providers.epoch(source);
         if let Some(cancel) = self.library_shelf_cancel.take() {
@@ -2260,6 +2467,9 @@ impl MusicDemo {
         let p = ui::palette(cx);
         let source = self.library_source;
         let collected = self.filter == Filter::Collected;
+        if collected && self.library_albums {
+            return self.library_albums_view(inner, cx);
+        }
         let signed_in = self.providers.has_cookie(source);
         let shelf = self
             .library_shelf
@@ -2458,16 +2668,32 @@ impl MusicDemo {
         let inner = (width - gutter * 2.0).min(CONTENT_MAX);
         let subtitle = match self.filter {
             Filter::Playlists => format!("{}账号创建的歌单", self.library_source.label()),
-            Filter::Collected => format!("{}账号收藏的歌单", self.library_source.label()),
+            Filter::Collected => format!(
+                "{}账号收藏的{}",
+                self.library_source.label(),
+                if self.library_albums {
+                    "专辑"
+                } else {
+                    "歌单"
+                }
+            ),
             Filter::Recent => format!("最近播放 · {summary}"),
             _ => format!("本机索引的音乐 · {summary}"),
         };
         let signed_in = self.providers.has_cookie(self.library_source);
-        let loading = self.library_shelf.as_ref().is_some_and(|shelf| {
-            shelf.loading
-                && shelf.source == self.library_source
-                && shelf.epoch == self.providers.epoch(self.library_source)
-        });
+        let loading = if self.filter == Filter::Collected && self.library_albums {
+            self.album_shelf.as_ref().is_some_and(|shelf| {
+                shelf.loading
+                    && shelf.source == self.library_source
+                    && shelf.epoch == self.providers.epoch(self.library_source)
+            })
+        } else {
+            self.library_shelf.as_ref().is_some_and(|shelf| {
+                shelf.loading
+                    && shelf.source == self.library_source
+                    && shelf.epoch == self.providers.epoch(self.library_source)
+            })
+        };
         let actions = if shelf {
             h_flex()
                 .when(signed_in, |row| {
@@ -2626,6 +2852,9 @@ impl MusicDemo {
                             .child(self.library_tabs(cx))
                             .child(actions),
                     )
+                    .when(self.filter == Filter::Collected, |view| {
+                        view.child(self.collection_tabs(cx))
+                    })
                     .children(notices)
                     .child(
                         v_flex()
@@ -2693,7 +2922,7 @@ impl MusicDemo {
         let title = if self.account_open {
             "音源与账号".to_string()
         } else if opening {
-            "正在打开歌单".to_string()
+            "正在打开内容".to_string()
         } else if self.user_playlists_open {
             "我的歌单".to_string()
         } else {
@@ -2778,10 +3007,9 @@ impl MusicDemo {
                                 .loading(true)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.search_sequence += 1;
-                                    this.message = Some(
-                                        "已停止后续分页，保留已读取歌曲；当前请求结束后可继续读取"
-                                            .into(),
-                                    );
+                                    this.playlist_loading = false;
+                                    this.message =
+                                        Some("已停止后续分页，保留已读取歌曲；可继续读取".into());
                                     cx.notify();
                                 })),
                         )

@@ -14,7 +14,7 @@ mod progressive_probe;
 pub mod qishui;
 mod search;
 mod vault;
-pub use account::{UserPlaylist, UserPlaylistPage};
+pub use account::{UserAlbum, UserPlaylist, UserPlaylistPage};
 use aes::{
     Aes128,
     cipher::{Block, BlockEncrypt, KeyInit},
