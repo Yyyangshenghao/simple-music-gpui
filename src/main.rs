@@ -978,9 +978,7 @@ impl MusicDemo {
             return;
         }
         let epoch = self.providers.epoch(source);
-        let daily = (id == "daily")
-            .then(|| self.cached_home_daily(source, epoch))
-            .flatten();
+        let daily = self.cached_home_tracks(source, epoch, id);
         self.home = false;
         self.cancel_home();
         self.search_sequence += 1;
@@ -1188,7 +1186,7 @@ impl MusicDemo {
                 .py(px(24.0))
                 .text_size(px(13.0))
                 .text_color(p.secondary)
-                .child("暂时没有推荐歌单，可点击推荐入口重试")
+                .child("暂时没有歌单，可返回首页重新获取")
                 .into_any_element();
         }
         uniform_list(
@@ -4210,6 +4208,9 @@ mod ui_tests {
             cx.update_window(handle, |_, window, cx| {
                 view.update(cx, |view, _| {
                     let source = crate::OnlineSource::Netease;
+                    view.providers
+                        .set_cookie(source, "MUSIC_U=fixture")
+                        .unwrap();
                     view.home_feed.key = Some((source, view.providers.epoch(source)));
                     view.home_feed.playlists.shown = Some(
                         (0..100)
@@ -4383,6 +4384,137 @@ mod ui_tests {
             assert!(window.try_find(("recommend", 0usize)).is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn public_discovery_is_available_to_guests_and_browsing_preserves_queue(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            OnlineSource,
+            domain::NeteaseSongId,
+            interface::{HomeDaily, HomeReply},
+            library::{AudioInput, OnlineTrack, demo_tracks},
+            providers::DiscoveryPlaylist,
+        };
+        cx.update(gpui_kit::init);
+        for dimensions in [(960.0, 540.0), (1536.0, 864.0)] {
+            let (handle, view) = cx.update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Default::default(),
+                            size: size(px(dimensions.0), px(dimensions.1)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+                )
+                .unwrap()
+            });
+            cx.update_window(handle, |_, window, cx| {
+                let source = OnlineSource::Netease;
+                let original_queue = view.read(cx).playback.read(cx).state().queue.clone();
+                let (epoch, batch) = view.update(cx, |this, cx| {
+                    this.select_filter(Filter::Netease, cx);
+                    this.ensure_home(window, cx);
+                    assert!(!this.providers.has_cookie(source));
+                    (
+                        this.providers.epoch(source),
+                        this.home_cancel.clone().unwrap(),
+                    )
+                });
+                let mut track = demo_tracks().remove(0);
+                track.input = AudioInput::Online(OnlineTrack::Netease {
+                    song_id: NeteaseSongId::parse("123").unwrap(),
+                });
+                view.update(cx, |this, _| {
+                    assert!(this.accept_home_reply(
+                        source,
+                        epoch,
+                        &batch,
+                        HomeReply::Charts(Ok(vec![DiscoveryPlaylist {
+                            source,
+                            id: "123".into(),
+                            title: "用于检查完整长名称的网易云榜单".into(),
+                            creator: String::new(),
+                            cover_url: None,
+                            count: Some(100)
+                        }]))
+                    ));
+                    assert!(this.accept_home_reply(
+                        source,
+                        epoch,
+                        &batch,
+                        HomeReply::NewSongs(Ok(HomeDaily {
+                            title: "新歌速递".into(),
+                            tracks: vec![track.clone(), track.clone()],
+                            skipped: 0,
+                        }))
+                    ));
+                    assert_eq!(this.playback_state.queue.len(), original_queue.len());
+                    assert!(
+                        this.playback_state
+                            .queue
+                            .iter()
+                            .zip(original_queue.iter())
+                            .all(|(current, original)| current.same_song(original))
+                    );
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("home-login").is_some());
+                assert!(window.try_find(("discovery", 0usize)).is_none());
+                assert!(window.try_find(("home-chart", 0usize)).is_some());
+                assert!(window.try_find(("home-new-song", 1usize)).is_some());
+                assert_eq!(
+                    window.find(("home-new-song", 0usize)).bounds().size.height,
+                    px(crate::interface::TILE_HEIGHT)
+                );
+                let action = window.find(("home-public-all", 1usize)).bounds();
+                view.read(cx)
+                    .home_feed
+                    .scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(100.0) - action.origin.y));
+                window.render_frame(cx);
+                window.click(("home-public-all", 1usize), cx);
+                assert!(!view.read(cx).account_open);
+                assert!(
+                    !view.read(cx).discovery_loading,
+                    "复用预览，不重新请求新歌列表"
+                );
+                assert_eq!(view.read(cx).online_results.len(), 2);
+                assert!(
+                    view.read(cx).online_results[0].same_song(&view.read(cx).online_results[1])
+                );
+                let queue = view.read(cx).playback.read(cx).state().queue.clone();
+                assert_eq!(queue.len(), original_queue.len());
+                assert!(
+                    queue
+                        .iter()
+                        .zip(original_queue.iter())
+                        .all(|(current, original)| current.same_song(original))
+                );
+                view.update(cx, |this, _| {
+                    assert!(!this.accept_home_reply(
+                        source,
+                        epoch,
+                        &batch,
+                        HomeReply::Charts(Ok(Vec::new()))
+                    ));
+                });
+                window.render_frame(cx);
+                window.click("enqueue-all", cx);
+                assert_eq!(
+                    view.read(cx).playback.read(cx).state().queue.len(),
+                    original_queue.len() + 2
+                );
+                view.update(cx, |this, cx| this.select_filter(Filter::Qq, cx));
+                window.render_frame(cx);
+                assert!(window.try_find(("home-chart", 0usize)).is_none());
+            })
+            .unwrap();
+        }
     }
 
     /// 我的库不再单列内置试听曲目；界面测试把它们换成本地文件路径，从“本地文件”页操作。

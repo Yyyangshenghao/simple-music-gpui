@@ -8,7 +8,7 @@
 
 在本目录运行 `./scripts/run-demo.sh` 启动，macOS 构建后的应用位于 `target/debug/Simple Music GPUI Demo.app`。功能、开源方案、限制与验证记录见 [Demo 说明](docs/demo.md)。
 
-已新增网易云每日推荐、私人雷达和推荐歌单入口，按能力声明接入发现适配器；其他平台的推荐能力尚未实现。当前范围、来源与验收缺口见 [平台推荐发现](docs/provider-discovery.md)。
+已新增网易云每日推荐、私人雷达、推荐歌单，以及游客可浏览的榜单和新歌速递入口，按能力声明接入发现适配器；其他平台的推荐能力尚未实现。当前范围、来源与验收缺口见 [平台推荐发现](docs/provider-discovery.md)。
 
 ## 已确认方向
 

@@ -55,6 +55,16 @@ const SURFACES: &[DiscoverySurface] = &[
         title: "推荐歌单",
         requires_login: true,
     },
+    DiscoverySurface {
+        id: "charts",
+        title: "网易云榜单",
+        requires_login: false,
+    },
+    DiscoverySurface {
+        id: "new_songs",
+        title: "新歌速递",
+        requires_login: false,
+    },
 ];
 
 fn adapter(source: OnlineSource) -> Option<&'static dyn DiscoveryAdapter> {
@@ -147,6 +157,14 @@ fn load_netease(
             &session.cookie,
         )
         .and_then(|value| parse_playlists(&value)),
+        // 公共发现内容不携带账号凭据，但仍绑定发起时的 epoch。
+        "charts" => request("/api/toplist", json!({}), "").and_then(|value| parse_charts(&value)),
+        "new_songs" => request(
+            "/api/v1/discovery/new/songs",
+            json!({"areaId": 0, "total": true}),
+            "",
+        )
+        .and_then(|value| parse_new_songs(&value)),
         _ => unreachable!("入口已经校验"),
     };
     // 阻塞请求失败时也先检查账号，不能把旧账号的结果交回新会话。
@@ -194,12 +212,25 @@ fn parse_daily(value: &Value) -> Result<DiscoveryContent, String> {
 }
 
 fn parse_playlists(value: &Value) -> Result<DiscoveryContent, String> {
+    parse_playlist_collection(value, "recommend", "推荐歌单", 100)
+}
+
+fn parse_charts(value: &Value) -> Result<DiscoveryContent, String> {
+    parse_playlist_collection(value, "list", "榜单", 200)
+}
+
+fn parse_playlist_collection(
+    value: &Value,
+    key: &str,
+    label: &str,
+    limit: usize,
+) -> Result<DiscoveryContent, String> {
     success(value)?;
-    let items = value["recommend"]
+    let items = value[key]
         .as_array()
-        .ok_or("网易云未返回推荐歌单列表")?;
-    if items.len() > 100 {
-        return Err("推荐歌单超过 100 项读取上限".into());
+        .ok_or_else(|| format!("网易云未返回{label}列表"))?;
+    if items.len() > limit {
+        return Err(format!("{label}超过 {limit} 项读取上限"));
     }
     let playlists = items
         .iter()
@@ -221,9 +252,29 @@ fn parse_playlists(value: &Value) -> Result<DiscoveryContent, String> {
         })
         .collect::<Vec<_>>();
     if !items.is_empty() && playlists.is_empty() {
-        return Err("推荐歌单包含无法识别的条目，未视为空列表".into());
+        return Err(format!("{label}包含无法识别的条目，未视为空列表"));
     }
     Ok(DiscoveryContent::Playlists(playlists))
+}
+
+fn parse_new_songs(value: &Value) -> Result<DiscoveryContent, String> {
+    success(value)?;
+    let items = value["data"].as_array().ok_or("网易云未返回新歌速递列表")?;
+    if items.len() > 1000 {
+        return Err("新歌速递超过 1000 首读取上限".into());
+    }
+    let tracks = items
+        .iter()
+        .filter_map(|item| map_track(OnlineSource::Netease, item))
+        .collect::<Vec<_>>();
+    if !items.is_empty() && tracks.is_empty() {
+        return Err("新歌速递包含无法识别的歌曲，未视为空列表".into());
+    }
+    Ok(DiscoveryContent::Tracks {
+        title: "新歌速递".into(),
+        skipped: items.len() - tracks.len(),
+        tracks,
+    })
 }
 
 #[cfg(test)]
@@ -233,7 +284,7 @@ mod tests {
     #[test]
     fn capabilities_and_unknown_entries_do_not_fall_through_to_another_platform() {
         let providers = Providers::default();
-        assert_eq!(providers.discovery_surfaces(OnlineSource::Netease).len(), 3);
+        assert_eq!(providers.discovery_surfaces(OnlineSource::Netease).len(), 5);
         assert!(providers.discovery_surfaces(OnlineSource::Qq).is_empty());
         assert!(
             providers
@@ -309,6 +360,133 @@ mod tests {
             json!({"code":200,"recommend":vec![json!({});101]}),
         ] {
             assert!(parse_playlists(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn charts_keep_platform_identity_and_reject_invalid_or_oversized_lists() {
+        let content = parse_charts(&json!({"code":200,"list":[
+            {"id":"00019723756","name":"飙升榜","coverImgUrl":"http://p2.music.126.net/chart.jpg?param=300y300","trackCount":100},
+            {"id":0,"name":"无效榜单"}
+        ]})).unwrap();
+        let DiscoveryContent::Playlists(items) = content else {
+            panic!("应为榜单歌单列表")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, OnlineSource::Netease);
+        assert_eq!(items[0].id, "19723756");
+        assert_eq!(items[0].count, Some(100));
+        assert_eq!(items[0].creator, "");
+        assert_eq!(
+            items[0].cover_url.as_deref(),
+            Some("https://p2.music.126.net/chart.jpg")
+        );
+        assert!(parse_charts(&json!({"code":200,"list":[]})).is_ok());
+        for value in [
+            json!({"code":200}),
+            json!({"code":500,"list":[]}),
+            json!({"code":200,"list":[{}]}),
+            json!({"code":200,"list":vec![json!({});201]}),
+        ] {
+            assert!(parse_charts(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn new_songs_support_legacy_metadata_and_preserve_duplicate_positions() {
+        let song = json!({"id":123,"name":"新歌","duration":168000,
+            "artists":[{"name":"歌手"}],"album":{"picUrl":"http://p1.music.126.net/new.jpg"}});
+        let content = parse_new_songs(&json!({"code":200,"data":[song.clone(),{},song]})).unwrap();
+        let DiscoveryContent::Tracks {
+            title,
+            tracks,
+            skipped,
+        } = content
+        else {
+            panic!("应为新歌列表")
+        };
+        assert_eq!(title, "新歌速递");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(skipped, 1);
+        assert!(tracks[0].same_song(&tracks[1]));
+        assert_eq!(tracks[0].artist, "歌手");
+        assert_eq!(
+            tracks[0].duration,
+            Some(std::time::Duration::from_secs(168))
+        );
+        assert_eq!(
+            tracks[0].cover_url.as_deref(),
+            Some("https://p1.music.126.net/new.jpg")
+        );
+        assert!(parse_new_songs(&json!({"code":200,"data":[]})).is_ok());
+        for value in [
+            json!({"code":200}),
+            json!({"code":401,"data":[]}),
+            json!({"code":200,"data":[{}]}),
+            json!({"code":200,"data":vec![json!({});1001]}),
+        ] {
+            assert!(parse_new_songs(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn public_discovery_never_sends_account_credentials_or_requires_login() {
+        let providers = Providers::default();
+        for logged_in in [false, true] {
+            if logged_in {
+                providers
+                    .set_cookie(OnlineSource::Netease, "MUSIC_U=fictional-test")
+                    .unwrap();
+            }
+            let epoch = providers.epoch(OnlineSource::Netease);
+            for (id, endpoint, field) in [
+                ("charts", "/api/toplist", "list"),
+                ("new_songs", "/api/v1/discovery/new/songs", "data"),
+            ] {
+                let mut calls = 0;
+                let content = load_netease(&providers, id, epoch, |path, data, cookie| {
+                    calls += 1;
+                    assert_eq!(path, endpoint);
+                    assert!(cookie.is_empty(), "公共内容不能附带账号凭据");
+                    if id == "new_songs" {
+                        assert_eq!(data, json!({"areaId":0,"total":true}));
+                    }
+                    let mut response = json!({"code":200});
+                    response[field] = json!([]);
+                    Ok(response)
+                })
+                .unwrap();
+                assert_eq!(calls, 1, "公共内容不先读取账号资料");
+                assert!(matches!(
+                    content,
+                    DiscoveryContent::Tracks { .. } | DiscoveryContent::Playlists(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn public_discovery_rejects_stale_epochs_before_and_after_io() {
+        for id in ["charts", "new_songs"] {
+            let providers = Providers::default();
+            providers
+                .set_cookie(OnlineSource::Netease, "MUSIC_U=fictional-test")
+                .unwrap();
+            let epoch = providers.epoch(OnlineSource::Netease);
+            assert!(
+                load_netease(&providers, id, epoch - 1, |_, _, _| panic!(
+                    "旧会话不能发请求"
+                ))
+                .is_err()
+            );
+            assert!(
+                load_netease(&providers, id, epoch, |_, _, _| {
+                    providers.clear_cookie(OnlineSource::Netease);
+                    Ok(json!({"code":200,"list":[],"data":[]}))
+                })
+                .is_err(),
+                "切换账号后丢弃旧公共发现结果"
+            );
         }
     }
 
@@ -442,6 +620,25 @@ mod tests {
                 Some(301 | 401) => assert!(success(&value).is_err()),
                 code => panic!("未预期的推荐协议状态：{code:?}"),
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "显式公共榜单/新歌检查，仅游客请求，不读取账号凭据"]
+    fn live_netease_public_discovery_guest_protocol() {
+        let providers = Providers::default();
+        let epoch = providers.epoch(OnlineSource::Netease);
+        for id in ["charts", "new_songs"] {
+            let content = providers
+                .load_discovery(OnlineSource::Netease, id, epoch)
+                .unwrap();
+            let count = match content {
+                DiscoveryContent::Tracks { tracks, .. } => tracks.len(),
+                DiscoveryContent::Playlists(items) => items.len(),
+                _ => panic!("公共入口不应返回单个歌单引用"),
+            };
+            assert!(count > 0, "公开内容当前应有可映射条目");
+            eprintln!("网易云公共发现：{id}，{count} 项；未验收真实播放与窗口");
         }
     }
 }

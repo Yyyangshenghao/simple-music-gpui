@@ -25,6 +25,8 @@ pub(crate) struct HomeFeed {
     pub(crate) playlists: HomeSection<Vec<providers::UserPlaylist>>,
     daily: HomeSection<HomeDaily>,
     radar: HomeSection<HomeRadar>,
+    charts: HomeSection<Vec<DiscoveryPlaylist>>,
+    new_songs: HomeSection<HomeDaily>,
 }
 
 impl HomeFeed {
@@ -34,6 +36,8 @@ impl HomeFeed {
         self.recommendations.enter();
         self.daily.enter();
         self.radar.enter();
+        self.charts.enter();
+        self.new_songs.enter();
     }
 }
 
@@ -79,11 +83,14 @@ impl<T> HomeSection<T> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum HomePart {
     Playlists,
     Recommendations,
     Daily,
     Radar,
+    Charts,
+    NewSongs,
 }
 
 #[derive(Clone)]
@@ -103,6 +110,8 @@ pub(crate) enum HomeReply {
     Recommendations(Result<Vec<DiscoveryPlaylist>, String>),
     Daily(Result<HomeDaily, String>),
     Radar(Result<HomeRadar, String>),
+    Charts(Result<Vec<DiscoveryPlaylist>, String>),
+    NewSongs(Result<HomeDaily, String>),
 }
 
 impl HomePart {
@@ -137,8 +146,23 @@ impl HomePart {
                     }
                 }))
             }
-            Self::Daily => HomeReply::Daily(discovery("daily").and_then(|content| {
-                match content {
+            Self::Charts => {
+                HomeReply::Charts(discovery("charts").and_then(|content| match content {
+                    DiscoveryContent::Playlists(items)
+                        if items.iter().all(|item| item.source == source) =>
+                    {
+                        Ok(items)
+                    }
+                    _ => Err(invalid()),
+                }))
+            }
+            Self::Daily | Self::NewSongs => {
+                let id = if matches!(self, Self::Daily) {
+                    "daily"
+                } else {
+                    "new_songs"
+                };
+                let result = discovery(id).and_then(|content| match content {
                     DiscoveryContent::Tracks {
                         title,
                         tracks,
@@ -154,8 +178,13 @@ impl HomePart {
                         })
                     }
                     _ => Err(invalid()),
+                });
+                if matches!(self, Self::Daily) {
+                    HomeReply::Daily(result)
+                } else {
+                    HomeReply::NewSongs(result)
                 }
-            })),
+            }
             Self::Radar => HomeReply::Radar(discovery("radar").and_then(|content| {
                 match content {
                     DiscoveryContent::Playlist(playlist)
@@ -609,7 +638,7 @@ impl MusicDemo {
         if !self.home_feed.visible {
             self.home_feed.enter();
         }
-        if self.home_cancel.is_none() && self.providers.has_cookie(source) {
+        if self.home_cancel.is_none() {
             self.request_home(source, epoch, false, window, cx);
         }
     }
@@ -622,28 +651,33 @@ impl MusicDemo {
             && self.providers.is_current(source, epoch)
     }
 
-    pub(crate) fn cached_home_daily(&self, source: OnlineSource, epoch: u64) -> Option<HomeDaily> {
-        if self.home_cancel.is_some() && self.home_matches(source, epoch) {
-            // 预览已到但仍有其他分区等待时可直接打开。空结果或已完成的批次走正常重试。
-            self.home_feed
-                .daily
-                .shown
-                .as_ref()
-                .filter(|daily| !daily.tracks.is_empty())
-                .cloned()
-        } else {
-            None
+    pub(crate) fn cached_home_tracks(
+        &self,
+        source: OnlineSource,
+        epoch: u64,
+        id: &str,
+    ) -> Option<HomeDaily> {
+        if !self.home_matches(source, epoch) {
+            return None;
         }
+        let section = match id {
+            // 日推保留再次打开时重新获取的行为；其他分区等待时复用已到的预览。
+            "daily" if self.home_cancel.is_some() => &self.home_feed.daily,
+            "new_songs" => &self.home_feed.new_songs,
+            _ => return None,
+        };
+        section
+            .shown
+            .as_ref()
+            .filter(|page| !page.tracks.is_empty())
+            .cloned()
     }
 
     fn refresh_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((source, epoch)) = self.home_feed.key else {
             return;
         };
-        if self.home_cancel.is_none()
-            && self.home_matches(source, epoch)
-            && self.providers.has_cookie(source)
-        {
+        if self.home_cancel.is_none() && self.home_matches(source, epoch) {
             self.request_home(source, epoch, true, window, cx);
             cx.notify();
         }
@@ -659,7 +693,8 @@ impl MusicDemo {
     ) {
         let surfaces = self.providers.discovery_surfaces(source);
         let mut parts = Vec::new();
-        if refresh || self.home_feed.playlists.unrequested() {
+        if self.providers.has_cookie(source) && (refresh || self.home_feed.playlists.unrequested())
+        {
             parts.push(HomePart::Playlists);
         }
         for (id, part, unrequested) in [
@@ -670,8 +705,23 @@ impl MusicDemo {
             ),
             ("daily", HomePart::Daily, self.home_feed.daily.unrequested()),
             ("radar", HomePart::Radar, self.home_feed.radar.unrequested()),
+            (
+                "charts",
+                HomePart::Charts,
+                self.home_feed.charts.unrequested(),
+            ),
+            (
+                "new_songs",
+                HomePart::NewSongs,
+                self.home_feed.new_songs.unrequested(),
+            ),
         ] {
-            if (refresh || unrequested) && surfaces.iter().any(|surface| surface.id == id) {
+            if (refresh || unrequested)
+                && surfaces.iter().any(|surface| {
+                    surface.id == id
+                        && (!surface.requires_login || self.providers.has_cookie(source))
+                })
+            {
                 parts.push(part);
             }
         }
@@ -750,6 +800,8 @@ impl MusicDemo {
             HomeReply::Recommendations(result) => self.home_feed.recommendations.receive(result),
             HomeReply::Daily(result) => self.home_feed.daily.receive(result),
             HomeReply::Radar(result) => self.home_feed.radar.receive(result),
+            HomeReply::Charts(result) => self.home_feed.charts.receive(result),
+            HomeReply::NewSongs(result) => self.home_feed.new_songs.receive(result),
         }
         true
     }
@@ -1458,6 +1510,254 @@ impl MusicDemo {
             .into_any_element()
     }
 
+    /// 公共发现内容：榜单用大封面浏览，新歌用紧凑曲目行直接播放。
+    fn public_discovery_section(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        inner: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = ui::palette(cx);
+        let source = self.selected_source().unwrap_or(OnlineSource::Netease);
+        let epoch = self.providers.epoch(source);
+        let charts = id == "charts";
+        let index = usize::from(!charts);
+        let all = ui::push_button(("home-public-all", index), "查看全部", false, cx)
+            .h(px(26.0))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.home_matches(source, epoch) {
+                    this.load_discovery(source, id, window, cx);
+                }
+            }));
+        let (empty, error, unrequested) = if charts {
+            (
+                self.home_feed
+                    .charts
+                    .shown
+                    .as_ref()
+                    .is_none_or(Vec::is_empty),
+                &self.home_feed.charts.error,
+                self.home_feed.charts.unrequested(),
+            )
+        } else {
+            (
+                self.home_feed
+                    .new_songs
+                    .shown
+                    .as_ref()
+                    .is_none_or(|page| page.tracks.is_empty()),
+                &self.home_feed.new_songs.error,
+                self.home_feed.new_songs.unrequested(),
+            )
+        };
+        let body = if empty {
+            div()
+                .w_full()
+                .text_size(px(13.0))
+                .text_color(p.secondary)
+                .child(if let Some(error) = error {
+                    format!("{error} · 可点击查看全部重试")
+                } else if unrequested && self.home_cancel.is_some() {
+                    format!("正在读取{title}…")
+                } else {
+                    "平台暂未返回内容，可点击查看全部重试".into()
+                })
+                .into_any_element()
+        } else if charts {
+            let columns = ((inner + TILE_GAP) / 172.0).floor().clamp(2.0, 6.0) as usize;
+            let card_width = (inner - TILE_GAP * (columns - 1) as f32) / columns as f32;
+            let mut cards = Vec::new();
+            for (index, item) in self
+                .home_feed
+                .charts
+                .shown
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .take(columns)
+                .enumerate()
+            {
+                let key = ("home-chart", index);
+                let playlist = item.clone();
+                cards.push(
+                    bare_card(key, cx)
+                        .relative()
+                        .w(px(card_width))
+                        .h(px(card_width + 66.0))
+                        .rounded(px(12.0))
+                        .on_hover(self.hover_listener(key, cx))
+                        .child(self.veil(key, 12.0, p.hover, p.pressed))
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .gap(px(8.0))
+                                .p(px(6.0))
+                                .child(self.cover(
+                                    item.cover_url.as_deref(),
+                                    ui::NETEASE,
+                                    card_width - 12.0,
+                                    10.0,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_left()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(12.0))
+                                                .text_color(p.secondary)
+                                                .truncate()
+                                                .child(
+                                                    item.count
+                                                        .filter(|count| *count > 0)
+                                                        .map_or_else(
+                                                            || "打开榜单".into(),
+                                                            |count| format!("{count} 首"),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(self.open_chevron(key, 13.0, cx)),
+                                ),
+                        )
+                        .accessibility_label(format!("打开{}", item.title))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.home_matches(source, epoch) {
+                                this.open_discovery_playlist(playlist.clone(), window, cx);
+                            }
+                        })),
+                );
+            }
+            h_flex()
+                .w_full()
+                .gap(px(TILE_GAP))
+                .items_start()
+                .children(cards)
+                .into_any_element()
+        } else {
+            let columns = if inner >= 600.0 { 2 } else { 1 };
+            let width = (inner - TILE_GAP * (columns - 1) as f32) / columns as f32;
+            let mut rows = Vec::new();
+            if let Some(page) = &self.home_feed.new_songs.shown {
+                for (index, track) in page.tracks.iter().take(6).enumerate() {
+                    let key = ("home-new-song", index);
+                    rows.push(
+                        bare_card(key, cx)
+                            .relative()
+                            .w(px(width))
+                            .h(px(TILE_HEIGHT))
+                            .rounded(px(12.0))
+                            .on_hover(self.hover_listener(key, cx))
+                            .child(self.veil(key, 12.0, p.hover, p.pressed))
+                            .child(
+                                h_flex()
+                                    .size_full()
+                                    .px(px(8.0))
+                                    .gap(px(12.0))
+                                    .child(self.cover(
+                                        track.cover_url.as_deref(),
+                                        track.color,
+                                        48.0,
+                                        8.0,
+                                        cx,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_start()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_left()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(track.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_left()
+                                                    .text_size(px(12.0))
+                                                    .text_color(p.secondary)
+                                                    .truncate()
+                                                    .child(track.artist.clone()),
+                                            ),
+                                    )
+                                    .child(ui::glyph("glyphs/play.svg", 16.0).text_color(p.accent)),
+                            )
+                            .accessibility_label(format!("播放{}，{}", track.title, track.artist))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.home_matches(source, epoch)
+                                    && let Some(page) = &this.home_feed.new_songs.shown
+                                {
+                                    let mut tracks = page.tracks.clone();
+                                    for track in &mut tracks {
+                                        track.liked = this.tracks.iter().any(|existing| {
+                                            existing.liked && existing.same_song(track)
+                                        });
+                                    }
+                                    let result = this
+                                        .playback
+                                        .update(cx, |core, cx| core.play_list(tracks, index, cx));
+                                    this.acknowledge(result, window, cx);
+                                }
+                            })),
+                    );
+                }
+            }
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(px(TILE_GAP))
+                .children(rows)
+                .into_any_element()
+        };
+        v_flex()
+            .w_full()
+            .gap(px(8.0))
+            .child(section_header(title, Some(all), &p))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p.secondary)
+                    .child(if charts {
+                        "从热门榜单里，找到下一首想听的歌"
+                    } else {
+                        "听听新鲜声音 · 点击歌曲开始播放"
+                    }),
+            )
+            // 预留预览高度，后到的内容不会把下方分区推走。
+            .child(
+                div()
+                    .min_h(px(if charts {
+                        let columns = ((inner + TILE_GAP) / 172.0).floor().clamp(2.0, 6.0);
+                        (inner - TILE_GAP * (columns - 1.0)) / columns + 66.0
+                    } else if inner >= 600.0 {
+                        TILE_HEIGHT * 3.0 + TILE_GAP * 2.0
+                    } else {
+                        TILE_HEIGHT * 6.0 + TILE_GAP * 5.0
+                    }))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
     fn home_view(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let source = self.selected_source().unwrap_or(OnlineSource::Netease);
@@ -1478,13 +1778,17 @@ impl MusicDemo {
             &feed.recommendations.error,
             &feed.daily.error,
             &feed.radar.error,
+            &feed.charts.error,
+            &feed.new_songs.error,
         ]
         .into_iter()
         .any(Option::is_some);
         let has_updates = feed.playlists.next.is_some()
             || feed.recommendations.next.is_some()
             || feed.daily.next.is_some()
-            || feed.radar.next.is_some();
+            || feed.radar.next.is_some()
+            || feed.charts.next.is_some()
+            || feed.new_songs.next.is_some();
         let subtitle = if loading {
             format!("{} · 正在读取{}…", ui::greeting(hour), source.label())
         } else if has_error {
@@ -1542,16 +1846,13 @@ impl MusicDemo {
                                     .text_color(p.text)
                                     .child(format!("登录{}", source.label())),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.secondary)
-                                    .child(if discovery {
-                                        "登录后获取每日推荐、私人雷达和你的歌单；未登录仍可搜索与播放本地音乐。"
-                                    } else {
-                                        "登录后查看你的歌单；未登录仍可搜索与播放本地音乐。"
-                                    }),
-                            ),
+                            .child(div().text_size(px(12.0)).text_color(p.secondary).child(
+                                if discovery {
+                                    "先逛逛榜单与新歌，登录后还可获取每日推荐、私人雷达和你的歌单。"
+                                } else {
+                                    "登录后查看你的歌单；未登录仍可搜索与播放本地音乐。"
+                                },
+                            )),
                     )
                     .child(
                         ui::push_button("home-login", "登录", true, cx).on_click(cx.listener(
@@ -1564,7 +1865,7 @@ impl MusicDemo {
                     .into_any_element(),
             );
         }
-        if discovery {
+        if discovery && signed_in {
             let recommendations = feed.recommendations.shown.as_deref().unwrap_or_default();
             let card_width = (inner - TILE_GAP) / 2.0;
             sections.push(
@@ -1689,14 +1990,26 @@ impl MusicDemo {
             }
             grid(tiles)
         };
-        sections.push(
-            v_flex()
-                .w_full()
-                .gap(px(8.0))
-                .child(section_header("我的歌单", Some(all_playlists), &p))
-                .child(playlists)
-                .into_any_element(),
-        );
+        if signed_in {
+            sections.push(
+                v_flex()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(section_header("我的歌单", Some(all_playlists), &p))
+                    .child(playlists)
+                    .into_any_element(),
+            );
+        }
+        for (id, title) in [("charts", "网易云榜单"), ("new_songs", "新歌速递")] {
+            if self
+                .providers
+                .discovery_surfaces(source)
+                .iter()
+                .any(|surface| surface.id == id)
+            {
+                sections.push(self.public_discovery_section(id, title, inner, cx));
+            }
+        }
         h_flex()
             .id("explore-scroll")
             .test_support()
@@ -1718,7 +2031,7 @@ impl MusicDemo {
                             .w_full()
                             .justify_between()
                             .child(page_title("今日", Some(subtitle), &p))
-                            .when(signed_in, |header| {
+                            .when(signed_in || discovery, |header| {
                                 header.child(
                                     ui::push_button("home-refresh", "刷新", false, cx)
                                         .h(px(26.0))
@@ -2396,7 +2709,7 @@ impl MusicDemo {
         let subtitle = if self.account_open || opening {
             None
         } else if let Some(items) = &self.discovery_items {
-            Some(format!("{} 张推荐歌单", items.len()))
+            Some(format!("{} 张歌单", items.len()))
         } else if self.user_playlists_open {
             Some(format!(
                 "{} 张歌单",
