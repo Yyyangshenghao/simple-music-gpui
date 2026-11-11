@@ -4224,6 +4224,26 @@ impl MusicDemo {
                                     .justify_end()
                                     .gap(px(6.0))
                                     .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .text_color(
+                                                ui::lyrics_palette(ui::palette(cx)).secondary,
+                                            )
+                                            .child(self.lyrics.origin.as_ref().map_or_else(
+                                                String::new,
+                                                |origin| {
+                                                    format!(
+                                                        "{} · {}歌词",
+                                                        origin.source.label(),
+                                                        self.lyrics.format_label()
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                    .child(
                                         button(
                                             "lyrics-versions",
                                             "icons/list-music.svg",
@@ -4232,7 +4252,7 @@ impl MusicDemo {
                                             cx,
                                         )
                                         .accessibility_label("歌词版本")
-                                        .tooltip("歌词版本：从网易云、QQ 音乐、酷狗、汽水中挑选")
+                                        .tooltip("选择歌词：预览逐字或逐行版本，再确认使用")
                                         .toggled(self.lyrics_picker.open)
                                         .disabled(!searchable)
                                         .on_click(

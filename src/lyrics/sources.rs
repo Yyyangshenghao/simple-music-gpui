@@ -239,7 +239,10 @@ fn netease_lyrics(id: &str, title: &str) -> Result<Lyrics, String> {
 }
 
 fn qq_lyrics(mid: &str, id: Option<&str>, title: &str) -> Result<Lyrics, String> {
-    let mut param = json!({"songMID": mid});
+    let mut param = json!({
+        "songMID": mid, "crypt": 1, "qrc": 1, "roma": 1, "trans": 1,
+        "qrc_t": 0, "lrc_t": 0, "roma_t": 0, "trans_t": 0, "type": 0
+    });
     if let Some(id) = id
         .and_then(QqSongId::parse)
         .and_then(|id| id.as_str().parse::<u64>().ok())
@@ -258,13 +261,7 @@ fn qq_lyrics(mid: &str, id: Option<&str>, title: &str) -> Result<Lyrics, String>
         {
             return Err("QQ 歌词接口返回失败".to_string());
         }
-        let data = &value["lyric"]["data"];
-        Lyrics::parse_titled(
-            &decode_qq_text(data["lyric"].as_str().unwrap_or_default()),
-            &decode_qq_text(data["trans"].as_str().unwrap_or_default()),
-            &decode_qq_text(data["roma"].as_str().unwrap_or_default()),
-            title,
-        )
+        qq_lyric_data(&value["lyric"]["data"], title)
     });
     if let Ok(lyrics) = &modern
         && (!lyrics.is_empty() || lyrics.instrumental)
@@ -318,6 +315,30 @@ fn qq_lyrics(mid: &str, id: Option<&str>, title: &str) -> Result<Lyrics, String>
         Err(_) if modern.is_ok() => modern,
         Err(error) => Err(error),
     }
+}
+
+/// crypt=1 时主词、翻译、音译分别加密；部分歌曲仍返回普通文本或 Base64 LRC。
+fn qq_lyric_data(data: &Value, title: &str) -> Result<Lyrics, String> {
+    let decode = |key: &str| -> Result<String, String> {
+        let raw = data[key].as_str().unwrap_or_default().trim();
+        if raw.len() > MAX_TEXT * 2 {
+            return Err("QQ 歌词超过 512 KiB，暂不载入".into());
+        }
+        if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            super::qrc::decrypt(raw)
+        } else {
+            Ok(decode_qq_text(raw))
+        }
+    };
+    let main = decode("lyric")?;
+    // 附加语言损坏不应让可用的原文一起丢失。
+    let translation = decode("trans").unwrap_or_default();
+    let romanization = decode("roma").unwrap_or_default();
+    let lyrics = Lyrics::from_qrc(&main, &translation, &romanization, title)?;
+    if !lyrics.is_empty() || lyrics.instrumental {
+        return Ok(lyrics);
+    }
+    Lyrics::parse_titled(&main, &translation, &romanization, title)
 }
 
 fn value_text(value: &Value) -> Option<String> {
@@ -409,7 +430,7 @@ fn kugou_search(keyword: &str, duration: Option<Duration>) -> Result<Vec<Candida
 
 /// KRC 密文：去掉 4 字节文件头，按 16 字节密钥循环异或后 zlib 解压。
 fn decrypt_krc(content: &[u8]) -> Result<String, String> {
-    if content.len() <= 4 {
+    if content.len() <= 4 || !content.starts_with(b"krc1") {
         return Err("酷狗歌词为空".into());
     }
     let body: Vec<u8> = content[4..]
@@ -440,6 +461,10 @@ fn kugou_lyrics(id: &str, access_key: &str, title: &str) -> Result<Lyrics, Strin
             ("ver", "1".into()),
         ],
     )?;
+    kugou_lyric_data(&value, title)
+}
+
+fn kugou_lyric_data(value: &Value, title: &str) -> Result<Lyrics, String> {
     let content = value["content"]
         .as_str()
         .filter(|content| !content.is_empty())
@@ -447,10 +472,15 @@ fn kugou_lyrics(id: &str, access_key: &str, title: &str) -> Result<Lyrics, Strin
     let bytes = general_purpose::STANDARD
         .decode(content)
         .map_err(|_| "酷狗歌词编码无效".to_string())?;
-    // contenttype 2 是未加密的普通 LRC，其余按 KRC 解密。
-    if value["contenttype"].as_i64() == Some(2) {
+    // 以正文文件头判别 KRC；平台 contenttype 并不是稳定的格式标记。
+    if !bytes.starts_with(b"krc1") {
         let text = String::from_utf8(bytes).map_err(|_| "酷狗歌词编码无效".to_string())?;
-        return Lyrics::parse_titled(&text, "", "", title);
+        let lyrics = Lyrics::from_krc(&text, title)?;
+        return if lyrics.is_empty() && !lyrics.instrumental {
+            Lyrics::parse_titled(&text, "", "", title)
+        } else {
+            Ok(lyrics)
+        };
     }
     let text = decrypt_krc(&bytes)?;
     let lyrics = Lyrics::from_krc(&text, title)?;
@@ -551,6 +581,85 @@ mod tests {
     use super::{KRC_KEY, decrypt_krc, kugou_signature};
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
+
+    #[test]
+    #[ignore = "显式公开歌词检查：以游客身份访问 QQ 逐字歌词接口"]
+    fn live_qq_lyrics_carry_word_timing() {
+        let lyrics =
+            super::qq_lyrics("0039MnYb0qxYhV", Some("97773"), "晴天").expect("QQ 歌词可读");
+        let worded = lyrics
+            .lines
+            .iter()
+            .filter(|line| !line.words.is_empty())
+            .count();
+        eprintln!("QQ：{} 句，其中逐字 {worded} 句", lyrics.lines.len());
+        assert!(lyrics.lines.len() > 10 && worded * 2 > lyrics.lines.len());
+    }
+
+    #[test]
+    #[ignore = "显式公开歌词检查：以游客身份访问酷狗搜索及逐字歌词接口"]
+    fn live_kugou_lyrics_carry_word_timing() {
+        let candidates =
+            super::kugou_search("周杰伦 - 晴天", Some(std::time::Duration::from_secs(269)))
+                .expect("酷狗搜索可读");
+        let lyrics =
+            super::fetch(candidates.first().expect("有酷狗候选"), "晴天").expect("酷狗歌词可读");
+        let worded = lyrics
+            .lines
+            .iter()
+            .filter(|line| !line.words.is_empty())
+            .count();
+        eprintln!("酷狗：{} 句，其中逐字 {worded} 句", lyrics.lines.len());
+        assert!(lyrics.lines.len() > 10 && worded * 2 > lyrics.lines.len());
+    }
+
+    #[test]
+    fn qq_decodes_qrc_and_keeps_plain_lrc_fallback() {
+        let cipher = "c90db2e3f6940a43538b45865eb6753863c981f936a71a093b450246d48b65f0cc33f3e3c8c7ffa3d0209dd81d7c626110efec1931903f02940ce79922504590dcf1fc1d4ab2fda3";
+        let lyrics = super::qq_lyric_data(
+            &serde_json::json!({"lyric":cipher,"trans":"0000000000000000"}),
+            "",
+        )
+        .unwrap();
+        assert_eq!(lyrics.format_label(), "逐字");
+        assert_eq!(lyrics.lines[0].words.len(), 2);
+        let plain = super::qq_lyric_data(&serde_json::json!({"lyric":"[00:01]你好"}), "").unwrap();
+        assert_eq!(plain.format_label(), "逐行");
+        assert!(
+            super::qq_lyric_data(&serde_json::json!({"lyric":"0000000000000000"}), "").is_err()
+        );
+    }
+
+    #[test]
+    fn kugou_uses_header_instead_of_contenttype_and_keeps_lrc_fallback() {
+        use base64::Engine as _;
+        let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all("[1000,500]<0,500,0>好".as_bytes())
+            .unwrap();
+        let mut bytes = b"krc1".to_vec();
+        bytes.extend(
+            encoder
+                .finish()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ KRC_KEY[index % KRC_KEY.len()]),
+        );
+        let lyrics = super::kugou_lyric_data(
+            &serde_json::json!({"contenttype":2,"content":encode(&bytes)}),
+            "",
+        )
+        .unwrap();
+        assert_eq!(lyrics.format_label(), "逐字");
+        let lyrics = super::kugou_lyric_data(
+            &serde_json::json!({"contenttype":0,"content":encode("[00:01]你好".as_bytes())}),
+            "",
+        )
+        .unwrap();
+        assert_eq!(lyrics.format_label(), "逐行");
+    }
 
     #[test]
     #[ignore = "显式公开歌词检查：以游客身份访问网易云逐字歌词接口"]

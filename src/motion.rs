@@ -306,8 +306,13 @@ impl KaraokeClock {
 }
 
 /// 未唱满的字按点亮程度从暗到整句明度渐变。
-pub(crate) fn karaoke_alpha(lit: f32) -> f32 {
-    KARAOKE_DIM + (1.0 - KARAOKE_DIM) * lit.clamp(0.0, 1.0)
+pub(crate) fn karaoke_highlight(lit: f32) -> HighlightStyle {
+    let alpha = KARAOKE_DIM + (1.0 - KARAOKE_DIM) * lit.clamp(0.0, 1.0);
+    HighlightStyle {
+        // GPUI 的 color 是叠色，半透明白叠在白字上不会变暗；fade_out 才会缩减字形 alpha。
+        fade_out: Some(1.0 - alpha),
+        ..Default::default()
+    }
 }
 
 /// 歌词跟随滚动。列表偏移由这里逐帧给出，行只叠加相对列表的滞后量：
@@ -819,6 +824,36 @@ fn add_rounded_quad(path: &mut PathBuilder, corners: [Point<Pixels>; 4], radii: 
 mod tests {
     use super::{GLYPH_BOX, KaraokeClock, lerp_color, morph_quads, surface_color};
     use gpui_kit::{Hsla, rgb};
+
+    #[test]
+    fn karaoke_highlight_dims_unsung_glyphs_after_gpui_style_composition() {
+        use gpui_kit::TextStyle;
+        for opacity in [1.0, 0.52] {
+            let base = TextStyle {
+                color: gpui_kit::rgba(0xffffffff).into(),
+                ..Default::default()
+            };
+            let base = TextStyle {
+                color: base.color.opacity(opacity),
+                ..base
+            };
+            let applied = |lit| {
+                base.clone()
+                    .highlight(super::karaoke_highlight(lit))
+                    .color
+                    .a
+            };
+            let unsung = applied(0.0);
+            let singing = applied(0.5);
+            let sung = applied(1.0);
+            assert!(
+                (unsung - opacity * super::KARAOKE_DIM).abs() < 1e-6,
+                "未唱到的字必须在 GPUI 样式合成后变暗，实际 alpha={unsung}"
+            );
+            assert!(unsung < singing && singing < sung);
+            assert!((sung - opacity).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn hover_surface_preserves_theme_alpha() {

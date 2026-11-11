@@ -91,6 +91,50 @@ struct RawWord {
 type WordLine = (i64, String, Vec<RawWord>);
 
 impl Lyrics {
+    /// 只根据已经读取的正文判断，搜索候选的来源不能代表实际格式。
+    pub fn format_label(&self) -> &'static str {
+        if self.instrumental {
+            "纯音乐"
+        } else if self.lines.iter().any(|line| !line.words.is_empty()) {
+            "逐字"
+        } else if !self.lines.is_empty() {
+            "逐行"
+        } else if !self.plain.is_empty() {
+            "纯文本"
+        } else {
+            "无歌词"
+        }
+    }
+
+    /// QQ QRC 的时间标签位于字后，字起点为绝对毫秒；正文可能包在 XML 属性内。
+    pub(super) fn from_qrc(
+        main: &str,
+        translation: &str,
+        romanization: &str,
+        title: &str,
+    ) -> Result<Self, String> {
+        let main = parse_qrc_lines(main)?;
+        let auxiliary = |text: &str| -> Result<TimedText, String> {
+            let words = parse_qrc_lines(text)?;
+            if words.is_empty() {
+                parse_lrc(text).map(|(timed, _)| timed)
+            } else {
+                Ok(words
+                    .into_iter()
+                    .map(|(time, text, _)| (time, text))
+                    .collect())
+            }
+        };
+        Self::assemble(
+            main,
+            Vec::new(),
+            // 翻译或音译损坏只影响该语言，不能把正常主词降级为逐行。
+            auxiliary(translation).unwrap_or_default(),
+            auxiliary(romanization).unwrap_or_default(),
+            title,
+        )
+    }
+
     #[cfg(test)]
     pub fn parse(main: &str, translation: &str, romanization: &str) -> Result<Self, String> {
         Self::parse_titled(main, translation, romanization, "")
@@ -295,6 +339,81 @@ fn parse_word_lines(
         }
     }
     Ok((all, language))
+}
+
+fn parse_qrc_lines(raw: &str) -> Result<Vec<WordLine>, String> {
+    if raw.len() > MAX_TEXT * 2 {
+        return Err("QQ 歌词超过 512 KiB，暂不载入".into());
+    }
+    let text = if let Some((_, rest)) = raw.split_once("LyricContent=\"") {
+        let Some((content, _)) = rest.split_once('"') else {
+            return Err("QQ 逐字歌词正文不完整".into());
+        };
+        super::text::decode_qq_plain_text(content)
+    } else {
+        super::text::decode_qq_plain_text(raw)
+    };
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let Some((head, mut rest)) = raw
+            .trim()
+            .strip_prefix('[')
+            .and_then(|line| line.split_once(']'))
+        else {
+            continue;
+        };
+        let Some((start, length)) = head.split_once(',') else {
+            continue;
+        };
+        if !is_digits(start) || !is_digits(length) {
+            continue;
+        }
+        let Ok(start) = start.parse::<i64>() else {
+            continue;
+        };
+        let mut text = String::new();
+        let mut words = Vec::new();
+        let mut search = 0;
+        while let Some(found) = rest[search..].find('(') {
+            let index = search + found;
+            let tail = &rest[index + 1..];
+            let tag = tail.find(')').and_then(|end| {
+                let (start, length) = tail[..end].split_once(',')?;
+                Some((start.parse::<i64>().ok()?, length.parse::<i64>().ok()?, end))
+            });
+            let Some((time, length, end)) = tag else {
+                search = index + 1;
+                continue;
+            };
+            let at = text.len();
+            text.push_str(&rest[..index]);
+            if at < text.len() {
+                words.push(RawWord {
+                    start: time,
+                    end: time.saturating_add(length.max(0)),
+                    range: at..text.len(),
+                });
+            }
+            rest = &tail[end + 1..];
+            search = 0;
+        }
+        text.push_str(rest);
+        let lead = text.len() - text.trim_start().len();
+        let kept = text.trim().len();
+        for word in &mut words {
+            word.range.start = word.range.start.saturating_sub(lead).min(kept);
+            word.range.end = word.range.end.saturating_sub(lead).min(kept);
+        }
+        words.retain(|word| !word.range.is_empty());
+        if !text.trim().is_empty() {
+            lines.push((start, text.trim().to_string(), words));
+        }
+        if lines.len() > MAX_LINES {
+            return Err("歌词行数超过 5000，暂不载入".into());
+        }
+    }
+    lines.sort_by_key(|(time, ..)| *time);
+    Ok(lines)
 }
 
 /// 拆开逐字正文：每个 `开(起点,时长,…)闭` 标签管到下一个标签之前的文字，`base` 加在起点上。
@@ -803,6 +922,74 @@ fn is_notice_line(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{LyricWord, Lyrics, is_credit_line, is_instrumental_line};
+
+    #[test]
+    fn malformed_qrc_auxiliary_does_not_discard_main_word_timing() {
+        let malformed = "<Lyric_1 LyricContent=\"unfinished";
+        for (translation, romanization) in
+            [(malformed, "[00:01]ni hao"), ("[00:01]Hello", malformed)]
+        {
+            let lyrics = Lyrics::from_qrc(
+                "[1000,1000]你(1000,400)好(1400,600)",
+                translation,
+                romanization,
+                "",
+            )
+            .unwrap();
+            assert_eq!(lyrics.format_label(), "逐字");
+            assert_eq!(lyrics.lines[0].words.len(), 2);
+            if translation == malformed {
+                assert!(lyrics.lines[0].translation.is_empty());
+                assert_eq!(lyrics.lines[0].romanization, "ni hao");
+            } else {
+                assert_eq!(lyrics.lines[0].translation, "Hello");
+                assert!(lyrics.lines[0].romanization.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn qrc_postfix_word_times_xml_entities_and_auxiliary_languages() {
+        let main = "<QrcInfos><Lyric_1 LyricType=\"1\" LyricContent=\"[1000,1500] 你(1000,400)&amp;好(1400,600) (2000,500)\n[3000,800]再见(3000,800)\"/></QrcInfos>";
+        let translation = "<Lyric_1 LyricType=\"1\" LyricContent=\"[1000,1500]Hello(1000,1500)\n[3000,800]Bye(3000,800)\"/>";
+        let lyrics = Lyrics::from_qrc(main, translation, "[00:01]ni hao", "").unwrap();
+        let first = &lyrics.lines[0];
+        assert_eq!(first.text, "你&好");
+        assert_eq!(first.words.len(), 2);
+        assert_eq!(first.words[0].range, 0..3);
+        assert_eq!(first.words[1].range, 3..7);
+        assert_eq!(first.words[1].start, std::time::Duration::from_millis(1400));
+        assert_eq!(first.words[1].end, std::time::Duration::from_millis(2000));
+        assert_eq!(first.translation, "Hello");
+        assert_eq!(first.romanization, "ni hao");
+        assert_eq!(lyrics.format_label(), "逐字");
+    }
+
+    #[test]
+    fn qrc_preserves_literal_parentheses_and_handles_empty_timing() {
+        let lyrics = Lyrics::from_qrc(
+            "[1000,800]Hi (live)(1000,800)\n[2000,800](2000,800)",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, "Hi (live)");
+        assert_eq!(lyrics.lines[0].words.len(), 1);
+        assert!(Lyrics::from_qrc("<Lyric_1 LyricContent=\"unfinished", "", "", "").is_err());
+        assert_eq!(
+            Lyrics::parse("[00:01]Hello", "", "")
+                .unwrap()
+                .format_label(),
+            "逐行"
+        );
+        assert_eq!(
+            Lyrics::parse("Hello", "", "").unwrap().format_label(),
+            "纯文本"
+        );
+        assert_eq!(Lyrics::default().format_label(), "无歌词");
+    }
     use base64::{Engine as _, engine::general_purpose};
     use std::time::Duration;
 

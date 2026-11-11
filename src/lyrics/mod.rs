@@ -5,6 +5,7 @@
 //! → 用户可在候选列表里手动换一份。手动选择只在本次播放有效，不写入存档。
 mod matching;
 mod parse;
+mod qrc;
 mod sources;
 mod text;
 

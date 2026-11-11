@@ -59,9 +59,10 @@
 | `src/providers/account.rs` | 当前账号创建/收藏歌单、收藏专辑只读发现与会话绑定分页 |
 | `src/providers/catalog.rs` | 网易/QQ 只读歌单和专辑详情、歌单链接 ID 解析与分页游标 |
 | `src/lyrics/mod.rs` | 歌词入口：本曲来源 → 同录音自动匹配 → 手动候选；全部游客请求，支持代次取消 |
-| `src/lyrics/parse.rs` | LRC/KRC 解析、首尾署名与占位句清理、翻译/音译单调对齐、当前句与时长核对 |
+| `src/lyrics/parse.rs` | LRC/KRC/YRC/QRC 解析、首尾署名与占位句清理、翻译/音译单调对齐、当前句与时长核对 |
 | `src/lyrics/matching.rs` | 同录音评分：版本标记、标题主体、艺人别名、时长分档与分级搜索词 |
 | `src/lyrics/sources.rs` | 网易云、QQ、酷狗（签名请求与 KRC 解密）、汽水四个来源的游客搜索与取词 |
+| `src/lyrics/qrc.rs` | QQ 云端 QRC 变体三重 DES 有界解密与解压，MIT 移植来源见本地许可 |
 | `src/lyrics/text.rs` | QQ 文本解码与本地同名 LRC 读取 |
 | `src/motion.rs` | 全部动效的唯一入口：时长、曲线、弹簧参数与动画写法；源码扫描测试禁止动画代码出现在其他文件 |
 | `src/control.rs` | 统一按钮外壳 `Control`：状态层与前景同步淡变、按下加深、禁用/等待无反馈，基色由 variant 保持；保存构建期局部主题，方法名沿用组件库 `Button` |
