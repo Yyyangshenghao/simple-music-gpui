@@ -43,13 +43,14 @@ impl Persistence {
                     .store
                     .clone()
                     .filter(|store| !committed && store.writable());
-                // 系统退出（Dock、注销）不经过 Quit 动作，这里同样等待钥匙串写入。
+                // 系统退出（Dock、注销）不经过 Quit 动作，这里同样等待登录文件写入。
                 let providers = cx.global::<AppServices>().providers.clone();
                 cx.background_executor().spawn(async move {
                     if let Some(store) = store {
                         let _ = store.save(revision, &archive);
                     }
                     providers.vault_flush(Duration::from_secs(1));
+                    providers.qishui.flush(Duration::from_secs(1));
                 })
             }),
         ];

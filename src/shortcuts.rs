@@ -204,6 +204,8 @@ impl MusicDemo {
             self.close_collect();
         } else if self.library_sort_open {
             self.library_sort_open = false;
+        } else if self.lyrics_open && self.lyrics_picker.open {
+            self.lyrics_picker.open = false;
         } else if self.lyrics_open && self.lyrics_settings_open {
             self.lyrics_settings_open = false;
         } else if self.lyrics_open {
@@ -222,13 +224,15 @@ impl MusicDemo {
     pub(crate) fn close_menus(&mut self) {
         self.more_open = false;
         self.library_sort_open = false;
+        self.lyrics_picker.open = false;
         self.close_collect();
     }
 
     /// 菜单打开时铺在其下的透明遮罩：点外部只关闭菜单，不穿透到底下的曲目行或按钮。
     /// 触发按钮也在遮罩下面，所以再点它同样是关闭，不会关了又开。
     pub(crate) fn menu_scrim(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        (self.more_open || self.library_sort_open || self.collect_open()).then(|| {
+        let picker = self.lyrics_open && self.lyrics_picker.open;
+        (self.more_open || self.library_sort_open || self.collect_open() || picker).then(|| {
             deferred(
                 div()
                     .id("menu-scrim")

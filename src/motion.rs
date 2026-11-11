@@ -204,6 +204,93 @@ pub(crate) fn behind_lyrics(page: Div, progress: f32) -> Div {
     }
 }
 
+/// 逐字填色的重绘间隔（约 30fps）：只在当前句播放且尚未唱完时运行。
+pub(crate) const KARAOKE_FRAME: Duration = Duration::from_millis(33);
+/// 新回执落后外推值不超过这么多时视为回执抖动，不回退已点亮的字。
+const KARAOKE_SLACK: Duration = Duration::from_millis(300);
+/// 回执迟迟不来（卡顿、缓冲）时最多外推这么久，避免字跑到声音前面太远。
+const KARAOKE_LEAD: Duration = Duration::from_millis(600);
+/// 当前句未唱的字的明度，已唱的字为整句明度。
+pub(crate) const KARAOKE_DIM: f32 = 0.42;
+
+/// 逐字填色的歌词时钟。播放回执约 200ms 一次，帧间按界面时钟外推；
+/// 回执略慢于外推时不回退，seek、暂停、换歌时直接对齐回执。减少动态时只用回执。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KaraokeClock {
+    anchor: Option<ClockAnchor>,
+}
+
+#[derive(Clone, Copy)]
+struct ClockAnchor {
+    session: u64,
+    playing: bool,
+    /// 最近一次回执的原值，用来识别新回执。
+    reported: Duration,
+    position: Duration,
+    at: Instant,
+}
+
+impl ClockAnchor {
+    fn at(&self, now: Instant) -> Duration {
+        if self.playing {
+            self.position + now.saturating_duration_since(self.at).min(KARAOKE_LEAD)
+        } else {
+            self.position
+        }
+    }
+}
+
+impl KaraokeClock {
+    pub(crate) fn sample(
+        &mut self,
+        session: u64,
+        position: Duration,
+        playing: bool,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Duration {
+        if reduce_motion {
+            self.anchor = None;
+            return position;
+        }
+        let fresh = match self.anchor {
+            Some(anchor)
+                if anchor.session == session
+                    && anchor.playing == playing
+                    && anchor.reported == position =>
+            {
+                None
+            }
+            Some(anchor) if anchor.session == session && anchor.playing && playing => {
+                let projected = anchor.at(now);
+                Some(
+                    if position <= projected && projected - position <= KARAOKE_SLACK {
+                        projected
+                    } else {
+                        position
+                    },
+                )
+            }
+            _ => Some(position),
+        };
+        if let Some(start) = fresh {
+            self.anchor = Some(ClockAnchor {
+                session,
+                playing,
+                reported: position,
+                position: start,
+                at: now,
+            });
+        }
+        self.anchor.map_or(position, |anchor| anchor.at(now))
+    }
+}
+
+/// 未唱满的字按点亮程度从暗到整句明度渐变。
+pub(crate) fn karaoke_alpha(lit: f32) -> f32 {
+    KARAOKE_DIM + (1.0 - KARAOKE_DIM) * lit.clamp(0.0, 1.0)
+}
+
 /// 歌词跟随滚动。列表偏移由这里逐帧给出，行只叠加相对列表的滞后量：
 /// 自然推进到下一句时，已唱过的行与列表同步，当前句及以下逐行延后（原版的错峰弹簧，
 /// 轻微过冲落位）；跳转、拖动进度、远距离定位或减少动态时整体平滑滚动或直接到位。
@@ -711,7 +798,7 @@ fn add_rounded_quad(path: &mut PathBuilder, corners: [Point<Pixels>; 4], radii: 
 
 #[cfg(test)]
 mod tests {
-    use super::{GLYPH_BOX, lerp_color, morph_quads};
+    use super::{GLYPH_BOX, KaraokeClock, lerp_color, morph_quads};
     use gpui_kit::{Hsla, rgb};
 
     #[test]
@@ -773,6 +860,28 @@ mod tests {
         assert!(!run.running(at(1100)));
         assert!(run.lag(14, at(1100)).abs() < 1e-3);
         assert!((run.offset(at(1100)) + 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn karaoke_clock_extrapolates_between_receipts_without_stepping_back() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let ms = std::time::Duration::from_millis;
+        let mut clock = KaraokeClock::default();
+        assert_eq!(clock.sample(1, ms(1000), true, at(0), false), ms(1000));
+        // 回执之间按界面时钟外推。
+        assert_eq!(clock.sample(1, ms(1000), true, at(150), false), ms(1150));
+        // 新回执略落后于外推值：不回退。
+        assert_eq!(clock.sample(1, ms(1180), true, at(200), false), ms(1200));
+        // 卡顿时外推有上限。
+        assert_eq!(clock.sample(1, ms(1180), true, at(5000), false), ms(1800));
+        // 向后 seek 与暂停直接对齐回执。
+        assert_eq!(clock.sample(1, ms(400), true, at(5010), false), ms(400));
+        assert_eq!(clock.sample(1, ms(420), false, at(5100), false), ms(420));
+        assert_eq!(clock.sample(1, ms(420), false, at(9000), false), ms(420));
+        // 换歌与减少动态只用回执。
+        assert_eq!(clock.sample(2, ms(0), true, at(9000), false), ms(0));
+        assert_eq!(clock.sample(2, ms(0), true, at(9100), true), ms(0));
     }
 
     #[test]

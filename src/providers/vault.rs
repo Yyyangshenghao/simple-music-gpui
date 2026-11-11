@@ -1,5 +1,5 @@
-//! 网易扫码会话在 release 构建保存于系统钥匙串、调试构建保存于数据目录文件，不进入 state.json。写入/删除在会话锁内按账号版本入队，由专用线程串行执行，
-//! 界面线程不等待钥匙串；启动时读取一次，恢复后再由平台核验，网络失败不视为退出。
+//! 网易扫码会话保存于数据目录下的独立文件（0600），不进入 state.json。写入/删除在会话锁内按账号版本入队，由专用线程串行执行，
+//! 界面线程不等待磁盘；启动时读取一次，恢复后再由平台核验，网络失败不视为退出。
 use super::{OnlineSource, Providers, Value, json, netease_raw, normalize_cookie};
 use std::{
     sync::{
@@ -18,47 +18,9 @@ pub trait Vault: Send + Sync {
     fn delete(&self) -> Result<(), String>;
 }
 
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-pub struct Keychain;
-
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-impl Keychain {
-    const SERVICE: &str = "local.simplemusic.gpui";
-    const ACCOUNT: &str = "netease-session";
-    const NOT_FOUND: i32 = -25300;
-}
-
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-impl Vault for Keychain {
-    fn load(&self) -> Result<Option<Vec<u8>>, String> {
-        use security_framework::passwords::get_generic_password;
-        match get_generic_password(Self::SERVICE, Self::ACCOUNT) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.code() == Self::NOT_FOUND => Ok(None),
-            Err(_) => Err("无法读取钥匙串中的网易云登录，本次需重新登录".into()),
-        }
-    }
-
-    fn save(&self, bytes: &[u8]) -> Result<(), String> {
-        security_framework::passwords::set_generic_password(Self::SERVICE, Self::ACCOUNT, bytes)
-            .map_err(|_| "网易云登录未能保存到钥匙串，重启后需重新登录".into())
-    }
-
-    fn delete(&self) -> Result<(), String> {
-        use security_framework::passwords::delete_generic_password;
-        match delete_generic_password(Self::SERVICE, Self::ACCOUNT) {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == Self::NOT_FOUND => Ok(()),
-            Err(_) => Err("未能删除钥匙串中的网易云登录，请在“钥匙串访问”中手动删除".into()),
-        }
-    }
-}
-
-/// 调试版用：每次重新编译签名都会变，钥匙串会反复要求输入密码；改存数据目录下仅本人可读的文件。
-#[cfg(any(debug_assertions, test))]
+/// 数据目录下仅本人可读（0600）的文件，删除该文件即退出登录。
 pub struct FileVault(pub std::path::PathBuf);
 
-#[cfg(any(debug_assertions, test))]
 impl Vault for FileVault {
     fn load(&self) -> Result<Option<Vec<u8>>, String> {
         use std::io::Read;
@@ -108,7 +70,7 @@ pub(super) enum Op {
 pub(super) struct VaultLink {
     vault: Arc<dyn Vault>,
     sender: Sender<Op>,
-    // 钥匙串写入/删除的最近失败，由后台线程维护；与恢复、核验阶段的提示分开，互不覆盖。
+    // 登录文件写入/删除的最近失败，由后台线程维护；与恢复、核验阶段的提示分开，互不覆盖。
     failure: Arc<Mutex<Option<String>>>,
     note: Mutex<Option<String>>,
 }
@@ -176,7 +138,7 @@ impl Providers {
                             continue;
                         }
                     };
-                    // 后一次写入成功即覆盖了钥匙串内容，之前的失败不再成立。
+                    // 后一次写入成功即覆盖了文件内容，之前的失败不再成立。
                     *failure.lock().unwrap() = result.err();
                 }
             });
@@ -221,7 +183,7 @@ impl Providers {
         }
     }
 
-    /// 阻塞读取钥匙串并恢复会话；启动后若已登录/导入/清除过账号则放弃恢复。返回昵称与恢复后的账号版本。
+    /// 阻塞读取保存的登录并恢复会话；启动后若已登录/导入/清除过账号则放弃恢复。返回昵称与恢复后的账号版本。
     pub fn restore_saved(&self) -> Result<Option<(String, u64)>, String> {
         let Some(link) = self.vault.get() else {
             return Ok(None);
@@ -230,7 +192,7 @@ impl Providers {
         let loaded = link.vault.load().and_then(|bytes| {
             bytes
                 .map(|bytes| {
-                    decode(&bytes).ok_or("钥匙串中的网易云登录格式无效，已忽略；请重新扫码".into())
+                    decode(&bytes).ok_or("保存的网易云登录格式无效，已忽略；请重新扫码".into())
                 })
                 .transpose()
         });
@@ -342,7 +304,7 @@ mod tests {
         assert_eq!(providers(&memory).restore_saved(), Ok(None));
     }
 
-    // 读取钥匙串期间用户已扫码/导入/清除：恢复结果必须丢弃。
+    // 读取保存的登录期间用户已扫码/导入/清除：恢复结果必须丢弃。
     struct ChangesDuringLoad(Providers);
 
     impl Vault for ChangesDuringLoad {

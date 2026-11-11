@@ -533,7 +533,8 @@ impl MusicDemo {
     pub(crate) fn close_lyrics(&mut self, cx: &mut Context<Self>) {
         if self.lyrics_open {
             self.lyrics_open = false;
-            self.lyrics_sequence += 1;
+            self.lyrics_sequence.fetch_add(1, Ordering::Relaxed);
+            self.lyrics_picker.open = false;
             cx.notify();
         }
     }
@@ -3326,7 +3327,7 @@ impl MusicDemo {
             })
             .when(self.lyrics_open || closing_lyrics, |main| {
                 main.child(motion::reveal_lyrics(
-                    self.lyrics_view(gutter, deck, width, cx),
+                    self.lyrics_view(gutter, deck, width, window, cx),
                     px(main_width),
                     lyrics_reveal,
                     &p,
@@ -3594,8 +3595,12 @@ impl MusicDemo {
         gutter: f32,
         offset: f32,
         window_width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let searchable = self
+            .current_track()
+            .is_some_and(|track| !matches!(track.input, AudioInput::Bundled(_)));
         let button = |id: &'static str, icon: &'static str, size: f32, on: bool, cx: &App| {
             ui::immersive_icon_button(id, icon, size, 34.0, on, cx)
         };
@@ -3639,6 +3644,24 @@ impl MusicDemo {
                                     .gap(px(6.0))
                                     .child(
                                         button(
+                                            "lyrics-versions",
+                                            "icons/list-music.svg",
+                                            16.0,
+                                            self.lyrics_picker.open,
+                                            cx,
+                                        )
+                                        .accessibility_label("歌词版本")
+                                        .tooltip("歌词版本：从网易云、QQ 音乐、酷狗、汽水中挑选")
+                                        .toggled(self.lyrics_picker.open)
+                                        .disabled(!searchable)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.toggle_lyric_picker(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
                                             "lyrics-settings",
                                             "icons/settings-2.svg",
                                             16.0,
@@ -3652,6 +3675,8 @@ impl MusicDemo {
                                             cx.listener(|this, _, _, cx| {
                                                 this.lyrics_settings_open =
                                                     !this.lyrics_settings_open;
+                                                // 设置与歌词版本两个浮层互斥。
+                                                this.lyrics_picker.open = false;
                                                 cx.notify();
                                             }),
                                         ),
@@ -3673,7 +3698,7 @@ impl MusicDemo {
                                         ),
                                     ),
                             )
-                            .child(self.lyrics_panel(cx)),
+                            .child(self.lyrics_panel(window, cx)),
                     ),
             )
             .into_any_element()

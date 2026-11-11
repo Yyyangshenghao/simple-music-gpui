@@ -49,7 +49,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -258,6 +258,41 @@ enum QueueAction {
 /// 当前句在歌词视口中的位置（自顶部起的比例），略偏上便于预读下一句。
 const LYRICS_ANCHOR: f32 = 0.42;
 
+/// 歌词版本面板。收起后保留本曲的搜索结果，再次打开不重复请求；换歌时清空。
+#[derive(Default)]
+struct LyricPicker {
+    open: bool,
+    /// 按 `LyricSource::SEARCHABLE` 顺序的各来源结果；空表示本曲尚未搜索。
+    sources: Vec<(lyrics::LyricSource, SourceResult)>,
+    /// 只看某个来源；`None` 为全部。
+    filter: Option<lyrics::LyricSource>,
+    /// 最近一次换用失败的版本与原因；当前歌词保持不变。
+    failure: Option<(LyricPick, String)>,
+}
+
+enum SourceResult {
+    Loading,
+    Ready(Vec<lyrics::Candidate>),
+    Failed(String),
+}
+
+/// 歌词版本面板里的一项选择：自动取词，或某个来源的具体版本。
+#[derive(Clone)]
+enum LyricPick {
+    Auto,
+    Version(lyrics::Candidate),
+}
+
+impl LyricPick {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Auto, Self::Auto) => true,
+            (Self::Version(a), Self::Version(b)) => a.same(b),
+            _ => false,
+        }
+    }
+}
+
 struct MusicDemo {
     page: Page,
     home: bool,
@@ -306,7 +341,14 @@ struct MusicDemo {
     lyrics_loading: bool,
     lyrics_loaded: bool,
     lyrics_error: Option<String>,
-    lyrics_sequence: u64,
+    /// 歌词请求代次：换歌、收起或重新取词时递增，网络线程据此放弃过期的自动匹配。
+    lyrics_sequence: Arc<AtomicU64>,
+    /// 用户在候选列表里选定的版本；换歌后清空，不写入存档。
+    lyrics_choice: Option<lyrics::Candidate>,
+    lyrics_picker: LyricPicker,
+    /// 正在换用的版本：载入期间继续显示当前歌词，成功后才替换。
+    lyrics_pending: Option<LyricPick>,
+    lyrics_search_sequence: Arc<AtomicU64>,
     lyrics_current: Option<usize>,
     lyrics_offset_ms: i32,
     lyrics_scroll: UniformListScrollHandle,
@@ -315,6 +357,10 @@ struct MusicDemo {
     /// 自动跟随的滚动动画；`lyrics_frame` 为本帧时钟，供各行计算错峰滞后。
     lyrics_follow: motion::LyricFollow,
     lyrics_frame: Option<std::time::Instant>,
+    /// 逐字填色：回执间外推的播放位置、本帧换算偏移后的歌词时钟、按需的低频重绘。
+    lyrics_karaoke: motion::KaraokeClock,
+    lyrics_clock: Option<Duration>,
+    lyrics_tick: Option<Task<()>>,
     queue_open: bool,
     queue_scroll: UniformListScrollHandle,
     /// 曲目列表共用的滚动句柄，用于定位到当前播放。
@@ -571,13 +617,20 @@ impl MusicDemo {
             lyrics_loading: false,
             lyrics_loaded: false,
             lyrics_error: None,
-            lyrics_sequence: 0,
+            lyrics_sequence: Arc::default(),
+            lyrics_choice: None,
+            lyrics_picker: LyricPicker::default(),
+            lyrics_pending: None,
+            lyrics_search_sequence: Arc::default(),
             lyrics_current: None,
             lyrics_offset_ms: 0,
             lyrics_scroll: UniformListScrollHandle::new(),
             lyrics_browsing: false,
             lyrics_follow: motion::LyricFollow::default(),
             lyrics_frame: None,
+            lyrics_karaoke: motion::KaraokeClock::default(),
+            lyrics_clock: None,
+            lyrics_tick: None,
             queue_open: false,
             queue_scroll: UniformListScrollHandle::new(),
             tracks_scroll: UniformListScrollHandle::new(),
@@ -1553,57 +1606,53 @@ impl MusicDemo {
     }
 
     fn reset_lyrics(&mut self) {
-        self.lyrics_sequence += 1;
+        self.lyrics_sequence.fetch_add(1, Ordering::Relaxed);
+        self.lyrics_search_sequence.fetch_add(1, Ordering::Relaxed);
         self.lyrics = Lyrics::default();
         self.lyrics_loaded = false;
         self.lyrics_error = None;
+        self.lyrics_choice = None;
+        self.lyrics_picker = LyricPicker::default();
+        self.lyrics_pending = None;
         self.lyrics_current = None;
         self.lyrics_offset_ms = 0;
         self.lyrics_scroll = UniformListScrollHandle::new();
         self.lyrics_browsing = false;
         self.lyrics_follow.cancel();
-        // 旧请求仍占用唯一歌词任务；结束后才为最新播放会话重发。
+        // 旧请求仍占用唯一歌词任务；它看到代次变化会尽快放弃，结束后再为最新播放会话重发。
     }
 
     fn request_lyrics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.lyrics_open || !window.is_visible() || self.lyrics_loading || self.lyrics_loaded {
             return;
         }
-        let Some(track) = self.current_track().cloned() else {
+        let Some(track) = self.current_track() else {
             return;
         };
-        let providers = self.providers.clone();
-        let source = track.online_source();
-        let epoch = source.map(|source| self.providers.epoch(source));
-        self.lyrics_sequence += 1;
-        let sequence = self.lyrics_sequence;
+        // 歌词全部以游客身份读取，不随账号切换失效。
+        let query = lyrics::Query::from_track(track);
+        let pick = self.lyrics_pending.clone().unwrap_or_else(|| {
+            self.lyrics_choice
+                .clone()
+                .map_or(LyricPick::Auto, LyricPick::Version)
+        });
+        let generation = self.lyrics_sequence.clone();
+        let sequence = generation.fetch_add(1, Ordering::Relaxed) + 1;
         let session = self.playback_state.session;
         self.lyrics_loading = true;
         self.lyrics_error = None;
-        // 在线歌词走网络线程池，本地同名 LRC 仍由后台执行器读取。
-        let task = match track.input {
-            AudioInput::Online(track) => {
-                let request = io_pool::run(move || match epoch {
-                    Some(epoch) => providers.lyrics(&track, epoch),
-                    None => Err("歌词账号上下文缺失".into()),
-                });
-                cx.background_executor().spawn(request)
+        let task = io_pool::run(move || match pick {
+            LyricPick::Version(candidate) => lyrics::fetch(&query, &candidate),
+            LyricPick::Auto => {
+                lyrics::load(&query, &|| generation.load(Ordering::Relaxed) != sequence)
             }
-            AudioInput::File(path) => cx
-                .background_executor()
-                .spawn(async move { lyrics::load_sidecar(&path) }),
-            AudioInput::Bundled(_) => Task::ready(Ok(Lyrics::default())),
-        };
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             view.update_in(cx, |this, window, cx| {
                 this.lyrics_loading = false;
-                let same_account = source
-                    .zip(epoch)
-                    .is_none_or(|(source, epoch)| this.providers.is_current(source, epoch));
-                if this.lyrics_sequence != sequence
+                if this.lyrics_sequence.load(Ordering::Relaxed) != sequence
                     || this.playback_state.session != session
-                    || !same_account
                     || !this.lyrics_open
                     || !window.is_visible()
                 {
@@ -1612,9 +1661,33 @@ impl MusicDemo {
                     return;
                 }
                 this.lyrics_loaded = true;
+                let pending = this.lyrics_pending.take();
                 match result {
-                    Ok(lyrics) => this.lyrics = lyrics,
-                    Err(error) => this.lyrics_error = Some(error),
+                    Ok(lyrics) => {
+                        if let Some(pick) = pending {
+                            this.lyrics_choice = match pick {
+                                LyricPick::Auto => None,
+                                LyricPick::Version(candidate) => Some(candidate),
+                            };
+                            // 偏移属于某一份歌词的时间轴，换版本后归零。
+                            this.lyrics_offset_ms = 0;
+                            this.lyrics_picker.failure = None;
+                        }
+                        this.lyrics = lyrics;
+                        this.lyrics_current = None;
+                        this.lyrics_scroll = UniformListScrollHandle::new();
+                        this.lyrics_browsing = false;
+                        this.lyrics_follow.cancel();
+                    }
+                    // 换用失败时保留正在显示的歌词，原因标在面板里的那一项上。
+                    Err(error) => {
+                        if this.lyrics.is_empty() {
+                            this.lyrics_error = Some(error.clone());
+                        }
+                        if let Some(pick) = pending {
+                            this.lyrics_picker.failure = Some((pick, error));
+                        }
+                    }
                 }
                 this.sync_lyrics();
                 cx.notify();
@@ -1622,6 +1695,101 @@ impl MusicDemo {
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// 打开或收起歌词版本面板；与歌词设置互斥。首次打开时搜索四个来源。
+    fn toggle_lyric_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lyrics_picker.open {
+            self.lyrics_picker.open = false;
+        } else {
+            self.close_menus();
+            self.lyrics_settings_open = false;
+            self.lyrics_picker.open = true;
+            if self.lyrics_picker.sources.is_empty() {
+                self.search_lyric_versions(window, cx);
+            }
+        }
+        // 按钮不夺焦点；交还主视图，Esc 才能逐层关闭。
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 四个来源各自一个后台请求，先返回的先显示；换歌或重新搜索后迟到的结果丢弃。
+    fn search_lyric_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = self.current_track() else {
+            return;
+        };
+        let query = Arc::new(lyrics::Query::from_track(track));
+        let generation = self.lyrics_search_sequence.clone();
+        let sequence = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let session = self.playback_state.session;
+        self.lyrics_picker.sources = lyrics::LyricSource::SEARCHABLE
+            .iter()
+            .map(|source| (*source, SourceResult::Loading))
+            .collect();
+        for source in lyrics::LyricSource::SEARCHABLE {
+            let query = query.clone();
+            let generation = generation.clone();
+            let task = io_pool::run(move || {
+                lyrics::search_source(&query, source, &|| {
+                    generation.load(Ordering::Relaxed) != sequence
+                })
+            });
+            cx.spawn_in(window, async move |view, cx| {
+                let result = task.await;
+                view.update(cx, |this, cx| {
+                    if this.lyrics_search_sequence.load(Ordering::Relaxed) != sequence
+                        || this.playback_state.session != session
+                    {
+                        return;
+                    }
+                    if let Some((_, slot)) = this
+                        .lyrics_picker
+                        .sources
+                        .iter_mut()
+                        .find(|(entry, _)| *entry == source)
+                    {
+                        *slot = match result {
+                            Ok(found) => SourceResult::Ready(found),
+                            Err(error) => SourceResult::Failed(error),
+                        };
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// 当前采用的选择：手动选定的版本，否则为自动。
+    fn lyric_pick_is_current(&self, pick: &LyricPick) -> bool {
+        match (pick, &self.lyrics_choice) {
+            (LyricPick::Auto, None) => true,
+            (LyricPick::Version(candidate), Some(choice)) => choice.same(candidate),
+            _ => false,
+        }
+    }
+
+    /// 换用一份歌词。载入期间继续显示当前歌词；再点同一项或正在载入的项不重复请求。
+    fn pick_lyrics(&mut self, pick: LyricPick, window: &mut Window, cx: &mut Context<Self>) {
+        // 行按钮不夺焦点，Esc 仍能逐层关闭。
+        window.focus(&self.focus, cx);
+        let pending_same = self
+            .lyrics_pending
+            .as_ref()
+            .is_some_and(|pending| pending.same(&pick));
+        if pending_same || (self.lyrics_pending.is_none() && self.lyric_pick_is_current(&pick)) {
+            return;
+        }
+        self.lyrics_pending = Some(pick);
+        self.lyrics_picker.failure = None;
+        self.lyrics_sequence.fetch_add(1, Ordering::Relaxed);
+        self.lyrics_loaded = false;
+        self.lyrics_error = None;
+        self.request_lyrics(window, cx);
         cx.notify();
     }
 
@@ -1739,6 +1907,52 @@ impl MusicDemo {
         if running {
             window.request_animation_frame();
         }
+        self.drive_karaoke(now, window, cx);
+    }
+
+    /// 逐字填色：当前句播放中且未唱完时约 30fps 重绘；暂停、唱完、隐藏或减少动态时不出帧。
+    fn drive_karaoke(
+        &mut self,
+        now: std::time::Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = &self.playback_state.snapshot;
+        let live = snapshot.session == self.playback_state.session;
+        let playing = live && snapshot.playing;
+        let position = self.lyrics_karaoke.sample(
+            snapshot.session,
+            snapshot.position,
+            playing,
+            now,
+            cx.reduce_motion(),
+        );
+        self.lyrics_clock = live
+            .then(|| Lyrics::clock(position, self.lyrics_offset_ms))
+            .flatten();
+        let singing = playing
+            && window.is_visible()
+            && !cx.reduce_motion()
+            && self
+                .lyrics_current
+                .and_then(|index| self.lyrics.lines.get(index))
+                .zip(self.lyrics_clock)
+                .is_some_and(|(line, clock)| line.singing(clock));
+        if !singing {
+            self.lyrics_tick = None;
+            return;
+        }
+        if self.lyrics_tick.is_some() {
+            return;
+        }
+        self.lyrics_tick = Some(cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(motion::KARAOKE_FRAME).await;
+            view.update(cx, |this, cx| {
+                this.lyrics_tick = None;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn seek_lyric(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1779,7 +1993,7 @@ impl MusicDemo {
             source,
             if clear {
                 if source == OnlineSource::Netease {
-                    "已清除网易云账号会话，并删除系统钥匙串中保存的登录"
+                    "已清除网易云账号会话，并删除本地保存的登录"
                 } else {
                     "已清除本次运行的账号会话"
                 }
@@ -1925,7 +2139,7 @@ impl MusicDemo {
                                 } else if this.providers.is_current(OnlineSource::Netease, epoch) {
                                     this.account_changed(
                                         OnlineSource::Netease,
-                                        &format!("已登录网易云：{nickname}，已保存到系统钥匙串"),
+                                        &format!("已登录网易云：{nickname}，已保存到本地"),
                                         window,
                                         cx,
                                     );
@@ -2074,10 +2288,18 @@ impl MusicDemo {
                                     .text_color(p.secondary)
                                     .truncate()
                                     .child(name.map_or_else(
-                                        || "未登录 · 扫码试用".into(),
-                                        |name| format!("已登录：{name} · 本次运行有效"),
+                                        || "未登录 · 抖音扫码授权".into(),
+                                        |name| format!("已登录：{name}"),
                                     )),
-                            ),
+                            )
+                            .when_some(self.providers.qishui.notice(), |column, notice| {
+                                column.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(p.warning)
+                                        .child(notice),
+                                )
+                            }),
                     )
                     .when(!showing_qr && self.qr.is_none(), |row| {
                         row.child(ui::push_button("qishui-qr", "抖音扫码", true, cx).on_click(
@@ -2223,7 +2445,7 @@ impl MusicDemo {
                             .child(
                                 ui::push_button("clear-cookie", "清除会话", false, cx)
                                     .text_color(p.error)
-                                    .tooltip("退出当前平台账号并删除钥匙串中的登录；不影响本地音乐与播放队列")
+                                    .tooltip("退出当前平台账号并删除本地保存的登录；不影响本地音乐与播放队列")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.set_cookie(source, true, window, cx)
                                     })),
@@ -2233,7 +2455,7 @@ impl MusicDemo {
                         div()
                             .text_size(px(12.0))
                             .text_color(p.secondary)
-                            .child("扫码登录保存在系统钥匙串，清除会话即删除；导入的 Cookie 仅本次运行有效。会员与版权限制仍由平台决定。"),
+                            .child("扫码登录保存在本地数据目录，清除会话即删除；导入的 Cookie 仅本次运行有效。会员与版权限制仍由平台决定。"),
                     ),
             )
             .into_any_element()
@@ -2719,6 +2941,26 @@ impl MusicDemo {
             };
             // 翻译与音译随主句明度一起淡变，整体比主句再弱一档。
             let subtitle = p.text.opacity(0.78);
+            // 当前句有逐字时间时，未唱满的字压暗，正在唱的字按进度渐亮。
+            let unsung = match (distance, self.lyrics_clock) {
+                (Some(0), Some(clock)) if !line.words.is_empty() => line.unsung(clock),
+                _ => Vec::new(),
+            };
+            let text = if unsung.is_empty() {
+                StyledText::new(line.text.clone())
+            } else {
+                StyledText::new(line.text.clone()).with_highlights(unsung.into_iter().map(
+                    |(range, lit)| {
+                        (
+                            range,
+                            HighlightStyle {
+                                color: Some(p.text.opacity(motion::karaoke_alpha(lit))),
+                                ..Default::default()
+                            },
+                        )
+                    },
+                ))
+            };
             // 错峰跟随：整行（含命中区）相对列表滞后，不裁切行内文字。
             let lag = self
                 .lyrics_frame
@@ -2769,7 +3011,7 @@ impl MusicDemo {
                                 .line_height(px(38.0))
                                 .font_weight(FontWeight::EXTRA_BOLD)
                                 .line_clamp(2)
-                                .child(line.text.clone())
+                                .child(text)
                                 .slide_to(("lyric-fade", index), emphasis, move |text, lit| {
                                     text.text_color(p.text.opacity(lit.clamp(0.36, 1.0)))
                                 }),
@@ -2839,7 +3081,7 @@ impl MusicDemo {
         }
     }
 
-    fn lyrics_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn lyrics_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         // 提示文字叠在模糊封面上；设置浮层仍随系统外观。
         let lp = ui::lyrics_palette(p);
@@ -2876,10 +3118,24 @@ impl MusicDemo {
                 .text_color(lp.secondary)
                 .child(text)
         };
+        let searchable = self
+            .current_track()
+            .is_some_and(|track| !matches!(track.input, AudioInput::Bundled(_)));
+        let search_button = |cx: &mut Context<Self>| {
+            ui::push_button("search-lyrics", "搜索歌词", false, cx)
+                .icon(ui::icon("icons/search.svg").size(px(13.0)))
+                .tooltip("在网易云、QQ 音乐、酷狗、汽水中搜索同一首歌的歌词")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if !this.lyrics_picker.open {
+                        this.toggle_lyric_picker(window, cx);
+                    }
+                }))
+        };
         // 收起后会丢弃过期回执，退场中的加载提示留到歌词页消失。
         let closing_while_loading =
             !self.lyrics_open && !self.lyrics_loaded && self.current_track().is_some();
-        let content = if self.lyrics_loading || closing_while_loading {
+        // 换用版本时继续显示当前歌词，只有本来就没有歌词时才显示读取提示。
+        let content = if (self.lyrics_loading && self.lyrics.is_empty()) || closing_while_loading {
             hint("正在读取歌词…".into()).into_any_element()
         } else if let Some(error) = &self.lyrics_error {
             v_flex()
@@ -2894,26 +3150,45 @@ impl MusicDemo {
                         .child(error.clone()),
                 )
                 .child(
-                    ui::push_button("retry-lyrics", "重试歌词", false, cx).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.lyrics_loaded = false;
-                            this.request_lyrics(window, cx);
-                        },
-                    )),
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(
+                            ui::push_button("retry-lyrics", "重试歌词", false, cx).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.lyrics_loaded = false;
+                                    this.request_lyrics(window, cx);
+                                }),
+                            ),
+                        )
+                        .when(searchable, |row| row.child(search_button(cx))),
                 )
                 .into_any_element()
         } else if count == 0 {
-            hint(if self.current_track().is_none() {
-                "播放歌曲后即可查看歌词".into()
-            } else if self
-                .current_track()
-                .is_some_and(|track| matches!(track.input, AudioInput::File(_)))
-            {
-                "没有同名 LRC。可在音频旁放置同名 .lrc 文件，重新打开歌词。".into()
-            } else {
-                "暂无普通歌词，或此曲为纯音乐".into()
-            })
-            .into_any_element()
+            let text = match self.current_track() {
+                None => "播放歌曲后即可查看歌词",
+                Some(_) if self.lyrics.instrumental => "纯音乐，请欣赏",
+                Some(track) if matches!(track.input, AudioInput::File(_)) => {
+                    "没有同名 LRC，也未自动匹配到同一录音。可搜索歌词，或在音频旁放置同名 .lrc 文件。"
+                }
+                Some(_) => "暂无歌词，四个来源也未匹配到同一录音",
+            };
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .text_center()
+                        .text_size(px(14.0))
+                        .text_color(lp.secondary)
+                        .child(text),
+                )
+                .when(searchable && !self.lyrics_picker.open, |column| {
+                    column.child(search_button(cx))
+                })
+                .into_any_element()
         } else {
             let browsing = self.lyrics_browsing;
             div()
@@ -2983,6 +3258,7 @@ impl MusicDemo {
             })
         };
         v_flex()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -3049,16 +3325,425 @@ impl MusicDemo {
                 )
             })
             .child(content)
+            .children(self.lyric_picker(window, cx))
             .when(
                 self.lyrics_settings_open && !self.lyrics.lines.is_empty(),
                 |panel| {
-                    panel.child(
+                    panel.child(div().text_size(px(12.0)).text_color(lp.secondary).child(
+                        match self.lyrics.origin.as_ref() {
+                            Some(origin) => format!(
+                                "来源：{}{} · 点击歌词定位 · 正偏移表示提前",
+                                origin.source.label(),
+                                origin.matched.as_ref().map_or_else(String::new, |matched| {
+                                    format!(
+                                        "（{}：{matched}）",
+                                        if origin.manual {
+                                            "手动选择"
+                                        } else {
+                                            "自动匹配"
+                                        }
+                                    )
+                                })
+                            ),
+                            None => "点击歌词定位 · 正偏移表示提前".into(),
+                        },
+                    ))
+                },
+            )
+            .into_any_element()
+    }
+
+    /// 歌词版本面板：锚定在歌词页右上角的浮层。首项“自动选择”，其后按同录音评分列出各来源版本；
+    /// 正在使用的项打勾，载入中与失败的项各有标记。点外部或按 Esc 收起，再次打开沿用本曲结果。
+    fn lyric_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let progress = motion::menu_presence(
+            "lyric-picker",
+            self.lyrics_open && self.lyrics_picker.open,
+            window,
+            cx,
+        )?;
+        let p = ui::palette(cx);
+        let picker = &self.lyrics_picker;
+        let loading = picker
+            .sources
+            .iter()
+            .any(|(_, result)| matches!(result, SourceResult::Loading));
+        let total: usize = picker
+            .sources
+            .iter()
+            .map(|(_, result)| match result {
+                SourceResult::Ready(found) => found.len(),
+                _ => 0,
+            })
+            .sum();
+        let mut found: Vec<&lyrics::Candidate> = picker
+            .sources
+            .iter()
+            .filter(|(source, _)| picker.filter.is_none_or(|filter| filter == *source))
+            .flat_map(|(_, result)| match result {
+                SourceResult::Ready(found) => found.as_slice(),
+                _ => &[],
+            })
+            .collect();
+        found.sort_by_key(|candidate| candidate.sort_key());
+
+        let chip = |id: ElementId, label: String, selected: bool, cx: &App| {
+            ui::push_button(id, label, false, cx)
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(12.0))
+                .text_size(px(12.0))
+                .toggled(selected)
+                .when(selected, |chip| {
+                    chip.bg(p.accent.opacity(0.16)).text_color(p.accent)
+                })
+        };
+        let mut chips = vec![
+            chip(
+                "lyric-filter-all".into(),
+                format!("全部 {total}"),
+                picker.filter.is_none(),
+                cx,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.lyrics_picker.filter = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
+            .into_any_element(),
+        ];
+        for (index, (source, result)) in picker.sources.iter().enumerate() {
+            let source = *source;
+            let selected = picker.filter == Some(source);
+            let (label, tooltip) = match result {
+                SourceResult::Loading => (format!("{} …", source.label()), "正在搜索".to_string()),
+                SourceResult::Ready(found) => (
+                    format!("{} {}", source.label(), found.len()),
+                    format!("只看{}的版本", source.label()),
+                ),
+                SourceResult::Failed(error) => (format!("{} 失败", source.label()), error.clone()),
+            };
+            let failed = matches!(result, SourceResult::Failed(_));
+            let chip = chip(("lyric-filter", index).into(), label, selected, cx)
+                .when(failed && !selected, |chip| chip.text_color(p.warning))
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.lyrics_picker.filter = Some(source);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }));
+            // 搜索中的来源轻微呼吸，与结果数、失败一眼区分，且不改变标签宽度。
+            chips.push(if matches!(result, SourceResult::Loading) {
+                chip.pulse(("lyric-filter-loading", index))
+                    .into_any_element()
+            } else {
+                chip.into_any_element()
+            });
+        }
+
+        let origin = self.lyrics.origin.as_ref();
+        let auto_subtitle = match origin {
+            Some(origin) if self.lyrics_choice.is_none() => match &origin.matched {
+                Some(matched) => format!("正在使用 {} · {matched}", origin.source.label()),
+                None if origin.source == lyrics::LyricSource::Local => {
+                    "正在使用同名 LRC".to_string()
+                }
+                None => format!("正在使用本曲的{}歌词", origin.source.label()),
+            },
+            _ => "本曲来源优先，没有歌词时匹配同一录音".to_string(),
+        };
+        let track_duration = self.current_track().and_then(|track| track.duration);
+        let mut rows = vec![self.lyric_pick_row(
+            "lyric-version-auto".into(),
+            LyricPick::Auto,
+            "自动选择".into(),
+            auto_subtitle,
+            None,
+            cx,
+        )];
+        for (index, candidate) in found.iter().enumerate() {
+            let (badge, tone) = match candidate.score {
+                Some(score) if score >= lyrics::MATCH_THRESHOLD => ("同一录音", p.accent),
+                Some(_) => ("可能相同", p.secondary),
+                None => ("版本不同", p.warning),
+            };
+            let duration = match (candidate.duration, track_duration) {
+                (Some(own), Some(track)) => {
+                    let delta = own.as_secs_f64() - track.as_secs_f64();
+                    // 相差很大时“版本不同”已足够说明，只为接近的时长标出差值。
+                    if delta.abs() < 0.1 || delta.abs() >= 10.0 {
+                        format_time(own)
+                    } else {
+                        format!("{} ({delta:+.1}s)", format_time(own))
+                    }
+                }
+                (Some(own), None) => format_time(own),
+                (None, _) => "--:--".into(),
+            };
+            let mut subtitle = if candidate.artist.is_empty() {
+                candidate.source.label().to_string()
+            } else {
+                format!("{} · {}", candidate.artist, candidate.source.label())
+            };
+            if self.lyrics_choice.is_none() && origin.is_some_and(|origin| origin.uses(candidate)) {
+                subtitle.push_str(" · 自动选用中");
+            }
+            rows.push(self.lyric_pick_row(
+                ("lyric-version", index).into(),
+                LyricPick::Version((*candidate).clone()),
+                candidate.title.clone(),
+                subtitle,
+                Some((duration, badge, tone)),
+                cx,
+            ));
+        }
+        let note = |text: String, pulse: bool| {
+            let line = div()
+                .py(px(10.0))
+                .text_center()
+                .text_size(px(12.0))
+                .text_color(p.secondary)
+                .child(text);
+            if pulse {
+                line.pulse("lyric-versions-searching").into_any_element()
+            } else {
+                line.into_any_element()
+            }
+        };
+        let filtered_failure = picker.filter.and_then(|filter| {
+            picker
+                .sources
+                .iter()
+                .find_map(|(source, result)| match result {
+                    SourceResult::Failed(error) if *source == filter => Some(error.clone()),
+                    _ => None,
+                })
+        });
+        let filtered_loading = picker.filter.is_some_and(|filter| {
+            picker.sources.iter().any(|(source, result)| {
+                *source == filter && matches!(result, SourceResult::Loading)
+            })
+        });
+        let status = if let Some(error) = filtered_failure {
+            Some(note(error, false))
+        } else if found.is_empty() && (loading && picker.filter.is_none() || filtered_loading) {
+            Some(note("正在网易云、QQ 音乐、酷狗、汽水中搜索…".into(), true))
+        } else if found.is_empty() {
+            Some(note("没有找到其他版本".into(), false))
+        } else if loading && picker.filter.is_none() {
+            Some(note("其余来源仍在搜索…".into(), true))
+        } else {
+            None
+        };
+
+        let header = h_flex()
+            .w_full()
+            .gap(px(4.0))
+            .pl(px(4.0))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("歌词版本"),
+                    )
+                    .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(lp.secondary)
-                            .child("点击歌词定位 · 正偏移表示提前"),
+                            .text_color(p.secondary)
+                            .child("按歌名、版本、歌手与时长判断 · 选择仅本次播放有效"),
+                    ),
+            )
+            .child(
+                ui::icon_button(
+                    "lyric-versions-refresh",
+                    "icons/refresh-cw.svg",
+                    14.0,
+                    28.0,
+                    false,
+                    cx,
+                )
+                .accessibility_label("重新搜索")
+                .tooltip("重新搜索四个来源")
+                .disabled(loading)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.search_lyric_versions(window, cx);
+                })),
+            )
+            .child(
+                ui::icon_button(
+                    "lyric-versions-close",
+                    "icons/close.svg",
+                    14.0,
+                    28.0,
+                    false,
+                    cx,
+                )
+                .accessibility_label("关闭歌词版本")
+                .tooltip("关闭 · Esc")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_lyric_picker(window, cx);
+                })),
+            );
+        let panel = ui::popover(
+            v_flex()
+                .id("lyric-picker")
+                .test_support()
+                .occlude()
+                .w(px(440.0))
+                .p(px(8.0))
+                .gap(px(8.0)),
+            &p,
+        )
+        .child(header)
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .px(px(2.0))
+                .children(chips),
+        )
+        .child(div().h(px(1.0)).mx(px(2.0)).bg(p.separator))
+        .child(
+            v_flex()
+                .id("lyric-versions")
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .gap(px(2.0))
+                .children(rows)
+                .children(status),
+        );
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .child(motion::menu_frame(panel, progress)),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// 歌词版本面板中的一行：前导标记区分正在使用 / 载入中 / 失败，悬停与按下由按钮外壳提供。
+    fn lyric_pick_row(
+        &self,
+        id: ElementId,
+        pick: LyricPick,
+        title: String,
+        subtitle: String,
+        trailing: Option<(String, &'static str, Hsla)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = ui::palette(cx);
+        let current = self.lyric_pick_is_current(&pick);
+        let pending = self
+            .lyrics_pending
+            .as_ref()
+            .is_some_and(|pending| pending.same(&pick));
+        let failure = self
+            .lyrics_picker
+            .failure
+            .as_ref()
+            .filter(|(failed, _)| failed.same(&pick))
+            .map(|(_, error)| error.clone());
+        let leading = if pending {
+            div()
+                .child(
+                    ui::icon("icons/loader.svg")
+                        .size(px(14.0))
+                        .text_color(p.secondary),
+                )
+                .pulse("lyric-pick-pending")
+                .into_any_element()
+        } else if failure.is_some() {
+            ui::icon("icons/triangle-alert.svg")
+                .size(px(14.0))
+                .text_color(p.warning)
+                .into_any_element()
+        } else if current {
+            Icon::new(IconName::Check)
+                .size(px(14.0))
+                .text_color(p.accent)
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let (subtitle, subtitle_color) = match (&failure, pending) {
+            (_, true) => ("正在载入这份歌词…".to_string(), p.secondary),
+            (Some(error), false) => (format!("未能换用：{error}"), p.warning),
+            _ => (subtitle, p.secondary),
+        };
+        let label = format!(
+            "{title}，{subtitle}{}",
+            if current { "，正在使用" } else { "" }
+        );
+        Control::new(id, cx)
+            .w_full()
+            .h(px(48.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .justify_start()
+            .toggled(current)
+            .when(current, |row| row.bg(p.accent.opacity(0.12)))
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.pick_lyrics(pick.clone(), window, cx);
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(leading),
                     )
-                },
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if current { p.accent } else { p.text })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(subtitle_color)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when_some(trailing, |row, (duration, badge, tone)| {
+                        row.child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .items_end()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(p.secondary)
+                                        .child(duration),
+                                )
+                                .child(div().text_size(px(11.0)).text_color(tone).child(badge)),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -3410,31 +4095,44 @@ fn open_main_window(cx: &mut App) {
     cx.activate(true);
 }
 
-// 读取钥匙串可能弹出系统授权框，放在后台；恢复和核验后各刷新一次窗口。
-#[cfg(target_os = "macos")]
+// 扫码登录保存在数据目录的独立文件；读盘与平台核验放在后台，恢复和核验后各刷新一次窗口。
 fn restore_saved_login(cx: &mut App) {
+    let Ok(dir) = storage::data_dir() else {
+        return;
+    };
     let providers = cx.global::<AppServices>().providers.clone();
-    // 调试版每次编译签名都变，钥匙串会反复索要密码；改存数据目录文件，release 仍用钥匙串。
-    #[cfg(debug_assertions)]
-    match storage::data_dir() {
-        Ok(dir) => providers.enable_vault(Arc::new(providers::FileVault(
-            dir.join("netease-session.dev.json"),
-        ))),
-        Err(_) => return,
+    let netease = dir.join("netease-session.json");
+    // 旧调试版写在 netease-session.dev.json：新文件不存在时沿用，避免已登录用户重新扫码。
+    let legacy = dir.join("netease-session.dev.json");
+    if !netease.exists() && legacy.is_file() {
+        let _ = std::fs::rename(&legacy, &netease);
     }
-    #[cfg(not(debug_assertions))]
-    providers.enable_vault(Arc::new(providers::Keychain));
+    providers.enable_vault(Arc::new(providers::FileVault(netease)));
+    providers
+        .qishui
+        .enable_store(dir.join("qishui-session.json"));
     let background = cx.background_executor().clone();
     cx.spawn(async move |cx| {
         let restored = background
             .spawn({
                 let providers = providers.clone();
-                async move { providers.restore_saved() }
+                async move { (providers.restore_saved(), providers.qishui.restore()) }
             })
             .await;
         cx.update(|cx| cx.refresh_windows());
-        if let Ok(Some((_, epoch))) = restored {
-            let _ = io_pool::run(move || providers.verify_restored(epoch)).await;
+        let (netease, qishui) = restored;
+        let netease = netease.ok().flatten().map(|(_, epoch)| epoch);
+        let qishui = qishui.then_some(());
+        if netease.is_some() || qishui.is_some() {
+            let _ = io_pool::run(move || {
+                if let Some(epoch) = netease {
+                    let _ = providers.verify_restored(epoch);
+                }
+                if qishui.is_some() {
+                    providers.qishui.verify_restored();
+                }
+            })
+            .await;
             cx.update(|cx| cx.refresh_windows());
         }
     })
@@ -3442,10 +4140,10 @@ fn restore_saved_login(cx: &mut App) {
 }
 
 fn quit_app(cx: &mut App) {
-    // 等待钥匙串的保存/删除落地，避免“清除会话后立刻退出”在重启时恢复旧登录。
-    cx.global::<AppServices>()
-        .providers
-        .vault_flush(Duration::from_secs(2));
+    // 等待登录文件的保存/删除落地，避免“清除会话后立刻退出”在重启时恢复旧登录。
+    let providers = &cx.global::<AppServices>().providers;
+    providers.vault_flush(Duration::from_secs(2));
+    providers.qishui.flush(Duration::from_secs(1));
     persistence::Persistence::quit(cx)
 }
 
@@ -3457,7 +4155,6 @@ fn main() {
         gpui_kit::init(cx);
         AppServices::install_storage(startup, cx);
         ui::init_theme(cx);
-        #[cfg(target_os = "macos")]
         restore_saved_login(cx);
         cx.on_action(|_: &Quit, cx| quit_app(cx));
         cx.set_global(perf::Switch::from_env());
@@ -3751,7 +4448,7 @@ mod ui_tests {
         });
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, _| {
-                // 预置已读完的歌单架，测试不发网络请求；QQ 假 Cookie 不触碰钥匙串。
+                // 预置已读完的歌单架，测试不发网络请求；QQ 假 Cookie 不触碰本地登录文件。
                 let source = crate::OnlineSource::Qq;
                 view.providers
                     .set_cookie(source, "uin=o00123; skey=demo")
@@ -4361,6 +5058,95 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn lyric_picker_marks_states_filters_sources_and_keeps_lyrics_while_switching(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::lyrics::{Candidate, LyricSource, Origin};
+        use crate::{LyricPick, SourceResult};
+        cx.update(gpui_kit::init);
+        cx.update(crate::shortcuts::bind);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            cx.set_reduce_motion(true);
+            view.update(cx, |view, cx| {
+                let track = crate::library::demo_tracks()[0].clone();
+                view.playback
+                    .update(cx, |core, cx| core.enqueue(vec![track], false, cx))
+                    .unwrap();
+                view.receive_playback(window, cx);
+                view.lyrics = crate::Lyrics::parse("[00:01.00]一\n[00:05.00]二", "", "").unwrap();
+                view.lyrics.origin = Some(Origin::sample(
+                    LyricSource::Kugou,
+                    Some("晴天 · 周杰伦"),
+                    true,
+                ));
+                view.lyrics_loaded = true;
+                view.lyrics_open = true;
+                let same = Candidate::sample(LyricSource::Qq, "晴天", "周杰伦", Some(100));
+                let chosen = Candidate::sample(LyricSource::Kugou, "晴天", "周杰伦", Some(72));
+                let live = Candidate::sample(LyricSource::Qishui, "晴天 (Live)", "周杰伦", None);
+                view.lyrics_choice = Some(chosen.clone());
+                view.lyrics_picker.open = true;
+                view.lyrics_picker.sources = vec![
+                    (
+                        LyricSource::Netease,
+                        SourceResult::Failed("网易云请求失败或超时".into()),
+                    ),
+                    (LyricSource::Qq, SourceResult::Ready(vec![same])),
+                    (LyricSource::Kugou, SourceResult::Ready(vec![chosen])),
+                    (LyricSource::Qishui, SourceResult::Ready(vec![live.clone()])),
+                ];
+                view.lyrics_picker.failure =
+                    Some((LyricPick::Version(live), "该版本没有歌词".into()));
+            });
+            window.render_frame(cx);
+            window.find("lyric-picker");
+            window.find("lyric-version-auto");
+            window.find("lyric-filter-all");
+            for index in 0..3usize {
+                window.find(("lyric-version", index));
+            }
+            // 失败的来源可单独查看原因，此时没有可选版本。
+            window.click(("lyric-filter", 0usize), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).lyrics_picker.filter,
+                Some(LyricSource::Netease)
+            );
+            assert!(window.try_find(("lyric-version", 0usize)).is_none());
+            window.click("lyric-filter-all", cx);
+            window.render_frame(cx);
+            // 按评分排序：第二项是手动选定的酷狗版本，再点不会重复请求。
+            window.click(("lyric-version", 1usize), cx);
+            assert!(view.read(cx).lyrics_pending.is_none());
+            // 换回自动：载入期间仍显示原歌词，并在该项上标出载入中。
+            window.click("lyric-version-auto", cx);
+            assert!(matches!(
+                view.read(cx).lyrics_pending,
+                Some(LyricPick::Auto)
+            ));
+            window.render_frame(cx);
+            window.find(("lyric", 0usize));
+            // Esc 先收起面板，歌词页仍打开；再次打开沿用本曲结果，不重新搜索。
+            window.press("escape", cx);
+            assert!(!view.read(cx).lyrics_picker.open);
+            assert!(view.read(cx).lyrics_open);
+            assert_eq!(view.read(cx).lyrics_picker.sources.len(), 4);
+            // 换歌后清空选择、结果与载入中的版本，不带到下一首。
+            view.update(cx, |view, _| view.reset_lyrics());
+            let view = view.read(cx);
+            assert!(view.lyrics_choice.is_none() && view.lyrics_pending.is_none());
+            assert!(view.lyrics_picker.sources.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn manual_lyric_browsing_pauses_follow_until_resumed(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = cx.update(|cx| {
@@ -4486,6 +5272,57 @@ mod ui_tests {
             window.render_frame(cx);
             let row = window.find(("lyric", 11usize)).bounds();
             assert_eq!(row.origin.y, settled.origin.y);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn karaoke_redraws_only_while_the_current_line_is_sung(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        let word = |start: u64, end: u64, range: std::ops::Range<usize>| crate::lyrics::LyricWord {
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(end),
+            range,
+        };
+        cx.update_window(handle, |_, window, cx| {
+            cx.set_reduce_motion(false);
+            view.update(cx, |view, _| {
+                view.lyrics =
+                    crate::Lyrics::parse("[00:01.00]你好\n[00:05.00]再见", "", "").unwrap();
+                view.lyrics.lines[0].words = vec![word(1000, 1400, 0..3), word(1400, 2000, 3..6)];
+                view.lyrics_loaded = true;
+                view.lyrics_open = true;
+                let session = view.playback_state.session;
+                view.playback_state.snapshot.session = session;
+                view.playback_state.snapshot.duration = Some(Duration::from_secs(60));
+                view.playback_state.snapshot.position = Duration::from_millis(1200);
+                view.playback_state.snapshot.playing = true;
+            });
+            window.render_frame(cx);
+            let state = view.read(cx);
+            assert_eq!(state.lyrics_current, Some(0));
+            assert!(state.lyrics_clock >= Some(Duration::from_millis(1200)));
+            assert!(state.lyrics_tick.is_some(), "唱到一半时按需重绘");
+            // 暂停后不再出帧，填色停在当前位置。
+            view.update(cx, |view, _| view.playback_state.snapshot.playing = false);
+            window.render_frame(cx);
+            let state = view.read(cx);
+            assert!(state.lyrics_tick.is_none());
+            assert_eq!(state.lyrics_clock, Some(Duration::from_millis(1200)));
+            // 唱完整句后即使仍在播放也不再重绘。
+            view.update(cx, |view, _| {
+                view.playback_state.snapshot.playing = true;
+                view.playback_state.snapshot.position = Duration::from_millis(3000);
+            });
+            window.render_frame(cx);
+            assert!(view.read(cx).lyrics_tick.is_none());
         })
         .unwrap();
     }

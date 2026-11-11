@@ -9,7 +9,6 @@ mod catalog;
 mod discovery;
 mod favorite;
 mod login;
-mod lyric;
 #[cfg(test)]
 mod progressive_probe;
 pub mod qishui;
@@ -38,10 +37,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(debug_assertions)]
 pub use vault::FileVault;
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-pub use vault::Keychain;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const MAX_JSON: u64 = 4 * 1024 * 1024;
@@ -74,7 +70,7 @@ pub struct BufferedAudio {
     pub trial: bool,
 }
 
-fn client() -> Result<&'static Client, String> {
+pub(crate) fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -91,7 +87,7 @@ fn client() -> Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
-fn read_json(response: Response) -> Result<Value, String> {
+pub(crate) fn read_json(response: Response) -> Result<Value, String> {
     let response = response.error_for_status().map_err(|error| {
         error
             .status()
@@ -292,57 +288,9 @@ impl Providers {
             return Err("请输入 1～100 个字符的关键词".into());
         }
         let session = self.session_for(source, expected_epoch)?;
-        let result = match source {
-            OnlineSource::Netease => {
-                let value = netease(
-                    "/api/cloudsearch/pc",
-                    json!({"s": query, "type": 1, "limit": 30, "offset": 0, "total": true}),
-                    &session.cookie,
-                )?;
-                map_tracks(
-                    source,
-                    value
-                        .pointer("/result/songs")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                )
-            }
-            OnlineSource::Qq => {
-                let module = "music.search.SearchCgiService";
-                let payload = json!({(module): {"module": module, "method": "DoSearchForQQMusicDesktop", "param": {"search_type": 0, "query": query, "page_num": 1, "num_per_page": 30}}});
-                let mut answer = None;
-                for attempt in 0..5 {
-                    if !self.is_current(source, session.epoch) {
-                        return Err("账号会话已变化，请重新搜索".into());
-                    }
-                    let value = qq_request(&payload, "")?;
-                    let outer = value["code"].as_i64().unwrap_or(0);
-                    let code = if outer != 0 {
-                        outer
-                    } else {
-                        value[module]["code"].as_i64().unwrap_or(0)
-                    };
-                    if code == 0 && value.get(module).is_some() {
-                        answer = Some(value);
-                        break;
-                    }
-                    if code != 2001 || attempt == 4 {
-                        return Err(format!("QQ 搜索失败（{code}），请稍后重试"));
-                    }
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                let value = answer.ok_or("QQ 搜索未返回结果")?;
-                map_tracks(
-                    source,
-                    value[module]
-                        .pointer("/data/body/song/list")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                )
-            }
-        };
+        let result = search_tracks(source, query, &session.cookie, &|| {
+            self.is_current(source, session.epoch)
+        })?;
         if !self.is_current(source, session.epoch) {
             return Err("账号会话已变化，请重新搜索".into());
         }
@@ -538,7 +486,7 @@ fn eapi(path: &str, data: &Value) -> String {
     result
 }
 
-fn netease(path: &str, data: Value, cookie: &str) -> Result<Value, String> {
+pub(crate) fn netease(path: &str, data: Value, cookie: &str) -> Result<Value, String> {
     let (value, _) = netease_raw(path, data, cookie)?;
     let code = value["code"].as_i64().unwrap_or(-1);
     if code != 200 {
@@ -582,7 +530,7 @@ fn netease_raw(path: &str, mut data: Value, cookie: &str) -> Result<(Value, Vec<
     Ok((read_json(response)?, cookies))
 }
 
-fn qq_request(payload: &Value, cookie: &str) -> Result<Value, String> {
+pub(crate) fn qq_request(payload: &Value, cookie: &str) -> Result<Value, String> {
     let mut request = client()?
         .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
         .header("Referer", "https://y.qq.com/")
@@ -595,6 +543,67 @@ fn qq_request(payload: &Value, cookie: &str) -> Result<Value, String> {
             .send()
             .map_err(|_| "QQ 请求失败或超时".to_string())?,
     )
+}
+
+/// 按关键词搜索平台单曲。`still_current` 返回 false 时放弃重试；歌词匹配以空 Cookie 调用，即游客搜索。
+pub(crate) fn search_tracks(
+    source: OnlineSource,
+    query: &str,
+    cookie: &str,
+    still_current: &dyn Fn() -> bool,
+) -> Result<Vec<Track>, String> {
+    let result = match source {
+        OnlineSource::Netease => {
+            let value = netease(
+                "/api/cloudsearch/pc",
+                json!({"s": query, "type": 1, "limit": 30, "offset": 0, "total": true}),
+                cookie,
+            )?;
+            map_tracks(
+                source,
+                value
+                    .pointer("/result/songs")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+        }
+        OnlineSource::Qq => {
+            let module = "music.search.SearchCgiService";
+            let payload = json!({(module): {"module": module, "method": "DoSearchForQQMusicDesktop", "param": {"search_type": 0, "query": query, "page_num": 1, "num_per_page": 30}}});
+            let mut answer = None;
+            for attempt in 0..5 {
+                if !still_current() {
+                    return Err("账号会话已变化，请重新搜索".into());
+                }
+                let value = qq_request(&payload, "")?;
+                let outer = value["code"].as_i64().unwrap_or(0);
+                let code = if outer != 0 {
+                    outer
+                } else {
+                    value[module]["code"].as_i64().unwrap_or(0)
+                };
+                if code == 0 && value.get(module).is_some() {
+                    answer = Some(value);
+                    break;
+                }
+                if code != 2001 || attempt == 4 {
+                    return Err(format!("QQ 搜索失败（{code}），请稍后重试"));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let value = answer.ok_or("QQ 搜索未返回结果")?;
+            map_tracks(
+                source,
+                value[module]
+                    .pointer("/data/body/song/list")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+        }
+    };
+    Ok(result)
 }
 
 pub fn map_tracks(source: OnlineSource, songs: &[Value]) -> Vec<Track> {

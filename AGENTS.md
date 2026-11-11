@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-本项目已有 M0 Demo 及网易云/QQ、歌单和普通歌词源码，已推进 01～03 的身份/Duration、应用级状态与请求隔离。现优先交付自己的歌单播放、普通歌词和切歌；已新增我的歌单只读发现、整单分页读取及播放全部。代码与公开歌单联网检查结果见 [歌单检查](docs/checks/2026-10-29-playlist-playback.md)，真实账号、声音、原生窗口和性能仍未验收。已写 v1 会话存档（曲库、队列、当前项、断点、音量、最近播放）；网易云扫码登录已真机登录成功，蓝牙耳机无法打开设备已修复并实测出声，macOS 钥匙串保存登录已写、真实重启恢复待验收，见 [网易登录记录](docs/checks/2026-10-29-netease-login.md)；尚无旧存档迁移。开始修改前阅读 [README.md](README.md)、[开发指南](docs/development.md)、[协作指南](CONTRIBUTING.md)、`PRODUCT.md`、`DESIGN.md`，再按 [文档索引](docs/README.md) 阅读对应说明；不以历史结果替代新代码检查。
+本项目已有 M0 Demo 及网易云/QQ、歌单和普通歌词源码，已推进 01～03 的身份/Duration、应用级状态与请求隔离。现优先交付自己的歌单播放、普通歌词和切歌；已新增我的歌单只读发现、整单分页读取及播放全部。代码与公开歌单联网检查结果见 [歌单检查](docs/checks/2026-10-29-playlist-playback.md)，真实账号、声音、原生窗口和性能仍未验收。已写 v1 会话存档（曲库、队列、当前项、断点、音量、最近播放）；网易云扫码登录已真机登录成功，蓝牙耳机无法打开设备已修复并实测出声，扫码登录改存数据目录文件（已去掉钥匙串，汽水改用车机授权协议），真实重启恢复待验收，见 [网易登录记录](docs/checks/2026-10-29-netease-login.md)；尚无旧存档迁移。开始修改前阅读 [README.md](README.md)、[开发指南](docs/development.md)、[协作指南](CONTRIBUTING.md)、`PRODUCT.md`、`DESIGN.md`，再按 [文档索引](docs/README.md) 阅读对应说明；不以历史结果替代新代码检查。
 
 维护者已在本次会话确认基本听歌闭环可用。当前优先网易云的推荐发现（每日推荐、私人雷达、推荐歌单），通过按能力注册的发现适配器预留 QQ/酷狗/汽水等平台；已有与新增功能的验收范围分别记录，见 [平台推荐发现](docs/provider-discovery.md)。
 
@@ -29,7 +29,7 @@
 
 ## 文件与检查
 
-- `src/domain.rs` 为身份与时间边界，`src/playback.rs` 为应用级服务/队列/播放协调，`src/library_state.rs` 为运行内曲库，`src/storage.rs` 为存档读写、`src/persistence.rs` 为保存调度；`src/main.rs` 只持有视图和状态投影，`src/audio.rs` 为音频线程，`src/library.rs` 为曲目/文件逻辑，`src/providers.rs` 及子模块（含 `account.rs` 的账号歌单）为两平台请求，`src/lyrics.rs` 为普通歌词，`src/motion.rs` 为全部动效的唯一入口（新增效果放这里，源码扫描测试会拦截散落的动画代码），`src/control.rs` 为统一按钮外壳，`src/shortcuts.rs` 为快捷键与应用菜单，`src/transport.rs` 为窗口外的播放入口与系统推送判定，`src/system_media.rs` 为 macOS 媒体键、“正在播放”与菜单栏图标，`src/perf.rs` 为可开关的性能浮层，`src/io_pool.rs` 为平台网络请求的有界线程池。`scripts/run-demo.sh` 构建并启动 Demo。
+- `src/domain.rs` 为身份与时间边界，`src/playback.rs` 为应用级服务/队列/播放协调，`src/library_state.rs` 为运行内曲库，`src/storage.rs` 为存档读写、`src/persistence.rs` 为保存调度；`src/main.rs` 只持有视图和状态投影，`src/audio.rs` 为音频线程，`src/library.rs` 为曲目/文件逻辑，`src/providers.rs` 及子模块（含 `account.rs` 的账号歌单）为两平台请求，`src/lyrics/` 为歌词模块（解析、网易云/QQ/酷狗/汽水游客取词与同录音匹配），`src/motion.rs` 为全部动效的唯一入口（新增效果放这里，源码扫描测试会拦截散落的动画代码），`src/control.rs` 为统一按钮外壳，`src/shortcuts.rs` 为快捷键与应用菜单，`src/transport.rs` 为窗口外的播放入口与系统推送判定，`src/system_media.rs` 为 macOS 媒体键、“正在播放”与菜单栏图标，`src/perf.rs` 为可开关的性能浮层，`src/io_pool.rs` 为平台网络请求的有界线程池。`scripts/run-demo.sh` 构建并启动 Demo。
 - 内部时长/位置/歌词时间用 `Duration`，未知时长用 `Option<Duration>`；平台数字/字符串 ID 在入口按类型解析。暂停、seek 等操作携带原播放会话，平台读取携带发起时的账号 epoch，不在后台执行时改绑新账号。
 - 格式检查 `cargo fmt --check`；逻辑检查 `cargo test --locked`；静态检查 `cargo clippy --locked --all-targets -- -D warnings`。代码检查已恢复，按任务风险与维护者指示执行，不因旧的延期说明阻止已授权检查；启动应用和真实平台验收分别记录。本机 macOS 命令可按开发指南设置 `DEVELOPER_DIR`，不修改系统默认选择。
 - 当前项目不在旧仓库 Git 工作树内；未经明确请求不初始化远端、提交或推送。

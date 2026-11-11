@@ -540,7 +540,8 @@ mod tests {
             let super::super::AudioInput::Online(identity) = &track.input else {
                 unreachable!()
             };
-            match providers.lyrics(identity, 0) {
+            // 歌词已移到独立模块，以游客身份读取；这里同样覆盖跨平台自动匹配。
+            match crate::lyrics::load(&crate::lyrics::Query::from_track(track), &|| false) {
                 Ok(lyrics) if !lyrics.is_empty() => {
                     eprintln!(
                         "{}：{} 句同步歌词 / {} 行静态歌词",
