@@ -23,3 +23,7 @@
 `interface/ambient.svg` 是本轮参照原版界面样式新写的静态渐变背景，随应用嵌入，无网络请求或图片生成工具参与，不包含实时流体、动画或 backdrop blur。
 
 在线曲目、歌单和推荐封面来自当前平台响应的公开 CDN 地址，通过 `src/artwork.rs` 的独立无 Cookie 客户端和有界内存缓存按需读取；没有把在线封面打包成项目原创素材，没有迁移旧项目用户数据。请求边界、缓存预算和未验收范围见 [高保真复刻记录](../docs/checks/2026-10-30-ui-fidelity.md)。
+
+## 切歌动态图形（2026-11-12）
+
+`src/motion.rs` 的双三角几何、镜像和 420ms 推进轨迹参考相邻 Simple Music `Mineradio-Next/src/components/Player/PlayerBar.tsx`、`PlayerBar.module.css` 与 `PlayerControl.module.css`（GPL-3.0-only），改用 GPUI 路径绘制，无新增图片依赖；旧 `glyphs/forward.svg`、`backward.svg` 仍保留嵌入，听歌台切歌按钮已不再使用。

@@ -13,6 +13,9 @@ use gpui_kit::{prelude::*, *};
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
+/// 分区依次升入时，相邻两个的起步间隔与起始下沉量。
+const STAGGER: Duration = Duration::from_millis(55);
+const STAGGER_RISE: f32 = 14.0;
 /// 菜单、小浮层、页面内容的进场。
 const MENU: Duration = Duration::from_millis(160);
 /// 面板、队列展开。
@@ -49,9 +52,8 @@ const LOADING_OUT: Duration = Duration::from_millis(120);
 /// 主播放键圆盘的缩放：悬停略大，按下略小，都不改变命中区。
 const PLAY_HOVER_SCALE: f32 = 1.02;
 const PLAY_PRESS_SCALE: f32 = 0.97;
-/// 重点推荐卡片的特色反馈：小幅展开封面，箭头轻推；普通列表保持稳定。
+/// 重点推荐卡片的特色反馈：小幅展开封面；普通列表保持稳定。
 pub(crate) const FEATURED_FAN_SPREAD: f32 = 4.0;
-pub(crate) const FEATURED_CHEVRON_SHIFT: f32 = 1.0;
 /// 图形占圆盘直径的比例。
 const PLAY_GLYPH_RATIO: f32 = 0.54;
 /// 转圈占圆盘直径的比例。
@@ -103,6 +105,26 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
             id,
             Animation::new(MENU).with_easing(ease_out_quint()),
             |element, t| element.opacity(t).mb(px(-MENU_SHIFT * (1.0 - t))),
+        )
+    }
+
+    /// 分区依次升入：第 `index` 个晚一拍起步，淡入并从下方 14pt 归位。
+    /// 位移用相对定位，不推动相邻布局；只在进场时播放一次。
+    fn stagger_in(self, id: impl Into<ElementId>, index: usize) -> AnimationElement<Self> {
+        let delay = STAGGER.as_secs_f32() * index.min(6) as f32;
+        let run = POP.as_secs_f32();
+        let total = run + delay;
+        self.with_animation(
+            id,
+            Animation::new(Duration::from_secs_f32(total)),
+            move |element, t| {
+                let local = ((t * total - delay) / run).clamp(0.0, 1.0);
+                let eased = ease_out_quint()(local);
+                element
+                    .opacity(eased)
+                    .relative()
+                    .top(px(STAGGER_RISE * (1.0 - eased)))
+            },
         )
     }
 
@@ -597,6 +619,145 @@ pub fn swap_glyph(glyph: gpui_kit::component::Icon, swap: Swap) -> AnyElement {
     }
 }
 
+/// 切歌双三角与推进轨迹移植自 Simple Music 的 PlayerBar（GPL-3.0-only）。
+/// 点击只重置本按钮的起点；命令立即提交，连点不排队，静止及隐藏时不请求帧。
+pub(crate) fn skip_button(
+    id: &'static str,
+    forward: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let p = crate::ui::palette(cx);
+    let state = window.use_keyed_state((ElementId::from(id), "face"), cx, |_, _| {
+        (false, false, None::<Instant>)
+    });
+    let (hovered, pressed, started) = *state.read(cx);
+    let scale = transition(
+        (id, "scale"),
+        if pressed {
+            0.94_f32
+        } else if hovered {
+            1.08
+        } else {
+            1.0
+        },
+        Transition::new(if pressed { PRESS_IN } else { PRESS_OUT })
+            .ease(|t| cubic_bezier(0.16, 1.0, 0.3, 1.0, t)),
+        window,
+        cx,
+    );
+    let now = Instant::now();
+    let elapsed = started.map(|start| now.saturating_duration_since(start));
+    let running =
+        !cx.reduce_motion() && window.is_visible() && elapsed.is_some_and(|elapsed| elapsed < SKIP);
+    let progress = if running {
+        window.request_animation_frame();
+        cubic_bezier(
+            0.16,
+            1.0,
+            0.3,
+            1.0,
+            elapsed.unwrap().as_secs_f32() / SKIP.as_secs_f32(),
+        )
+    } else {
+        0.0
+    };
+    let paint = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let unit = 22.0 / GLYPH_BOX * scale;
+            let color = window.text_style().color;
+            for (x, piece_scale, opacity) in skip_pieces(progress) {
+                if piece_scale <= 0.0 || opacity <= 0.0 {
+                    continue;
+                }
+                // 原 SVG 的 1.6 描边扩大三角轮廓；这里直接绘制圆角实心轮廓。
+                let corners = [[-0.8, 5.1], [11.1, 12.0], [-0.8, 18.9]].map(|[px_x, y]| {
+                    let x = x + 4.75 + (px_x - 4.75) * piece_scale;
+                    let x = if forward { x } else { GLYPH_BOX - x };
+                    point(
+                        center.x + px((x - 12.0) * unit),
+                        center.y + px((y - 12.0) * piece_scale * unit),
+                    )
+                });
+                let mut path = PathBuilder::fill();
+                add_rounded_polygon(&mut path, corners, [0.8 * unit * piece_scale; 3]);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color.opacity(opacity));
+                }
+            }
+        },
+    )
+    .size(px(22.0));
+    let (hover_state, down_state, up_state, out_state) =
+        (state.clone(), state.clone(), state.clone(), state.clone());
+    div()
+        .id((ElementId::from(id), "motion"))
+        .size(px(38.0))
+        .flex_shrink_0()
+        .on_hover(move |entered, _, cx| {
+            hover_state.update(cx, |value, cx| {
+                value.0 = *entered;
+                value.1 &= *entered;
+                cx.notify();
+            });
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            down_state.update(cx, |value, cx| {
+                value.1 = true;
+                cx.notify();
+            });
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            up_state.update(cx, |value, cx| {
+                value.1 = false;
+                cx.notify();
+            });
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            out_state.update(cx, |value, cx| {
+                value.1 = false;
+                cx.notify();
+            });
+        })
+        .child(
+            crate::control::Control::new(id, cx)
+                .surface(transparent_black(), transparent_black())
+                .foreground(p.secondary)
+                .hover_foreground(p.text)
+                .size_full()
+                .rounded_full()
+                .accessibility_label(if forward { "下一首" } else { "上一首" })
+                .tooltip(crate::shortcuts::hint(
+                    if forward { "下一首" } else { "上一首" },
+                    if forward { "→" } else { "←" },
+                ))
+                .child(paint)
+                .on_click(move |event, window, cx| {
+                    state.update(cx, |value, cx| {
+                        value.2 = (!cx.reduce_motion() && window.is_visible()).then(Instant::now);
+                        cx.notify();
+                    });
+                    on_click(event, window, cx);
+                }),
+        )
+        .into_any_element()
+}
+
+const SKIP: Duration = Duration::from_millis(420);
+
+/// 前三角退场、后三角补位、尾部新三角长出；两端的可见图形相同。
+fn skip_pieces(t: f32) -> [(f32, f32, f32); 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (12.0 + 3.0 * t, 1.0 - t, 1.0 - t),
+        (2.5 + 9.5 * t, 1.0, 1.0),
+        (2.5, t, t),
+    ]
+}
+
 /// 主播放键。圆盘和图形都画在固定命中区内，缩放不影响布局；`control` 是盖在上面的透明按钮，
 /// 负责点击、键盘和无障碍。形变、缩放都从当前值转向新目标，连点不排队也不跳变。
 pub(crate) struct PlayFace {
@@ -797,6 +958,14 @@ fn morph_quads(t: f32) -> [([[f32; 2]; 4], [f32; 4]); 2] {
 
 /// 把带圆角的四边形加进路径；圆角不超过相邻边的一半。
 fn add_rounded_quad(path: &mut PathBuilder, corners: [Point<Pixels>; 4], radii: [f32; 4]) {
+    add_rounded_polygon(path, corners, radii);
+}
+
+fn add_rounded_polygon<const N: usize>(
+    path: &mut PathBuilder,
+    corners: [Point<Pixels>; N],
+    radii: [f32; N],
+) {
     let toward = |from: Point<Pixels>, to: Point<Pixels>, radius: f32| {
         let (dx, dy) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
         let length = (dx * dx + dy * dy).sqrt().max(f32::EPSILON);
@@ -806,9 +975,9 @@ fn add_rounded_quad(path: &mut PathBuilder, corners: [Point<Pixels>; 4], radii: 
             from.y + px(dy / length * reach),
         )
     };
-    for index in 0..4 {
+    for index in 0..N {
         let corner = corners[index];
-        let (previous, next) = (corners[(index + 3) % 4], corners[(index + 1) % 4]);
+        let (previous, next) = (corners[(index + N - 1) % N], corners[(index + 1) % N]);
         let entry = toward(corner, previous, radii[index]);
         if index == 0 {
             path.move_to(entry);

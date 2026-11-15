@@ -200,10 +200,16 @@ impl MusicDemo {
             self.queue_clear_confirm = false;
         } else if self.more_open {
             self.more_open = false;
+        } else if self.track_menu.is_some() {
+            self.track_menu = None;
         } else if self.collect_open() {
             self.close_collect();
         } else if self.library_sort_open {
             self.library_sort_open = false;
+        } else if self.library_add_open {
+            self.library_add_open = false;
+        } else if self.recent_clear_confirm {
+            self.recent_clear_confirm = false;
         } else if self.lyrics_open && self.lyrics_picker.open {
             self.lyrics_picker.open = false;
         } else if self.lyrics_open && self.lyrics_settings_open {
@@ -224,6 +230,8 @@ impl MusicDemo {
     pub(crate) fn close_menus(&mut self) {
         self.more_open = false;
         self.library_sort_open = false;
+        self.library_add_open = false;
+        self.track_menu = None;
         self.lyrics_picker.open = false;
         self.close_collect();
     }
@@ -232,25 +240,40 @@ impl MusicDemo {
     /// 触发按钮也在遮罩下面，所以再点它同样是关闭，不会关了又开。
     pub(crate) fn menu_scrim(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let picker = self.lyrics_open && self.lyrics_picker.open;
-        (self.more_open || self.library_sort_open || self.collect_open() || picker).then(|| {
-            deferred(
-                div()
-                    .id("menu-scrim")
-                    .test_support()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_menus();
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .with_priority(1)
-        })
+        (self.more_open
+            || self.library_sort_open
+            || self.library_add_open
+            || self.track_menu.is_some()
+            || self.collect_open()
+            || picker)
+            .then(|| {
+                deferred(
+                    div()
+                        .id("menu-scrim")
+                        .test_support()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_menus();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        // 遮罩挡住了下面的行；右键同样只关闭菜单，不留下点不掉的菜单。
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_menus();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .with_priority(1)
+            })
     }
 
     /// 页面上此刻是否真的显示着曲目列表；首页、账号页、歌单列表页和热搜状态都没有。

@@ -1,6 +1,9 @@
 //! 搜索页：同一关键词在各平台独立搜索、分别保留结果；未搜索时展示最近搜索与平台热搜。
 //! 结果只在本次运行内保留，不写入存档；只有提交过的关键词作为“最近搜索”写入存档，可逐条或全部清除。
-use super::interface::{CONTENT_MAX, empty_state, notice, page_title, section_header};
+use super::interface::{
+    CONTENT_MAX, HEADER_GAP, PAGE_BOTTOM, PAGE_TOP, SECTION_GAP, SECTION_HEAD_GAP, empty_state,
+    notice, page_title, section_header, track_skeleton,
+};
 use super::*;
 use std::array;
 
@@ -274,7 +277,10 @@ impl MusicDemo {
         let query = &self.search_page.query;
         let results = &self.search_page.results[source.index()];
         let count = results.tracks.len();
-        let header = if query.is_empty() {
+        let has_tracks =
+            !query.is_empty() && !results.loading && results.error.is_none() && count > 0;
+        // 页头只放关键词、数量与平台；搜索中与失败由正文表达，不写进副标题。
+        let title = if query.is_empty() {
             page_title(
                 "搜索",
                 Some(format!("在{}中搜索歌曲或歌手 · ⌘F", source.label())),
@@ -283,10 +289,10 @@ impl MusicDemo {
         } else {
             page_title(
                 format!("“{query}”"),
-                Some(if results.loading {
-                    format!("正在搜索 · {}", source.label())
+                Some(if has_tracks {
+                    format!("{count} 首 · {}", source.label())
                 } else {
-                    format!("{count} 首搜索结果 · {}", source.label())
+                    source.label().to_string()
                 }),
                 &p,
             )
@@ -296,13 +302,45 @@ impl MusicDemo {
             .w_full()
             .flex_shrink_0()
             .flex_wrap()
+            .items_end()
             .justify_between()
             .gap(px(12.0))
-            .child(header)
+            .child(title)
             .when(!query.is_empty(), |row| {
                 row.child(
-                    ui::push_button("clear-search", "清除搜索", false, cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(px(8.0))
+                        .when(has_tracks, |actions| {
+                            actions
+                                .child(
+                                    ui::push_button("play-all", "播放全部", true, cx)
+                                        .icon(Icon::new(IconName::Play).size(px(13.0)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(index) =
+                                                this.visible_tracks(cx).first().copied()
+                                            {
+                                                this.play_track(index, window, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    ui::push_button("enqueue-all", "加入队列", false, cx)
+                                        .icon(Icon::new(IconName::Plus).size(px(13.0)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let tracks = this.displayed_tracks().to_vec();
+                                            let result = this.playback.update(cx, |core, cx| {
+                                                core.enqueue(tracks, false, cx)
+                                            });
+                                            this.acknowledge(result, window, cx);
+                                        })),
+                                )
+                        })
+                        .child(
+                            ui::push_button("clear-search", "清除搜索", false, cx).on_click(
+                                cx.listener(|this, _, window, cx| this.clear_search(window, cx)),
+                            ),
+                        ),
                 )
             });
         let message = self
@@ -312,7 +350,16 @@ impl MusicDemo {
         let body = if query.is_empty() {
             self.hot_view(cx)
         } else if results.loading {
-            empty_state("icons/loader.svg", "正在搜索…", "", None, &p).into_any_element()
+            // 与结果等尺寸的骨架：表头先到位，结果到达时不跳动。
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(px(4.0))
+                .overflow_hidden()
+                .child(self.column_header(false, cx))
+                .children((0..8).map(|index| track_skeleton(("search-skeleton", index), &p)))
+                .into_any_element()
         } else if let Some(error) = &results.error {
             empty_state(
                 "icons/search.svg",
@@ -342,31 +389,7 @@ impl MusicDemo {
                 .min_w_0()
                 .min_h_0()
                 .w_full()
-                .gap(px(10.0))
-                .child(
-                    h_flex()
-                        .gap(px(8.0))
-                        .child(
-                            ui::push_button("play-all", "播放全部", true, cx)
-                                .icon(Icon::new(IconName::Play).size(px(13.0)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(index) = this.visible_tracks(cx).first().copied() {
-                                        this.play_track(index, window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            ui::push_button("enqueue-all", "加入队列", false, cx)
-                                .icon(Icon::new(IconName::Plus).size(px(13.0)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let tracks = this.displayed_tracks().to_vec();
-                                    let result = this
-                                        .playback
-                                        .update(cx, |core, cx| core.enqueue(tracks, false, cx));
-                                    this.acknowledge(result, window, cx);
-                                })),
-                        ),
-                )
+                .gap(px(4.0))
                 .child(self.column_header(false, cx))
                 .child(
                     uniform_list(
@@ -394,8 +417,8 @@ impl MusicDemo {
                     .w(px(inner))
                     .min_w_0()
                     .h_full()
-                    .pt(px(6.0))
-                    .gap(px(14.0))
+                    .pt(px(PAGE_TOP))
+                    .gap(px(HEADER_GAP))
                     .child(header)
                     .when_some(message, |view, message| view.child(notice(message, &p)))
                     .child(body),
@@ -403,20 +426,33 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    /// 热搜词：自动换行的文字按钮，点击即搜。
+    /// 未搜索时的正文：最近搜索与热门搜索两个分区，胶囊自动换行，点击即搜。
     fn hot_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let source = self.search_page.source;
         let hot = &self.search_page.hot[source.index()];
         let content = if hot.loading || !hot.loaded {
-            div()
-                .text_size(px(13.0))
-                .text_color(p.secondary)
-                .child("正在读取热搜…")
+            // 胶囊骨架：宽度错落，只在加载期间呼吸。
+            h_flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .children(
+                    [88.0, 64.0, 112.0, 72.0, 96.0, 56.0, 104.0, 80.0]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, width)| {
+                            div()
+                                .w(px(width))
+                                .h(px(28.0))
+                                .rounded_full()
+                                .bg(p.fill)
+                                .pulse(("hot-skeleton", index))
+                        }),
+                )
                 .into_any_element()
         } else if let Some(error) = &hot.error {
             h_flex()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(notice(error.clone(), &p).flex_1())
                 .child(ui::push_button("retry-hot", "重试", false, cx).on_click(
                     cx.listener(move |this, _, window, cx| this.load_hot(source, window, cx)),
@@ -424,7 +460,7 @@ impl MusicDemo {
                 .into_any_element()
         } else if hot.words.is_empty() {
             div()
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .text_color(p.secondary)
                 .child("平台暂未返回热搜，可直接在右上角搜索框输入关键词")
                 .into_any_element()
@@ -432,35 +468,32 @@ impl MusicDemo {
             h_flex()
                 .flex_wrap()
                 .gap(px(8.0))
-                .children(hot.words.iter().enumerate().map(|(index, word)| {
-                    let word = word.clone();
-                    ui::push_button(("hot-word", index), word.clone(), false, cx).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.search_keyword(word.clone(), window, cx)
-                        }),
-                    )
-                }))
+                .children(
+                    hot.words
+                        .iter()
+                        .enumerate()
+                        .map(|(index, word)| self.hot_chip(index, word.clone(), cx)),
+                )
                 .into_any_element()
         };
         let searches = self.library.read(cx).searches().clone();
         let recent = (!searches.is_empty()).then(|| {
             v_flex()
                 .w_full()
-                .gap(px(10.0))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .child(section_header("最近搜索", None, &p))
-                        .child(
-                            ui::push_button("clear-searches", "清除", false, cx)
-                                .tooltip("清除最近搜索记录")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.library
-                                        .update(cx, |library, cx| library.clear_searches(cx));
-                                })),
-                        ),
-                )
+                .gap(px(SECTION_HEAD_GAP))
+                .child(section_header(
+                    "最近搜索",
+                    Some(
+                        ui::push_button("clear-searches", "清除", false, cx)
+                            .h(px(26.0))
+                            .tooltip("清除最近搜索记录")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library
+                                    .update(cx, |library, cx| library.clear_searches(cx));
+                            })),
+                    ),
+                    &p,
+                ))
                 .child(
                     h_flex().flex_wrap().gap(px(8.0)).children(
                         searches
@@ -476,16 +509,62 @@ impl MusicDemo {
             .flex_1()
             .min_h_0()
             .w_full()
-            .gap(px(24.0))
+            .pb(px(PAGE_BOTTOM))
+            .gap(px(SECTION_GAP))
             .overflow_y_scroll()
             .track_scroll(&self.browse_scroll)
             .children(recent)
             .child(
                 v_flex()
                     .w_full()
-                    .gap(px(10.0))
+                    .gap(px(SECTION_HEAD_GAP))
                     .child(section_header("热门搜索", None, &p))
                     .child(content),
+            )
+            .into_any_element()
+    }
+
+    /// 热搜词：与最近搜索同款胶囊，前置名次；前三名用强调色与字重共同标出。
+    fn hot_chip(&self, index: usize, word: String, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
+        let key = ("hot-word", index);
+        let top = index < 3;
+        h_flex()
+            .id(key)
+            .test_support()
+            .h(px(28.0))
+            .pl(px(10.0))
+            .pr(px(12.0))
+            .gap(px(6.0))
+            .rounded_full()
+            .bg(p.fill)
+            .relative()
+            .cursor_pointer()
+            .on_hover(self.hover_listener(key, cx))
+            .child(self.veil(key, 14.0, p.hover, p.pressed))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(if top {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if top { p.accent } else { p.tertiary })
+                    .child((index + 1).to_string()),
+            )
+            .child(
+                div()
+                    .max_w(px(220.0))
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(p.text)
+                    .child(word.clone()),
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.search_keyword(word.clone(), window, cx)
+                }),
             )
             .into_any_element()
     }
@@ -642,6 +721,11 @@ mod tests {
             window.click(("hot-word", 0usize), cx);
             assert_eq!(window.find("search").value(), Some("晴天"));
             assert!(view.read(cx).search_page.results[0].loading);
+            // 搜索中是曲目骨架；结果操作等结果到了才出现，清除入口一直在。
+            window.render_frame(cx);
+            assert!(window.try_find(("search-skeleton", 7usize)).is_some());
+            assert!(window.try_find("play-all").is_none());
+            window.find("clear-search");
             view.update(cx, |view, _| {
                 let sequence = view.search_page.results[0].sequence;
                 let epoch = view.providers.epoch(netease);
@@ -650,6 +734,12 @@ mod tests {
             window.render_frame(cx);
             let count = demo_tracks().len();
             assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
+            // 结果操作并入页头，最小宽度下与“清除搜索”同一行。
+            assert!(window.try_find(("search-skeleton", 0usize)).is_none());
+            assert_eq!(
+                window.find("play-all").bounds().center().y,
+                window.find("clear-search").bounds().center().y
+            );
 
             // 切到 QQ 分栏按同一关键词补搜，网易结果保留。
             window.click("qq", cx);

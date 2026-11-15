@@ -170,7 +170,7 @@ impl RenderOnce for Control {
 
         let (hover, pressed) = (self.hover, self.pressed);
         let mut layer = div().id("state-layer").test_support().absolute().inset_0();
-        layer.style().corner_radii = corners;
+        layer.style().corner_radii = corners.clone();
         let layer = layer
             .active(move |layer| layer.bg(pressed))
             .on_hover(move |entered, _, cx| {
@@ -194,7 +194,19 @@ impl RenderOnce for Control {
                 .text_ellipsis()
                 .child(label)
         });
+        // 组件库会把自定义底色混入透明（常态只剩一成多），强调色按钮看起来像被禁用。
+        // 底色由这里自己画：可用时实色，禁用时保留三成，仍看得出是哪种按钮。
+        let base = (background.a > 0.0).then(|| {
+            let mut base = div().absolute().inset_0();
+            base.style().corner_radii = corners.clone();
+            base.bg(if self.disabled {
+                background.opacity(0.3)
+            } else {
+                background
+            })
+        });
         let content = content
+            .children(base)
             .when(interactive, |content| content.child(layer))
             .children(self.icon)
             .children(label)

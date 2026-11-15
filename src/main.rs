@@ -135,6 +135,33 @@ impl Drop for QrPanel {
     }
 }
 
+/// 打开歌单或专辑时从卡片带入的摘要：详情返回前先撑起页头，不出现整页“正在打开”。
+/// 只属于视图；新的打开、读取推荐与切换分类都会清除，迟到的旧回执另由请求序号丢弃。
+struct CollectionPreview {
+    kind: &'static str,
+    title: String,
+    creator: String,
+    cover_url: Option<String>,
+    count: Option<usize>,
+}
+
+/// 曲目行的“更多”与右键菜单：行在当前列表中的下标、打开时的曲目与指针位置。
+/// 执行前核对下标处仍是同一首歌，列表换了就只关闭菜单。
+struct TrackMenu {
+    index: usize,
+    track: Track,
+    position: gpui_kit::Point<Pixels>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrackMenuAction {
+    PlayNext,
+    Enqueue,
+    Like,
+    Reveal,
+    Remove,
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum TrackSort {
     #[default]
@@ -329,6 +356,8 @@ struct MusicDemo {
     online_results: Vec<Track>,
     playlist: Option<PlaylistPage>,
     playlist_input: Entity<InputState>,
+    /// 资料库歌单与专辑的就地筛选；只影响显示，不发请求。
+    library_filter: Entity<InputState>,
     playlist_loading: bool,
     user_playlists: Option<UserPlaylistPage>,
     user_playlists_open: bool,
@@ -389,6 +418,12 @@ struct MusicDemo {
     track_sort: TrackSort,
     /// 我的库排序下拉是否展开。
     library_sort_open: bool,
+    collection_preview: Option<CollectionPreview>,
+    track_menu: Option<TrackMenu>,
+    /// 本地音乐的“添加”菜单。
+    library_add_open: bool,
+    /// 最近播放的清空确认；点外部、Esc 或切换分类都算取消。
+    recent_clear_confirm: bool,
     /// 我的库歌单/收藏所读的平台：最近一次在探索页或平台 dock 选中的平台。
     library_source: OnlineSource,
     /// 我的库歌单架；按平台与账号 epoch 缓存，切换账号后重新读取。
@@ -437,6 +472,11 @@ impl MusicDemo {
         });
         let playlist_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴当前平台的完整歌单链接或数字 ID")
+        });
+        let library_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("筛选")
+                .clean_on_escape()
         });
         let cookie_inputs = [
             cx.new(|cx| {
@@ -510,6 +550,17 @@ impl MusicDemo {
                     InputEvent::Focus => this.open_search_page(window, cx),
                     InputEvent::PressEnter { .. } => this.submit_search(window, cx),
                     _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &library_filter,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        // 结果变了，回到网格顶部。
+                        this.playlists_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        cx.notify();
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -609,6 +660,7 @@ impl MusicDemo {
             online_results: Vec::new(),
             playlist: None,
             playlist_input,
+            library_filter,
             playlist_loading: false,
             user_playlists: None,
             user_playlists_open: false,
@@ -657,6 +709,10 @@ impl MusicDemo {
             filter: Filter::Netease,
             track_sort: TrackSort::default(),
             library_sort_open: false,
+            collection_preview: None,
+            track_menu: None,
+            library_add_open: false,
+            recent_clear_confirm: false,
             library_source: OnlineSource::Netease,
             library_shelf: None,
             library_albums: false,
@@ -807,6 +863,8 @@ impl MusicDemo {
     }
 
     fn refresh_library_tracks(&mut self, cx: &App) {
+        // 曲库或最近播放重排后，菜单记录的下标不再可靠。
+        self.track_menu = None;
         let library = self.library.read(cx);
         let changed = match self.filter {
             Filter::Local => !Arc::ptr_eq(&self.tracks, library.tracks()),
@@ -821,6 +879,8 @@ impl MusicDemo {
     }
 
     fn replace_online_results(&mut self, tracks: Vec<Track>) {
+        // 列表整体换了，菜单记录的下标不再可靠。
+        self.track_menu = None;
         self.online_results = tracks;
         if self.selected_source().is_some() {
             self.rebuild_track_list();
@@ -845,6 +905,10 @@ impl MusicDemo {
         self.cancel_qishui_qr();
         self.account_open = false;
         self.library_sort_open = false;
+        self.library_add_open = false;
+        self.recent_clear_confirm = false;
+        self.collection_preview = None;
+        self.track_menu = None;
         self.message = None;
         self.filter = filter;
         // 无论经分段、后退/前进还是导入进入资料库分类，“资料库”都回到最后停留的那一个。
@@ -1009,6 +1073,7 @@ impl MusicDemo {
         self.cancel_qishui_qr();
         self.account_open = false;
         self.playlist = None;
+        self.collection_preview = None;
         self.replace_online_results(Vec::new());
         self.discovery_items = None;
         self.discovery_title = Some(surface.title.into());
@@ -1122,9 +1187,89 @@ impl MusicDemo {
         if self.selected_source() != Some(playlist.source) {
             return;
         }
+        let preview = CollectionPreview {
+            kind: "歌单",
+            title: playlist.title,
+            creator: playlist.creator,
+            cover_url: playlist.cover_url,
+            count: playlist.count,
+        };
         self.playlist_input
             .update(cx, |input, cx| input.set_value(playlist.id, window, cx));
+        self.open_playlist_with(preview, window, cx);
+    }
+
+    /// 读取输入框里的歌单并带入卡片摘要。读取没有真正发起（例如另一项仍在读取）时不带入，
+    /// 避免把这张卡片的标题安到别的内容上。
+    fn open_playlist_with(
+        &mut self,
+        preview: CollectionPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sequence = self.search_sequence;
         self.load_playlist(false, window, cx);
+        if self.search_sequence != sequence && self.playlist_loading {
+            self.collection_preview = Some(preview);
+        }
+    }
+
+    fn open_track_menu(
+        &mut self,
+        index: usize,
+        position: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track) = self.displayed_tracks().get(index).cloned() else {
+            return;
+        };
+        self.close_menus();
+        self.track_menu = Some(TrackMenu {
+            index,
+            track,
+            position,
+        });
+        cx.notify();
+    }
+
+    fn run_track_menu(
+        &mut self,
+        action: TrackMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.track_menu.take() else {
+            return;
+        };
+        cx.notify();
+        let index = menu.index;
+        if !self
+            .displayed_tracks()
+            .get(index)
+            .is_some_and(|track| track.same_song(&menu.track))
+        {
+            return;
+        }
+        match action {
+            TrackMenuAction::PlayNext => self.enqueue_track(index, true, window, cx),
+            TrackMenuAction::Enqueue => self.enqueue_track(index, false, window, cx),
+            TrackMenuAction::Like => self.toggle_liked(index, cx),
+            TrackMenuAction::Reveal => {
+                if let AudioInput::File(path) = &menu.track.input {
+                    if path.is_file() {
+                        cx.reveal_path(path);
+                    } else {
+                        self.message = Some("文件已移动、缺失或暂不可访问，请重新添加".into());
+                    }
+                }
+            }
+            TrackMenuAction::Remove => {
+                if self.filter == Filter::Local {
+                    let expected = self.tracks.clone();
+                    self.remove_local(index, expected, cx);
+                }
+            }
+        }
     }
 
     /// 歌单列表行：封面、标题与说明，悬停浅底、按下加深；推荐歌单与我的歌单共用。
@@ -1199,48 +1344,60 @@ impl MusicDemo {
             ))
     }
 
-    fn discovery_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// “查看全部”进入的歌单列表：与资料库相同的封面卡网格。
+    pub(crate) fn discovery_list(&self, inner: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let count = self.discovery_items.as_ref().map_or(0, Vec::len);
         if count == 0 {
-            return div()
-                .py(px(24.0))
-                .text_size(px(13.0))
-                .text_color(p.secondary)
-                .child("暂时没有歌单，可返回首页重新获取")
+            return interface::section_status("暂时没有歌单，可返回为你推荐重新加载", None, &p)
                 .into_any_element();
         }
+        let (columns, width) = interface::card_columns(inner);
         uniform_list(
             "discovery-playlists",
-            count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            count.div_ceil(columns),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
-                    .map(|index| {
-                        let playlist = this.discovery_items.as_ref().unwrap()[index].clone();
-                        let summary = if playlist.creator.is_empty() {
-                            "平台推荐".to_string()
-                        } else {
-                            playlist.creator.clone()
-                        };
-                        let count = playlist
-                            .count
-                            .map(|count| format!("{count} 首"))
-                            .unwrap_or_else(|| "歌曲数未知".into());
-                        let title = playlist.title.clone();
-                        let cover = playlist.cover_url.clone();
-                        this.playlist_row(
-                            ("discovery-playlist", index).into(),
-                            index,
-                            cover.as_deref(),
-                            title,
-                            summary,
-                            Some(count),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_discovery_playlist(playlist.clone(), window, cx)
-                        }))
-                        .into_any_element()
+                    .map(|row| {
+                        let mut cards = Vec::new();
+                        let items = this.discovery_items.clone().unwrap_or_default();
+                        for (index, playlist) in items
+                            .into_iter()
+                            .enumerate()
+                            .skip(row * columns)
+                            .take(columns)
+                        {
+                            let subtitle = match (
+                                playlist.count.filter(|count| *count > 0),
+                                playlist.creator.is_empty(),
+                            ) {
+                                (Some(count), true) => format!("{count} 首"),
+                                (Some(count), false) => {
+                                    format!("{} · {count} 首", playlist.creator)
+                                }
+                                (None, _) => playlist.creator.clone(),
+                            };
+                            cards.push(
+                                this.cover_card(
+                                    ("discovery-playlist", index),
+                                    playlist.cover_url.as_deref(),
+                                    playlist.title.clone().into(),
+                                    subtitle,
+                                    width,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_discovery_playlist(playlist.clone(), window, cx)
+                                    },
+                                )),
+                            );
+                        }
+                        h_flex()
+                            .h(px(interface::card_height(width) + interface::GRID_GAP))
+                            .gap(px(interface::GRID_GAP))
+                            .items_start()
+                            .children(cards)
                     })
                     .collect::<Vec<_>>()
             }),
@@ -1284,6 +1441,7 @@ impl MusicDemo {
             self.clear_discovery();
             self.replace_online_results(Vec::new());
             self.playlist = None;
+            self.collection_preview = None;
         }
         self.user_playlists_open = false;
         cx.spawn_in(window, async move |view, cx| {
@@ -1366,7 +1524,7 @@ impl MusicDemo {
         if page.loaded == 0 {
             self.message = Some(
                 if page.total.is_some_and(|total| total > 0) {
-                    "上游未返回可读取的歌曲位置，请检查访问权限或稍后重试"
+                    "平台没有返回可播放的歌曲，请检查访问权限或稍后重试"
                 } else {
                     "歌单当前没有歌曲"
                 }
@@ -1565,56 +1723,59 @@ impl MusicDemo {
             .into_any_element()
     }
 
-    fn playlist_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 列表下方的补充说明：读完且没有异常时不显示；读取中的进度在页头。
+    pub(crate) fn playlist_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = ui::palette(cx);
-        let Some(page) = &self.playlist else {
-            return div().into_any_element();
-        };
-        let total = page
-            .total
-            .map_or_else(|| "总数未知".into(), |total| format!("共 {total} 首"));
-        let mut status = format!("已读取 {} 个位置 · {total}", page.loaded);
+        let page = self.playlist.as_ref()?;
+        let shown = self.online_results.len();
+        let mut notes = Vec::new();
+        let resumable = page.next.is_some() && !self.playlist_loading;
+        if resumable {
+            notes.push(match page.total {
+                Some(total) => format!("已加载 {shown} / {total} 首"),
+                None => format!("已加载 {shown} 首"),
+            });
+        }
         if page.skipped > 0 {
-            status.push_str(&format!(" · {} 项缺少可用详情", page.skipped));
+            notes.push(format!("{} 首暂时无法显示", page.skipped));
         }
         if page.limited {
-            status.push_str(" · 已到 Demo 的 10000 项上限");
-        } else if page.next.is_none() && page.total.is_some_and(|total| total > page.loaded) {
-            status.push_str(" · 上游未返回其余位置");
+            notes.push("已显示前 10000 首".into());
+        } else if page.next.is_none()
+            && let Some(total) = page.total.filter(|total| *total > page.loaded)
+        {
+            notes.push(format!("平台只返回了 {} / {total} 首", page.loaded));
         }
-        h_flex()
-            .flex_shrink_0()
-            .flex_wrap()
-            .gap(px(12.0))
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(p.separator)
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(12.0))
-                    .text_color(p.secondary)
-                    .child(status),
-            )
-            .when(page.next.is_some(), |view| {
-                view.child(
-                    ui::push_button(
-                        "more-playlist",
-                        if self.playlist_loading {
-                            "读取中…"
-                        } else {
-                            "继续读取整单"
-                        },
-                        false,
-                        cx,
-                    )
-                    .disabled(self.playlist_loading || self.user_playlists_loading)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.load_playlist(true, window, cx)),
-                    ),
+        if notes.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .flex_wrap()
+                .gap(px(12.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(p.separator)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(p.secondary)
+                        .child(notes.join(" · ")),
                 )
-            })
-            .into_any_element()
+                .when(resumable, |view| {
+                    view.child(
+                        ui::push_button("more-playlist", "继续加载", false, cx)
+                            .h(px(26.0))
+                            .disabled(self.user_playlists_loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.load_playlist(true, window, cx)
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn playlist_incomplete(&self) -> bool {
@@ -2148,6 +2309,8 @@ impl MusicDemo {
         self.clear_discovery();
         self.replace_online_results(Vec::new());
         self.playlist = None;
+        // 账号换了，原先点开的那张卡片不再对应可读内容。
+        self.collection_preview = None;
         self.playlist_loading = false;
         self.user_playlists = None;
         let result = self
@@ -2336,6 +2499,7 @@ impl MusicDemo {
         cx.notify();
     }
 
+    /// 扫码区：左侧二维码，右侧依次是用哪个 App、三步说明、真实状态与操作。
     fn qr_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(panel) = &self.qr else {
@@ -2346,9 +2510,10 @@ impl MusicDemo {
         // 四周保留 4 个模块的静区，便于手机识别；二维码在深浅外观下都保持白底黑码。
         let code = (panel.width > 0).then(|| {
             v_flex()
+                .flex_shrink_0()
                 .p(px(MODULE * 4.0))
                 .bg(rgb(0xffffff))
-                .rounded(px(10.0))
+                .rounded(px(interface::RADIUS_MD))
                 .border_1()
                 .border_color(p.separator)
                 .children(panel.modules.chunks(panel.width).map(|row| {
@@ -2360,18 +2525,68 @@ impl MusicDemo {
                     }))
                 }))
         });
+        let step = |number: usize, text: &'static str| {
+            h_flex()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.tertiary)
+                        .child(number.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.secondary)
+                        .child(text),
+                )
+        };
         h_flex()
             .gap(px(16.0))
             .items_center()
             .children(code)
             .child(
                 v_flex()
-                    .gap(px(10.0))
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child(panel.status.clone()),
+                            .child(if qishui {
+                                "用抖音 App 扫码"
+                            } else {
+                                "用网易云音乐 App 扫码"
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(step(1, "打开 App 的“扫一扫”"))
+                            .child(step(2, "扫描这个二维码"))
+                            .child(step(3, "在手机上确认登录")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .size(px(14.0))
+                                    .text_color(p.secondary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text)
+                                    .child(panel.status.clone()),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2400,56 +2615,41 @@ impl MusicDemo {
         let name = self.providers.qishui.nickname();
         let signed_in = name.is_some();
         let showing_qr = self.qr.as_ref().is_some_and(|panel| panel.qishui);
-        v_flex()
-            .gap(px(12.0))
-            .p(px(16.0))
-            .rounded(px(12.0))
-            .bg(p.fill)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .gap(px(2.0))
-                            .child(div().text_size(px(13.0)).child("汽水音乐"))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.secondary)
-                                    .truncate()
-                                    .child(name.map_or_else(
-                                        || "未登录 · 抖音扫码授权".into(),
-                                        |name| format!("已登录：{name}"),
-                                    )),
-                            )
-                            .when_some(self.providers.qishui.notice(), |column, notice| {
-                                column.child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(p.warning)
-                                        .child(notice),
-                                )
-                            }),
+        let actions =
+            h_flex()
+                .gap(px(8.0))
+                .flex_shrink_0()
+                .when(!showing_qr && self.qr.is_none(), |row| {
+                    row.child(ui::push_button("qishui-qr", "抖音扫码", true, cx).on_click(
+                        cx.listener(|this, _, window, cx| this.start_qr(true, window, cx)),
+                    ))
+                })
+                .when(signed_in, |row| {
+                    row.child(
+                        ui::push_button("qishui-clear", "清除会话", false, cx)
+                            .text_color(p.error)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_qishui_qr();
+                                this.providers.qishui.clear();
+                                cx.notify();
+                            })),
                     )
-                    .when(!showing_qr && self.qr.is_none(), |row| {
-                        row.child(ui::push_button("qishui-qr", "抖音扫码", true, cx).on_click(
-                            cx.listener(|this, _, window, cx| this.start_qr(true, window, cx)),
-                        ))
-                    })
-                    .when(signed_in, |row| {
-                        row.child(
-                            ui::push_button("qishui-clear", "清除会话", false, cx)
-                                .text_color(p.error)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_qishui_qr();
-                                    this.providers.qishui.clear();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
+                });
+        account_card(&p)
+            .child(account_row(
+                ui::glyph("icons/list-music.svg", 18.0)
+                    .text_color(p.secondary)
+                    .into_any_element(),
+                "汽水音乐",
+                name.map_or_else(
+                    || "未登录 · 抖音扫码授权".into(),
+                    |name| format!("已登录 · {name}"),
+                ),
+                signed_in,
+                self.providers.qishui.notice(),
+                actions,
+                &p,
+            ))
             .when(showing_qr, |panel| {
                 panel
                     .child(div().h(px(1.0)).bg(p.separator))
@@ -2457,6 +2657,7 @@ impl MusicDemo {
             })
     }
 
+    /// 音源与账号页：账号卡（当前平台、汽水音乐）与次级的 Cookie 导入，两组之间留 24。
     fn account_panel(&self, source: OnlineSource, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let group = |title: &'static str| {
@@ -2467,127 +2668,102 @@ impl MusicDemo {
                 .text_color(p.secondary)
                 .child(title)
         };
+        let actions = h_flex()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .when(
+                source == OnlineSource::Netease && self.qr.is_none(),
+                |row| {
+                    row.child(ui::push_button("qr-login", "扫码登录", true, cx).on_click(
+                        cx.listener(|this, _, window, cx| this.start_qr(false, window, cx)),
+                    ))
+                },
+            )
+            .child(
+                ui::push_button("official-login", "在官网登录", false, cx)
+                    .icon(Icon::new(IconName::ExternalLink).size(px(13.0)))
+                    .on_click(move |_, _, cx| cx.open_url(source.website())),
+            );
+        let showing_qr =
+            source == OnlineSource::Netease && self.qr.as_ref().is_some_and(|panel| !panel.qishui);
         v_flex()
             .max_w(px(640.0))
-            .gap(px(10.0))
-            .pb(px(16.0))
-            .child(group("账号"))
+            .gap(px(24.0))
+            .pb(px(interface::PAGE_BOTTOM))
             .child(
                 v_flex()
                     .gap(px(12.0))
-                    .p(px(16.0))
-                    .rounded(px(12.0))
-                    .bg(p.fill)
+                    .child(group("账号"))
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .gap(px(12.0))
+                        account_card(&p)
+                            .child(account_row(
+                                img(interface::source_logo(source))
+                                    .size(px(20.0))
+                                    .into_any_element(),
+                                source.label(),
+                                self.providers.account_label(source),
+                                self.providers.has_cookie(source),
+                                self.providers
+                                    .vault_notice()
+                                    .filter(|_| source == OnlineSource::Netease),
+                                actions,
+                                &p,
+                            ))
+                            .when(showing_qr, |panel| {
+                                panel
+                                    .child(div().h(px(1.0)).bg(p.separator))
+                                    .child(self.qr_panel(cx))
+                            }),
+                    )
+                    .child(self.qishui_account_panel(cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(12.0))
+                    .child(group("导入 Cookie"))
+                    .child(
+                        account_card(&p)
                             .child(
-                                h_flex()
-                                    .gap(px(12.0))
-                                    .min_w_0()
-                                    .child(self.source_badge(source, cx))
-                                    .child(
-                                        v_flex()
-                                            .min_w_0()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .text_color(p.text)
-                                                    .truncate()
-                                                    .child(self.providers.account_label(source)),
-                                            )
-                                            .when_some(
-                                                self.providers
-                                                    .vault_notice()
-                                                    .filter(|_| source == OnlineSource::Netease),
-                                                |column, notice| {
-                                                    column.child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .text_color(p.warning)
-                                                            .child(notice),
-                                                    )
-                                                },
-                                            ),
-                                    ),
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.secondary)
+                                    .child(format!(
+                                        "粘贴{}的 Cookie，仅本次运行有效。",
+                                        source.label()
+                                    )),
+                            )
+                            .child(
+                                Input::new(&self.cookie_inputs[source.index()])
+                                    .h(px(30.0))
+                                    .rounded(px(interface::RADIUS_SM))
+                                    .bg(p.content)
+                                    .content_type(InputContentType::Password),
                             )
                             .child(
                                 h_flex()
                                     .gap(px(8.0))
-                                    .flex_shrink_0()
-                                    .when(
-                                        source == OnlineSource::Netease && self.qr.is_none(),
-                                        |row| {
-                                            row.child(
-                                                ui::push_button("qr-login", "扫码登录", true, cx)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.start_qr(false, window, cx)
-                                                    })),
-                                            )
-                                        },
+                                    .child(
+                                        ui::push_button("apply-cookie", "应用 Cookie", true, cx)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_cookie(source, false, window, cx)
+                                            })),
                                     )
                                     .child(
-                                        ui::push_button("official-login", "在官网登录", false, cx)
-                                            .icon(
-                                                Icon::new(IconName::ExternalLink).size(px(13.0)),
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(source.website())
-                                            }),
+                                        ui::push_button("clear-cookie", "清除会话", false, cx)
+                                            .text_color(p.error)
+                                            .tooltip("退出当前平台账号并删除本地保存的登录；不影响本地音乐与播放队列")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_cookie(source, true, window, cx)
+                                            })),
                                     ),
-                            ),
-                    )
-                    .when(
-                        source == OnlineSource::Netease && self.qr.as_ref().is_some_and(|panel| !panel.qishui),
-                        |panel| {
-                            panel
-                                .child(div().h(px(1.0)).bg(p.separator))
-                                .child(self.qr_panel(cx))
-                        },
-                    ),
-            )
-            .child(self.qishui_account_panel(cx))
-            .child(div().h(px(6.0)))
-            .child(group("导入 Cookie"))
-            .child(
-                v_flex()
-                    .gap(px(10.0))
-                    .p(px(16.0))
-                    .rounded(px(12.0))
-                    .bg(p.fill)
-                    .child(
-                        Input::new(&self.cookie_inputs[source.index()])
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(p.content)
-                            .content_type(InputContentType::Password),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(
-                                ui::push_button("apply-cookie", "应用 Cookie", true, cx).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.set_cookie(source, false, window, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                ui::push_button("clear-cookie", "清除会话", false, cx)
-                                    .text_color(p.error)
-                                    .tooltip("退出当前平台账号并删除本地保存的登录；不影响本地音乐与播放队列")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_cookie(source, true, window, cx)
-                                    })),
                             ),
                     )
                     .child(
                         div()
+                            .px(px(4.0))
                             .text_size(px(12.0))
                             .text_color(p.secondary)
-                            .child("扫码登录保存在本地数据目录，清除会话即删除；导入的 Cookie 仅本次运行有效。会员与版权限制仍由平台决定。"),
+                            .child("扫码登录保存在本地数据目录，清除会话即删除。会员与版权限制仍由平台决定。"),
                     ),
             )
             .into_any_element()
@@ -2647,10 +2823,6 @@ impl MusicDemo {
             Err(error) => self.message = Some(error),
         }
         cx.notify();
-    }
-
-    fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.import_kind(false, window, cx);
     }
 
     fn import_kind(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2814,7 +2986,12 @@ impl MusicDemo {
             .current_track()
             .is_some_and(|playing| playing.same_song(track));
         let key = ("track", index);
-        let hovered = self.home_hover == Some(key);
+        // 菜单打开期间该行保持悬停外观。
+        let hovered = self.home_hover == Some(key)
+            || self
+                .track_menu
+                .as_ref()
+                .is_some_and(|menu| menu.index == index);
         let reveal = |element: Control, id: &'static str, always: bool| {
             element.hover_motion((id, index), hovered, move |element, hover| {
                 element.opacity(if always { 1.0 } else { hover })
@@ -2826,7 +3003,18 @@ impl MusicDemo {
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
-                .child(ui::glyph("icons/volume-2.svg", 14.0).text_color(p.accent))
+                // 播放与暂停用不同图标，不只靠颜色。
+                .child(
+                    ui::glyph(
+                        if self.playback_state.snapshot.playing {
+                            "icons/volume-2.svg"
+                        } else {
+                            "glyphs/pause.svg"
+                        },
+                        14.0,
+                    )
+                    .text_color(p.accent),
+                )
                 .into_any_element()
         } else {
             div()
@@ -2864,6 +3052,7 @@ impl MusicDemo {
 
         let row_view = h_flex()
             .id(key)
+            .test_support()
             .relative()
             .w_full()
             .h(px(52.0))
@@ -2875,9 +3064,17 @@ impl MusicDemo {
             .when(active, |row| row.bg(p.selection))
             .on_hover(self.hover_listener(key, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.play_track(index, window, cx)))
+            // 右键打开与“更多”相同的菜单，锚定在指针位置。
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_track_menu(index, event.position, cx);
+                }),
+            )
             .child(self.veil(key, 8.0, p.hover, p.pressed))
             .child(index_cell)
-            .child(self.cover(track.cover_url.as_deref(), track.color, 38.0, 6.0, cx))
+            .child(self.cover(track.cover_url.as_deref(), track.color, 40.0, 6.0, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -2905,42 +3102,7 @@ impl MusicDemo {
                             .child(text.subtitle.clone()),
                     ),
             )
-            .child(reveal(
-                ui::icon_button(
-                    ("enqueue", index),
-                    "icons/list-plus.svg",
-                    15.0,
-                    28.0,
-                    false,
-                    cx,
-                )
-                .accessibility_label("加入队尾")
-                .tooltip("加入队尾")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.enqueue_track(index, false, window, cx);
-                })),
-                "track-enqueue",
-                false,
-            ))
-            .child(reveal(
-                ui::icon_button(
-                    ("play-next", index),
-                    "icons/list-start.svg",
-                    15.0,
-                    28.0,
-                    false,
-                    cx,
-                )
-                .accessibility_label("下一首播放")
-                .tooltip("下一首播放")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.enqueue_track(index, true, window, cx);
-                })),
-                "track-next",
-                false,
-            ))
+            // 行内常驻预留三个按钮；加入队尾与本地文件操作在“更多”与右键菜单里。
             .child(reveal(
                 ui::tinted_icon_button(
                     ("like", index),
@@ -2973,57 +3135,42 @@ impl MusicDemo {
                 "track-like",
                 track.liked,
             ))
-            .when(self.filter == Filter::Local, |row| {
-                let expected = self.tracks.clone();
-                let path = match &track.input {
-                    AudioInput::File(path) => Some(path.clone()),
-                    _ => None,
-                };
-                row.child(reveal(
-                    ui::icon_button(
-                        ("reveal-local", index),
-                        "icons/folder-open.svg",
-                        15.0,
-                        28.0,
-                        false,
-                        cx,
-                    )
-                    .accessibility_label("在访达中显示原文件")
-                    .tooltip("在访达中显示原文件")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(path) = &path {
-                            if path.is_file() {
-                                cx.reveal_path(path);
-                            } else {
-                                this.message =
-                                    Some("文件已移动、缺失或暂不可访问，请重新添加".into());
-                                cx.notify();
-                            }
-                        }
-                    })),
-                    "track-reveal",
+            .child(reveal(
+                ui::icon_button(
+                    ("play-next", index),
+                    "icons/list-start.svg",
+                    15.0,
+                    28.0,
                     false,
-                ))
-                .child(reveal(
-                    ui::icon_button(
-                        ("remove-local", index),
-                        "icons/close.svg",
-                        14.0,
-                        28.0,
-                        false,
-                        cx,
-                    )
-                    .accessibility_label("移出本机曲库")
-                    .tooltip("移出本机曲库，不删除原文件或改变播放队列")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.remove_local(index, expected.clone(), cx);
-                    })),
-                    "track-remove",
+                    cx,
+                )
+                .accessibility_label("下一首播放")
+                .tooltip("下一首播放")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.enqueue_track(index, true, window, cx);
+                })),
+                "track-next",
+                false,
+            ))
+            .child(reveal(
+                ui::icon_button(
+                    ("track-more", index),
+                    "interface/more.svg",
+                    15.0,
+                    28.0,
                     false,
-                ))
-            })
+                    cx,
+                )
+                .accessibility_label("更多操作")
+                .tooltip("更多")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_track_menu(index, window.mouse_position(), cx);
+                })),
+                "track-more",
+                false,
+            ))
             .child(
                 div()
                     .w(px(44.0))
@@ -4183,7 +4330,7 @@ impl MusicDemo {
                     .w_full()
                     .pr(px(4.0))
                     .gap(px(4.0))
-                    .rounded(px(10.0))
+                    .rounded(px(interface::RADIUS_SM))
                     .when(active, |row| row.bg(p.selection))
                     .on_hover(self.hover_listener(key, cx))
                     // 落点线：向下拖时落在目标行之后（底边），向上拖时落在之前（顶边）；拖回原位不画线。
@@ -4209,11 +4356,13 @@ impl MusicDemo {
                         this.acknowledge(result, window, cx);
                     }))
                     .when(!active, |row| {
-                        row.child(div().absolute().inset_0().rounded(px(10.0)).hover_surface(
-                            ("queue-veil", index),
-                            hovered,
-                            p.hover,
-                        ))
+                        row.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(interface::RADIUS_SM))
+                                .hover_surface(("queue-veil", index), hovered, p.hover),
+                        )
                     })
                     .child(
                         div()
@@ -4378,6 +4527,90 @@ fn open_main_window(cx: &mut App) {
     cx.activate(true);
 }
 
+/// 账号页的分组卡：填充底、圆角 16、内边距 16。
+fn account_card(p: &ui::Palette) -> Div {
+    v_flex()
+        .gap(px(12.0))
+        .p(px(16.0))
+        .rounded(px(interface::RADIUS_LG))
+        .bg(p.fill)
+}
+
+/// 账号行：标识、名称、带状态点的状态行与可选提醒，操作靠右。各平台同一结构；
+/// 登录与否由状态点与文字共同表达。
+fn account_row(
+    mark: AnyElement,
+    name: impl Into<SharedString>,
+    status: String,
+    signed_in: bool,
+    warning: Option<String>,
+    actions: Div,
+    p: &ui::Palette,
+) -> Div {
+    h_flex()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .size(px(36.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(interface::RADIUS_SM))
+                        .bg(p.content)
+                        .child(mark),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(name.into()),
+                        )
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if signed_in { p.accent } else { p.tertiary }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(p.secondary)
+                                        .child(status),
+                                ),
+                        )
+                        .children(warning.map(|warning| {
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(p.warning)
+                                .child(warning)
+                        })),
+                ),
+        )
+        .child(actions)
+}
+
 // 扫码登录保存在数据目录的独立文件；读盘与平台核验放在后台，恢复和核验后各刷新一次窗口。
 fn restore_saved_login(cx: &mut App) {
     let Ok(dir) = storage::data_dir() else {
@@ -4511,11 +4744,19 @@ mod ui_tests {
                     );
                 });
                 window.render_frame(cx);
-                // 磁贴高度固定，长标题只换行到两行，不撑高网格。
+                // 封面卡高度只随卡宽变化，长标题只换行到两行，不撑高网格；预览限两行。
                 let tile = window.find(("recommend", 0usize)).bounds().size;
-                assert_eq!(tile.height, px(crate::interface::TILE_HEIGHT));
-                assert!(window.try_find(("recommend", 1usize)).is_some());
-                assert!(window.try_find(("recommend", 10usize)).is_none());
+                assert_eq!(
+                    tile.height,
+                    px(crate::interface::card_height(f32::from(tile.width)))
+                );
+                let columns: usize = if dimensions.0 > 1000.0 { 7 } else { 4 };
+                assert!(window.try_find(("recommend", columns * 2 - 1)).is_some());
+                assert!(window.try_find(("recommend", columns * 2)).is_none());
+                let last = window.find(("recommend", columns - 1)).bounds();
+                let first = window.find(("recommend", 0usize)).bounds();
+                assert_eq!(last.origin.y, first.origin.y);
+                assert!(window.find(("recommend", columns)).bounds().origin.y > first.origin.y);
                 assert!(window.try_find("home-all-playlists").is_none());
                 let play = window.find("play-pause").bounds();
                 let progress = window
@@ -4552,6 +4793,9 @@ mod ui_tests {
             })
             .unwrap()
         });
+        // 这里核对的是布局不被后到的回执推移；分区的入场位移会在途中改变卡片位置，先关掉。
+        // 窗口创建时会按系统偏好重设，所以放在打开窗口之后。
+        cx.update(|cx| cx.set_reduce_motion(true));
         cx.update_window(handle, |_, window, cx| {
             let source = OnlineSource::Netease;
             let (epoch, batch) = view.update(cx, |this, cx| {
@@ -4761,7 +5005,7 @@ mod ui_tests {
                 assert!(window.try_find(("home-new-song", 1usize)).is_some());
                 assert_eq!(
                     window.find(("home-new-song", 0usize)).bounds().size.height,
-                    px(crate::interface::TILE_HEIGHT)
+                    px(crate::interface::SONG_ROW_HEIGHT)
                 );
                 let action = window.find(("home-public-all", 1usize)).bounds();
                 view.read(cx)
@@ -4807,6 +5051,251 @@ mod ui_tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn home_play_retry_and_updates_stay_scoped_to_their_controls(cx: &mut TestAppContext) {
+        use crate::{
+            OnlineSource,
+            domain::NeteaseSongId,
+            interface::{HomeDaily, HomePart, HomeReply},
+            library::{AudioInput, OnlineTrack, demo_tracks},
+            providers::DiscoveryPlaylist,
+        };
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let source = OnlineSource::Netease;
+            let (epoch, batch) = view.update(cx, |this, cx| {
+                this.providers
+                    .set_cookie(source, "MUSIC_U=fixture")
+                    .unwrap();
+                this.select_filter(Filter::Netease, cx);
+                this.ensure_home(window, cx);
+                (
+                    this.providers.epoch(source),
+                    this.home_cancel.clone().unwrap(),
+                )
+            });
+            let playlists = |id: &str| {
+                HomeReply::Recommendations(Ok(vec![DiscoveryPlaylist {
+                    source,
+                    id: id.into(),
+                    title: id.into(),
+                    creator: String::new(),
+                    cover_url: None,
+                    count: None,
+                }]))
+            };
+            let tracks: Vec<_> = ["101", "102"]
+                .into_iter()
+                .map(|id| {
+                    let mut track = demo_tracks().remove(0);
+                    track.title = id.into();
+                    track.input = AudioInput::Online(OnlineTrack::Netease {
+                        song_id: NeteaseSongId::parse(id).unwrap(),
+                    });
+                    track
+                })
+                .collect();
+            // 新歌与日推的首曲不同，才能分辨播放钮播的是哪个集合。
+            let songs = |title: &str| HomeDaily {
+                title: title.into(),
+                tracks: if title == "新歌速递" {
+                    tracks.iter().rev().cloned().collect()
+                } else {
+                    tracks.clone()
+                },
+                skipped: 0,
+            };
+            // 首次读取中：推荐歌单、排行榜是封面卡骨架；雷达未读回，播放钮无效且不进入详情。
+            window.render_frame(cx);
+            assert!(window.try_find(("recommend-skeleton", 0usize)).is_some());
+            assert!(window.try_find(("home-chart-skeleton", 0usize)).is_some());
+            window.click(("home-play", 1usize), cx);
+            assert!(view.read(cx).home, "禁用的播放钮不进入详情");
+            assert!(view.read(cx).playback.read(cx).state().queue.is_empty());
+            view.update(cx, |this, _| {
+                assert!(this.accept_home_reply(source, epoch, &batch, playlists("1")));
+                assert!(this.accept_home_reply(
+                    source,
+                    epoch,
+                    &batch,
+                    HomeReply::Daily(Ok(songs("每日推荐")))
+                ));
+                assert!(this.accept_home_reply(
+                    source,
+                    epoch,
+                    &batch,
+                    HomeReply::Charts(Err("榜单超时".into()))
+                ));
+                assert!(this.accept_home_reply(
+                    source,
+                    epoch,
+                    &batch,
+                    HomeReply::NewSongs(Ok(songs("新歌速递")))
+                ));
+                // 雷达也要有结果，否则回到页面时会为它另起一批读取。
+                assert!(this.accept_home_reply(
+                    source,
+                    epoch,
+                    &batch,
+                    HomeReply::Radar(Err("雷达超时".into()))
+                ));
+                this.home_cancel = None;
+            });
+            window.render_frame(cx);
+            assert!(window.try_find(("recommend-skeleton", 0usize)).is_none());
+            assert_eq!(
+                window.find(("discovery", 0usize)).bounds().size.height,
+                px(96.0)
+            );
+
+            // 新歌行的“下一首播放”只入队，不播放、不离开页面。
+            let songs_top = window.find(("home-public-all", 1usize)).bounds().origin.y;
+            view.read(cx)
+                .home_feed
+                .scroll
+                .set_offset(gpui_kit::point(px(0.0), px(100.0) - songs_top));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("home-new-song", 0usize)).bounds().size.height,
+                px(crate::interface::SONG_ROW_HEIGHT)
+            );
+            view.update(cx, |this, _| this.home_hover = Some(("home-new-song", 1)));
+            window.render_frame(cx);
+            window.click(("home-new-song-next", 1usize), cx);
+            {
+                let state = view.read(cx).playback.read(cx).state();
+                assert_eq!(state.queue.len(), 1);
+                assert!(state.queue[0].same_song(&tracks[0]), "新歌第二行是 101");
+                assert!(!state.snapshot.playing);
+            }
+            // 精选卡播放钮：队列换成该集合已读回的曲目，仍停留在为你推荐。
+            view.read(cx)
+                .home_feed
+                .scroll
+                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            window.render_frame(cx);
+            window.click(("home-play", 0usize), cx);
+            {
+                let state = view.read(cx).playback.read(cx).state();
+                assert_eq!(state.queue.len(), 2);
+                assert!(state.queue[0].same_song(&tracks[0]));
+            }
+            assert!(view.read(cx).home, "播放钮不进入详情");
+            assert!(view.read(cx).online_results.is_empty());
+
+            // 就近重试只发起这一个分区；旧批次与切换平台后的回执都被丢弃。
+            assert!(window.try_find(("home-retry", 0usize)).is_none());
+            window.click(("home-retry", 1usize), cx);
+            let retry = view.read(cx).home_cancel.clone().unwrap();
+            window.render_frame(cx);
+            assert!(window.try_find(("home-chart-skeleton", 0usize)).is_some());
+            view.update(cx, |this, cx| {
+                assert!(!this.accept_home_reply(
+                    source,
+                    epoch,
+                    &batch,
+                    HomeReply::Charts(Ok(Vec::new()))
+                ));
+                // 读取期间再点重试不会另起一批。
+                this.retry_home(HomePart::Charts, window, cx);
+                assert!(std::sync::Arc::ptr_eq(
+                    this.home_cancel.as_ref().unwrap(),
+                    &retry
+                ));
+                this.select_filter(Filter::Qq, cx);
+                assert!(!this.accept_home_reply(
+                    source,
+                    epoch,
+                    &retry,
+                    HomeReply::Charts(Ok(Vec::new()))
+                ));
+                this.select_filter(Filter::Netease, cx);
+                this.ensure_home(window, cx);
+            });
+
+            // 已有内容的分区失败后重试：只发起它自己，失败说明留到结果回来，结果直接显示。
+            let refresh = view.read(cx).home_cancel.clone().unwrap();
+            view.update(cx, |this, cx| {
+                assert!(this.accept_home_reply(
+                    source,
+                    epoch,
+                    &refresh,
+                    HomeReply::Charts(Ok(Vec::new()))
+                ));
+                assert!(this.accept_home_reply(
+                    source,
+                    epoch,
+                    &refresh,
+                    HomeReply::Recommendations(Err("推荐超时".into()))
+                ));
+                this.home_cancel = None;
+                this.retry_home(HomePart::Recommendations, window, cx);
+                let retry = this
+                    .home_cancel
+                    .clone()
+                    .expect("已有内容的分区也能单独重试");
+                assert!(this.home_feed.recommendations.shown.is_some());
+                assert!(this.accept_home_reply(source, epoch, &retry, playlists("9")));
+                assert_eq!(
+                    this.home_feed.recommendations.shown.as_ref().unwrap()[0].id,
+                    "9"
+                );
+                this.home_cancel = None;
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("home-apply-updates").is_none());
+            window.click("home-refresh", cx);
+
+            // 刷新读回的内容先留在后台；点“显示”才替换，并回到顶部。
+            let refresh = view.read(cx).home_cancel.clone().unwrap();
+            view.update(cx, |this, _| {
+                assert!(this.accept_home_reply(source, epoch, &refresh, playlists("2")));
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("home-apply-updates").is_none(),
+                "读取期间不提示"
+            );
+            view.update(cx, |this, _| this.home_cancel = None);
+            view.read(cx)
+                .home_feed
+                .scroll
+                .set_offset(gpui_kit::point(px(0.0), px(-10.0)));
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .home_feed
+                    .recommendations
+                    .shown
+                    .as_ref()
+                    .unwrap()[0]
+                    .id,
+                "9"
+            );
+            window.click("home-apply-updates", cx);
+            assert_eq!(
+                view.read(cx)
+                    .home_feed
+                    .recommendations
+                    .shown
+                    .as_ref()
+                    .unwrap()[0]
+                    .id,
+                "2"
+            );
+            assert_eq!(view.read(cx).home_feed.scroll.offset().y, px(0.0));
+            window.render_frame(cx);
+            assert!(window.try_find("home-apply-updates").is_none());
+        })
+        .unwrap();
     }
 
     /// 我的库不再单列内置试听曲目；界面测试把它们换成本地文件路径，从“本地文件”页操作。
@@ -4855,8 +5344,146 @@ mod ui_tests {
             assert_eq!(view.read(cx).visible_tracks(cx), vec![0, 1]);
             assert_eq!(view.read(cx).displayed_tracks()[0].title, "潮汐");
             window.render_frame(cx);
+            // 清空要先确认：取消、Esc 与切换分类都保留记录。
             window.click("clear-recent", cx);
+            assert!(view.read(cx).recent_clear_confirm);
+            assert_eq!(view.read(cx).visible_tracks(cx).len(), 2);
+            window.render_frame(cx);
+            assert!(window.try_find("clear-recent").is_none());
+            window.click("clear-recent-cancel", cx);
+            assert!(!view.read(cx).recent_clear_confirm);
+            window.render_frame(cx);
+            window.click("clear-recent", cx);
+            window.render_frame(cx);
+            let focus = view.read(cx).focus.clone();
+            focus.dispatch_action(&crate::shortcuts::Dismiss, window, cx);
+            assert!(!view.read(cx).recent_clear_confirm);
+            window.render_frame(cx);
+            window.click("clear-recent", cx);
+            window.render_frame(cx);
+            window.click("local", cx);
+            assert!(!view.read(cx).recent_clear_confirm);
+            window.render_frame(cx);
+            window.click("recent", cx);
+            assert_eq!(view.read(cx).visible_tracks(cx).len(), 2);
+            window.render_frame(cx);
+            window.click("clear-recent", cx);
+            window.render_frame(cx);
+            window.click("clear-recent-confirm", cx);
+            assert!(!view.read(cx).recent_clear_confirm);
             assert!(view.read(cx).visible_tracks(cx).is_empty());
+            // 不分平台的分类保留平台分段的占位，工具栏不跳动。
+            window.render_frame(cx);
+            let account = window.find("account").bounds();
+            window.click("playlists", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("account").bounds(), account);
+            assert!(window.try_find("netease").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn library_filter_narrows_cards_without_touching_shelf_or_queue(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let set =
+                |text: &'static str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                    view.update(cx, |view, cx| {
+                        view.library_filter
+                            .update(cx, |input, cx| input.set_value(text, window, cx));
+                    });
+                    window.render_frame(cx);
+                };
+            view.update(cx, |view, _| {
+                let source = crate::OnlineSource::Qq;
+                view.providers
+                    .set_cookie(source, "uin=o00123; skey=demo")
+                    .unwrap();
+                view.library_source = source;
+                let epoch = view.providers.epoch(source);
+                view.library_shelf = Some(crate::interface::LibraryShelf::loaded(
+                    source,
+                    epoch,
+                    [
+                        ("Road Trip", "", false),
+                        ("夜跑", "", false),
+                        ("通勤", "Roadie", true),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(
+                        |(index, (title, creator, subscribed))| crate::providers::UserPlaylist {
+                            id: index.to_string(),
+                            title: title.into(),
+                            creator: creator.into(),
+                            cover_url: None,
+                            count: Some(10),
+                            subscribed,
+                        },
+                    )
+                    .collect(),
+                ));
+                view.album_shelf = Some(crate::interface::AlbumShelf::loaded(
+                    source,
+                    epoch,
+                    ["Blue", "Road Songs"]
+                        .into_iter()
+                        .map(|title| crate::providers::UserAlbum {
+                            id: title.into(),
+                            title: title.into(),
+                            artist: "歌手".into(),
+                            cover_url: None,
+                            count: None,
+                        })
+                        .collect(),
+                ));
+            });
+            window.render_frame(cx);
+            window.click("library", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("library-filter").is_some());
+            // 不区分大小写；卡片保留原下标，点击打开的仍是那一个歌单。
+            set("road", window, cx);
+            assert!(window.try_find(("library-playlist", 0usize)).is_some());
+            assert!(window.try_find(("library-playlist", 1usize)).is_none());
+            // 没有匹配与“还没有歌单”是两种状态；清除后恢复全部。
+            set("不存在", window, cx);
+            assert!(window.try_find(("library-playlist", 0usize)).is_none());
+            window.click("library-filter-clear", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).library_filter.read(cx).value().is_empty());
+            assert!(window.try_find(("library-playlist", 1usize)).is_some());
+            // 收藏歌单同时匹配创建者；专辑匹配名称，第二张专辑保留下标 1。
+            set("road", window, cx);
+            window.click("collected", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("library-playlist", 2usize)).is_some());
+            window.click("collection-albums", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("library-album", 1usize)).is_some());
+            assert!(window.try_find(("library-album", 0usize)).is_none());
+            // 筛选只改显示：歌单架、专辑架与播放队列都没有变化，也没有发起读取。
+            let view = view.read(cx);
+            assert!(
+                view.library_shelf
+                    .as_ref()
+                    .is_some_and(|shelf| !shelf.loading())
+            );
+            assert!(view.playback_state.queue.is_empty());
+            // 最近播放与本地音乐没有筛选框。
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("recent", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("library-filter").is_none());
         })
         .unwrap();
     }
@@ -5225,6 +5852,76 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn local_library_header_groups_actions_and_add_menu_closes_cleanly(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for dimensions in [(1536.0, 864.0), (960.0, 540.0)] {
+            let (handle, view) = cx.update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Default::default(),
+                            size: size(px(dimensions.0), px(dimensions.1)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+                )
+                .unwrap()
+            });
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("library", cx);
+                window.render_frame(cx);
+                window.click("local", cx);
+                window.render_frame(cx);
+                // 空曲库就地给出添加入口。
+                if view.read(cx).visible_tracks(cx).is_empty() {
+                    assert!(window.try_find("empty-import-folder").is_some());
+                }
+                use_demos_as_local_files(&view, cx);
+                window.render_frame(cx);
+                assert!(window.try_find("empty-import-folder").is_none());
+                // 播放、入队、排序与添加在同一行，两个基准窗口都不折行。
+                let play = window.find("play-all").bounds();
+                let add = window.find("library-add").bounds();
+                assert_eq!(
+                    play.center().y,
+                    window.find("enqueue-all").bounds().center().y
+                );
+                assert_eq!(
+                    play.center().y,
+                    window.find("library-sort").bounds().center().y
+                );
+                assert_eq!(play.center().y, add.center().y);
+                assert!(add.origin.x > play.origin.x);
+                // 添加与排序两个菜单互斥；点外部与 Esc 只关菜单。
+                window.click("library-add", cx);
+                assert!(view.read(cx).library_add_open);
+                window.render_frame(cx);
+                assert!(window.try_find(("library-add-option", 1usize)).is_some());
+                window.click("menu-scrim", cx);
+                assert!(!view.read(cx).library_add_open);
+                window.render_frame(cx);
+                window.click("library-sort", cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).library_sort_open);
+                view.update(cx, |view, cx| {
+                    view.close_menus();
+                    view.library_add_open = true;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let focus = view.read(cx).focus.clone();
+                focus.dispatch_action(&crate::shortcuts::Dismiss, window, cx);
+                assert!(!view.read(cx).library_add_open);
+                assert!(!view.read(cx).playback_state.snapshot.playing);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
     fn queue_and_mute_actions_through_real_controls(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = cx.update(|cx| {
@@ -5362,7 +6059,14 @@ mod ui_tests {
                 view.home_hover = Some(("track", 3));
             });
             window.render_frame(cx);
-            window.click(("remove-local", 3usize), cx);
+            // 本地文件操作在右键菜单里；打开菜单本身不播放、不改队列。
+            assert!(window.try_find(("remove-local", 3usize)).is_none());
+            window.right_click(("track", 3usize), cx);
+            assert!(view.read(cx).track_menu.is_some());
+            assert!(!view.read(cx).playback_state.snapshot.playing);
+            window.render_frame(cx);
+            window.click(("track-menu-item", 4usize), cx);
+            assert!(view.read(cx).track_menu.is_none());
             assert!(view.read(cx).visible_tracks(cx).is_empty());
             assert_eq!(view.read(cx).playback_state.queue.len(), 1);
             assert!(!view.read(cx).playback_state.snapshot.playing);
@@ -5446,6 +6150,174 @@ mod ui_tests {
                 );
                 assert!(view.online_results.is_empty(), "旧账号回执不能覆盖新账号");
             });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn collection_header_arrives_before_tracks_and_row_menu_never_leaks_clicks(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{CollectionPreview, library::demo_tracks, providers::PlaylistPage};
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        let preview = |title: &str| CollectionPreview {
+            kind: "歌单",
+            title: title.into(),
+            creator: "测试".into(),
+            cover_url: None,
+            count: Some(3),
+        };
+        cx.update_window(handle, |_, window, cx| {
+            let tracks = demo_tracks();
+            view.update(cx, |view, cx| {
+                view.filter = Filter::Netease;
+                view.home = false;
+                // 另一项仍在读取时，新的打开不会发起，也不带入它的摘要。
+                view.playlist_loading = true;
+                view.collection_preview = Some(preview("先点的歌单"));
+                view.open_playlist_with(preview("后点的歌单"), window, cx);
+                assert_eq!(
+                    view.collection_preview.as_ref().unwrap().title,
+                    "先点的歌单"
+                );
+            });
+            window.render_frame(cx);
+            // 曲目未到：页头已在，播放按钮禁用，曲目区是骨架。
+            assert!(window.try_find("collection-header").is_some());
+            assert!(window.try_find(("track-skeleton", 7usize)).is_some());
+            assert!(window.try_find(("track", 0usize)).is_none());
+            window.click("play-all", cx);
+            assert!(view.read(cx).playback_state.queue.is_empty());
+            view.update(cx, |view, _| {
+                view.playlist_loading = false;
+                view.accept_playlist_page(
+                    PlaylistPage {
+                        title: "平台返回的标题".into(),
+                        cover_url: None,
+                        creator: "测试".into(),
+                        total: Some(3),
+                        loaded: 3,
+                        skipped: 0,
+                        limited: false,
+                        tracks: tracks.clone(),
+                        next: None,
+                    },
+                    false,
+                );
+                // 读完且无异常：没有页脚。
+                assert!(!view.playlist_incomplete());
+            });
+            window.render_frame(cx);
+            assert!(window.try_find(("track-skeleton", 0usize)).is_none());
+            assert!(window.try_find("more-playlist").is_none());
+            let header = window.find("collection-header").bounds();
+
+            // 右键与“更多”打开同一个菜单；点外部只关菜单，不落到行上播放。
+            window.right_click(("track", 1usize), cx);
+            assert_eq!(view.read(cx).track_menu.as_ref().unwrap().index, 1);
+            window.render_frame(cx);
+            assert_eq!(window.find("collection-header").bounds(), header);
+            assert!(window.try_find(("track-menu-item", 2usize)).is_some());
+            assert!(
+                window.try_find(("track-menu-item", 3usize)).is_none(),
+                "在线曲目没有本地文件操作"
+            );
+            window.click("menu-scrim", cx);
+            assert!(view.read(cx).track_menu.is_none());
+            assert!(view.read(cx).playback_state.queue.is_empty());
+
+            view.update(cx, |view, _| view.home_hover = Some(("track", 2)));
+            window.render_frame(cx);
+            window.click(("track-more", 2usize), cx);
+            assert_eq!(view.read(cx).track_menu.as_ref().unwrap().index, 2);
+            assert!(view.read(cx).playback_state.queue.is_empty());
+            window.render_frame(cx);
+            // “加入队尾”只入队这一首，不开始播放。
+            window.click(("track-menu-item", 1usize), cx);
+            assert!(view.read(cx).track_menu.is_none());
+            view.update(cx, |view, cx| view.receive_playback(window, cx));
+            assert_eq!(view.read(cx).playback_state.queue.len(), 1);
+            assert!(view.read(cx).playback_state.queue[0].same_song(&tracks[2]));
+
+            // Esc 关闭菜单；列表换了之后，旧菜单的操作不落到新列表上。
+            view.update(cx, |view, cx| {
+                view.open_track_menu(0, gpui_kit::point(px(9000.0), px(9000.0)), cx)
+            });
+            window.render_frame(cx);
+            let menu = window.find("track-menu").bounds();
+            let viewport = window.viewport_size();
+            assert!(menu.right() <= viewport.width && menu.bottom() <= viewport.height);
+            let focus = view.read(cx).focus.clone();
+            focus.dispatch_action(&crate::shortcuts::Dismiss, window, cx);
+            assert!(view.read(cx).track_menu.is_none());
+            view.update(cx, |view, cx| {
+                view.open_track_menu(0, gpui_kit::point(px(10.0), px(10.0)), cx);
+                let stale = view.track_menu.take();
+                view.replace_online_results(vec![tracks[1].clone()]);
+                view.track_menu = stale;
+                view.run_track_menu(crate::TrackMenuAction::Enqueue, window, cx);
+                view.receive_playback(window, cx);
+                assert!(view.track_menu.is_none());
+                assert_eq!(view.playback_state.queue.len(), 1);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn discovery_loading_stays_plain_and_stale_preview_or_menu_is_dropped(cx: &mut TestAppContext) {
+        use crate::{CollectionPreview, OnlineSource, library::demo_tracks};
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            // 推荐入口读取中：还不知道返回曲目还是歌单列表，不预设集合页头与曲目骨架。
+            view.update(cx, |view, _| {
+                view.filter = Filter::Netease;
+                view.home = false;
+                view.discovery_title = Some("推荐歌单".into());
+                view.discovery_loading = true;
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("collection-header").is_none());
+            assert!(window.try_find(("track-skeleton", 0usize)).is_none());
+
+            // 账号变化后，原先点开的卡片摘要不再留在页头。
+            view.update(cx, |view, cx| {
+                view.discovery_loading = false;
+                view.collection_preview = Some(CollectionPreview {
+                    kind: "歌单",
+                    title: "旧账号的歌单".into(),
+                    creator: String::new(),
+                    cover_url: None,
+                    count: None,
+                });
+                view.account_changed(OnlineSource::Netease, "已退出", window, cx);
+                assert!(view.collection_preview.is_none());
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("collection-header").is_none());
+
+            // 菜单打开时在别处右键：只关闭菜单，不播放也不入队。
+            view.update(cx, |view, cx| {
+                view.replace_online_results(demo_tracks());
+                view.open_track_menu(0, gpui_kit::point(px(10.0), px(10.0)), cx);
+            });
+            window.render_frame(cx);
+            window.right_click("menu-scrim", cx);
+            assert!(view.read(cx).track_menu.is_none());
+            assert!(view.read(cx).playback_state.queue.is_empty());
+            assert!(!view.read(cx).playback_state.snapshot.playing);
         })
         .unwrap();
     }

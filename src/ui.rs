@@ -3,7 +3,7 @@
 //! 数值为 DESIGN.md 的初始建议，未经真实窗口校准；组件只引用这里的语义变量。
 use crate::control::Control;
 use crate::motion::{self, MotionExt, Swap};
-use gpui_kit::component::{Icon, Theme, ThemeMode};
+use gpui_kit::component::{Icon, Theme, ThemeMode, h_flex};
 use gpui_kit::{prelude::*, *};
 use std::borrow::Cow;
 
@@ -157,9 +157,9 @@ impl Palette {
                 dark,
                 solid,
                 contrast,
-                deck: c(if solid { 0x2a2a2dff } else { 0x2e2e33d9 }),
+                deck: c(if solid { 0x2a2a2dff } else { 0x2c2c318c }),
                 content: c(0x1c1c1eff),
-                fill: c(0x2c2c2eff),
+                fill: c(if solid { 0x2c2c2eff } else { 0xffffff12 }),
                 glass: c(if solid { 0x2c2c2fff } else { 0x2a2a2ed1 }),
                 glass_edge: c(if contrast { 0xffffff66 } else { 0xffffff1c }),
                 glass_highlight: c(if solid { 0xffffff14 } else { 0xffffff2e }),
@@ -188,9 +188,9 @@ impl Palette {
                 dark,
                 solid,
                 contrast,
-                deck: c(if solid { 0xf0f0f3ff } else { 0xeeeef2e6 }),
+                deck: c(if solid { 0xf0f0f3ff } else { 0xf4f4f7a6 }),
                 content: c(0xffffffff),
-                fill: c(0xf2f2f5ff),
+                fill: c(if solid { 0xf2f2f5ff } else { 0x0000000d }),
                 glass: c(if solid { 0xf7f7f9ff } else { 0xfcfcfdd6 }),
                 glass_edge: c(if contrast { 0x0000004d } else { 0x00000014 }),
                 glass_highlight: c(0xffffffe6),
@@ -413,6 +413,19 @@ fn apply_component_theme(p: &Palette, cx: &mut App) {
 
 // 返回本地时区的（日, 时）；取不到时区时按 UTC。
 pub fn local_day_hour(secs: u64) -> (u32, u32) {
+    let (_, day, _, hour) = local_calendar(secs);
+    (day, hour)
+}
+
+/// 页头日期，例如“11月11日 周三”。
+pub fn local_date_label(secs: u64) -> String {
+    let (month, day, weekday, _) = local_calendar(secs);
+    let weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][weekday as usize % 7];
+    format!("{month}月{day}日 {weekday}")
+}
+
+/// 本地时区的（月、日、星期、时）；星期 0 为周日。
+fn local_calendar(secs: u64) -> (u32, u32, u32, u32) {
     #[cfg(unix)]
     {
         #[repr(C)]
@@ -437,7 +450,12 @@ pub fn local_day_hour(secs: u64) -> (u32, u32) {
         // SAFETY: localtime_r 只写入调用方提供的结构体，返回空指针表示失败。
         if !unsafe { localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
             let tm = unsafe { tm.assume_init() };
-            return (tm.mday as u32, tm.hour as u32);
+            return (
+                tm.mon as u32 + 1,
+                tm.mday as u32,
+                tm.wday as u32,
+                tm.hour as u32,
+            );
         }
     }
     let days = secs / 86_400;
@@ -448,7 +466,10 @@ pub fn local_day_hour(secs: u64) -> (u32, u32) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     (
+        (if mp < 10 { mp + 3 } else { mp - 9 }) as u32,
         (doy - (153 * mp + 2) / 5 + 1) as u32,
+        // 1970-01-01 是周四。
+        ((days + 4) % 7) as u32,
         ((secs % 86_400) / 3600) as u32,
     )
 }
@@ -646,6 +667,66 @@ pub fn segment_indicator(
         ])
         .when(!visible, |indicator| indicator.opacity(0.0))
         .slide_to(id, left, |indicator, left| indicator.left(px(2.0 + left)))
+}
+
+/// 内容区分段控件的一段；选中由 `segmented` 的滑动指示器表达，已选项的悬停蒙层减半。
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    width: f32,
+    cx: &App,
+) -> Control {
+    let p = palette(cx);
+    Control::new(id, cx)
+        .when(selected, |item| {
+            item.surface(p.hover.opacity(0.5), p.pressed)
+        })
+        .foreground(if selected { p.text } else { p.secondary })
+        .hover_foreground(p.text)
+        .w(px(width))
+        .h(px(SEGMENT_HEIGHT))
+        .rounded(px(6.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .child(label),
+        )
+        .accessibility_label(label)
+        .toggled(selected)
+}
+
+pub const SEGMENT_HEIGHT: f32 = 26.0;
+
+/// 内容区统一的分段容器：填充底、圆角 8，各段等宽紧排，指示器滑到选中项。
+/// 工具栏导航另用玻璃容器，那是功能层与内容层的区别。
+pub fn segmented(
+    indicator: &'static str,
+    selected: Option<usize>,
+    width: f32,
+    items: Vec<Control>,
+    p: &Palette,
+) -> Div {
+    h_flex()
+        .relative()
+        .flex_shrink_0()
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(p.fill)
+        .child(segment_indicator(
+            indicator,
+            selected.unwrap_or(0) as f32 * width,
+            width,
+            px(6.0),
+            selected.is_some(),
+            p,
+        ))
+        .children(items)
 }
 
 /// 玻璃功能层：半透明底、顶部高光、细边与柔和悬浮阴影。GPUI 不能模糊窗口内的内容，
@@ -981,6 +1062,12 @@ mod tests {
         assert_eq!(super::greeting(11), "早上好");
         assert_eq!(super::greeting(17), "下午好");
         assert_eq!(super::greeting(18), "晚上好");
+        // 2023-11-14 22:13 UTC，周二；本地时区可能已到次日。
+        let label = super::local_date_label(1_700_000_000);
+        assert!(
+            ["11月14日 周二", "11月15日 周三"].contains(&label.as_str()),
+            "{label}"
+        );
         let (day, hour) = super::local_day_hour(1_700_000_000);
         assert!((1..=31).contains(&day) && hour < 24);
     }
