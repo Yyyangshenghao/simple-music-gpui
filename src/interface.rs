@@ -181,6 +181,16 @@ pub(crate) enum HomeReply {
 }
 
 impl HomePart {
+    fn failed(self, error: String) -> HomeReply {
+        match self {
+            Self::Recommendations => HomeReply::Recommendations(Err(error)),
+            Self::Daily => HomeReply::Daily(Err(error)),
+            Self::Radar => HomeReply::Radar(Err(error)),
+            Self::Charts => HomeReply::Charts(Err(error)),
+            Self::NewSongs => HomeReply::NewSongs(Err(error)),
+        }
+    }
+
     fn load(
         self,
         providers: &Providers,
@@ -1039,12 +1049,16 @@ impl MusicDemo {
             for part in parts {
                 let providers = providers.clone();
                 let canceled = cancel.clone();
-                let reply = io_pool::run(move || {
-                    if canceled.load(Ordering::Relaxed) || !providers.is_current(source, epoch) {
-                        return None;
-                    }
-                    Some(part.load(&providers, source, epoch, &canceled))
-                })
+                let reply = io_pool::run_or(
+                    move || {
+                        if canceled.load(Ordering::Relaxed) || !providers.is_current(source, epoch)
+                        {
+                            return None;
+                        }
+                        Some(part.load(&providers, source, epoch, &canceled))
+                    },
+                    || Some(part.failed(io_pool::BUSY.into())),
+                )
                 .await;
                 let Some(reply) = reply else {
                     completed = false;

@@ -130,7 +130,7 @@ impl ArtworkCache {
         if !self.begin_request(&key, cx) {
             return None;
         }
-        let task = crate::io_pool::run(move || load(DiskCache::global(), url, size));
+        let task = crate::io_pool::run_or(move || load(DiskCache::global(), url, size), || Err(()));
         cx.spawn(async move |cache, cx| {
             let result = task.await;
             cache

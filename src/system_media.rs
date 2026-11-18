@@ -4,7 +4,7 @@
 //! 前台任务，避免在 GPUI 持有 App 借用时重入。
 use crate::transport::{self, Command, NowPlaying, Presenter, Update};
 use block2::RcBlock;
-use gpui_kit::{App, AsyncApp};
+use gpui_kit::{App, AsyncApp, Task};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -247,6 +247,7 @@ impl NowPlayingCenter {
 struct SystemMedia {
     menu: StatusMenu,
     center: NowPlayingCenter,
+    cover_task: Option<Task<()>>,
 }
 
 impl SystemMedia {
@@ -258,19 +259,15 @@ impl SystemMedia {
                 Update::Show(now) => Some(now),
             };
             system.menu.show(now.as_ref());
-            let wanted = now
-                .as_ref()
-                .and_then(|now| now.cover_url.clone())
-                .filter(|url| {
-                    system
-                        .center
-                        .cover
-                        .as_ref()
-                        .is_none_or(|(loaded, _)| loaded != url)
-                });
-            if let Some(url) = &wanted {
-                system.center.cover = Some((url.clone(), None));
-            }
+            let url = now.as_ref().and_then(|now| now.cover_url.as_deref());
+            let previous = system.center.cover.as_ref().map(|(url, _)| url.as_str());
+            let wanted = if url == previous {
+                None
+            } else {
+                system.cover_task = None;
+                system.center.cover = url.map(|url| (url.to_owned(), None));
+                url.map(str::to_owned)
+            };
             system.center.current = now;
             system.center.publish();
             wanted
@@ -279,27 +276,31 @@ impl SystemMedia {
             return;
         };
         // 封面失败只是少一张图，不重试：同一 url 已记为处理过。
-        let this = this.clone();
-        let task = crate::io_pool::run({
-            let url = url.clone();
-            move || crate::artwork::cover_bytes(&url)
-        });
-        cx.spawn(async move |_| {
-            let Ok(bytes) = task.await else {
+        let system = Rc::downgrade(this);
+        this.borrow_mut().cover_task = Some(cx.spawn(async move |_| {
+            let request_url = url.clone();
+            let result = crate::io_pool::run_or(
+                move || crate::artwork::cover_bytes(&request_url),
+                || Err(()),
+            )
+            .await;
+            let Some(system) = system.upgrade() else {
                 return;
             };
-            let mut system = this.borrow_mut();
+            let mut system = system.borrow_mut();
             if system
                 .center
                 .cover
                 .as_ref()
                 .is_some_and(|(loaded, _)| *loaded == url)
             {
-                system.center.cover = Some((url, artwork_from(&bytes)));
-                system.center.publish();
+                system.cover_task = None;
+                if let Ok(bytes) = result {
+                    system.center.cover = Some((url, artwork_from(&bytes)));
+                    system.center.publish();
+                }
             }
-        })
-        .detach();
+        }));
     }
 }
 
@@ -370,6 +371,7 @@ pub fn install(cx: &mut App) {
     register_commands(&app);
     let system = Rc::new(RefCell::new(SystemMedia {
         menu: StatusMenu::new(app, mtm),
+        cover_task: None,
         center: NowPlayingCenter {
             // SAFETY: 主线程读取系统单例。
             center: unsafe { MPNowPlayingInfoCenter::defaultCenter() },

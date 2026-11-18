@@ -22,6 +22,7 @@ struct Results<T> {
     error: Option<String>,
     /// 每次发起递增，迟到的旧回执不覆盖新结果。
     sequence: u64,
+    task: Option<Task<()>>,
     /// 卡片结果：平台声明还有下一页、下一页页码与“加载更多”的状态。单曲不分页。
     more: bool,
     next_page: usize,
@@ -38,6 +39,7 @@ impl<T> Default for Results<T> {
             loading: false,
             error: None,
             sequence: 0,
+            task: None,
             more: false,
             next_page: 0,
             loading_more: false,
@@ -52,6 +54,7 @@ impl<T> Results<T> {
     }
 
     fn begin(&mut self, query: &str, epoch: u64) -> u64 {
+        self.task = None;
         self.sequence += 1;
         self.query = query.to_string();
         self.epoch = epoch;
@@ -75,6 +78,7 @@ impl<T> Results<T> {
         if self.sequence != sequence {
             return false;
         }
+        self.task = None;
         self.loading = false;
         if !current_account {
             self.epoch = u64::MAX;
@@ -104,6 +108,7 @@ impl Results<SearchCard> {
         if self.sequence != sequence {
             return false;
         }
+        self.task = None;
         let append = self.loading_more;
         self.loading = false;
         self.loading_more = false;
@@ -384,9 +389,13 @@ impl MusicDemo {
         cx: &mut Context<Self>,
     ) {
         let providers = self.providers.clone();
-        let task = io_pool::run(move || providers.search_cards(source, kind, &query, page, epoch));
-        cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
+        let Some(cards) = self.search_page.card_results_mut(source, kind) else {
+            return;
+        };
+        cards.task = Some(cx.spawn_in(window, async move |view, cx| {
+            let result =
+                io_pool::run(move || providers.search_cards(source, kind, &query, page, epoch))
+                    .await;
             view.update(cx, |this, cx| {
                 let current = this.providers.is_current(source, epoch);
                 if let Some(cards) = this.search_page.card_results_mut(source, kind) {
@@ -395,8 +404,7 @@ impl MusicDemo {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -534,16 +542,15 @@ impl MusicDemo {
         }
         let query = self.search_page.query.clone();
         let providers = self.providers.clone();
-        let task = io_pool::run(move || providers.search(source, &query, epoch));
-        cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
-            view.update(cx, |this, cx| {
-                this.finish_search(source, sequence, epoch, result);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.search_page.results[source.index()].task =
+            Some(cx.spawn_in(window, async move |view, cx| {
+                let result = io_pool::run(move || providers.search(source, &query, epoch)).await;
+                view.update(cx, |this, cx| {
+                    this.finish_search(source, sequence, epoch, result);
+                    cx.notify();
+                })
+                .ok();
+            }));
         cx.notify();
     }
 

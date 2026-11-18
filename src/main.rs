@@ -559,6 +559,8 @@ struct MusicDemo {
 
 impl Drop for MusicDemo {
     fn drop(&mut self) {
+        self.lyrics_sequence.fetch_add(1, Ordering::Relaxed);
+        self.lyrics_search_sequence.fetch_add(1, Ordering::Relaxed);
         if let Some(cancel) = &self.import_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -5284,15 +5286,17 @@ fn restore_saved_login(cx: &mut App) {
         let netease = netease.ok().flatten().map(|(_, epoch)| epoch);
         let qishui = qishui.then_some(());
         if netease.is_some() || qishui.is_some() {
-            let _ = io_pool::run(move || {
-                if let Some(epoch) = netease {
-                    let _ = providers.verify_restored(epoch);
-                }
-                if qishui.is_some() {
-                    providers.qishui.verify_restored();
-                }
-            })
-            .await;
+            // 启动核验每次只做一批，不能因交互请求拥堵而静默跳过。
+            background
+                .spawn(async move {
+                    if let Some(epoch) = netease {
+                        let _ = providers.verify_restored(epoch);
+                    }
+                    if qishui.is_some() {
+                        providers.qishui.verify_restored();
+                    }
+                })
+                .await;
             cx.update(|cx| cx.refresh_windows());
         }
     })
@@ -5348,6 +5352,43 @@ mod ui_tests {
     use super::{Filter, MusicDemo};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+
+    #[gpui_kit::test]
+    fn reopening_windows_releases_view_and_artwork_but_keeps_playback(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let playback = cx.update(|cx| super::AppServices::ensure(cx).playback);
+        for _ in 0..3 {
+            let (handle, view) = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| MusicDemo::new(window, cx))
+                })
+                .unwrap()
+            });
+            let weak_view = view.downgrade();
+            let (artwork, lyrics_sequence, search_sequence) = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    let view = view.read(cx);
+                    let released = (
+                        view.artwork.downgrade(),
+                        view.lyrics_sequence.clone(),
+                        view.lyrics_search_sequence.clone(),
+                    );
+                    window.remove_window();
+                    released
+                })
+                .unwrap();
+            let order = std::sync::atomic::Ordering::Relaxed;
+            let previous = (lyrics_sequence.load(order), search_sequence.load(order));
+            cx.update(|_| drop(view));
+            cx.run_until_parked();
+            assert!(weak_view.upgrade().is_none());
+            assert!(artwork.upgrade().is_none());
+            assert_ne!(lyrics_sequence.load(order), previous.0);
+            assert_ne!(search_sequence.load(order), previous.1);
+            cx.update(|cx| assert_eq!(super::AppServices::ensure(cx).playback, playback));
+        }
+    }
 
     #[gpui_kit::test]
     fn home_preview_is_bounded_and_player_controls_stay_centered(cx: &mut TestAppContext) {
