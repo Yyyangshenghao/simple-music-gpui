@@ -544,6 +544,15 @@ pub(crate) fn menu_frame(content: impl IntoElement, progress: f32) -> Div {
         .child(content)
 }
 
+/// 从侧边按钮旁展开的浮层：淡入并自锚点一侧滑出短距离，退场原路收回。
+pub(crate) fn flyout_frame(content: impl IntoElement, progress: f32) -> Div {
+    div()
+        .relative()
+        .left(px(-MENU_SHIFT * 2.0 * (1.0 - progress)))
+        .opacity(progress)
+        .child(content)
+}
+
 /// 回执：从下方升入，退场时原路返回。
 pub(crate) fn notice_frame(content: impl IntoElement, progress: f32) -> Div {
     div()

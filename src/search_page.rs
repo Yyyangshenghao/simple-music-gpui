@@ -1,26 +1,181 @@
 //! 搜索页：同一关键词在各平台独立搜索、分别保留结果；未搜索时展示最近搜索与平台热搜。
 //! 结果只在本次运行内保留，不写入存档；只有提交过的关键词作为“最近搜索”写入存档，可逐条或全部清除。
 use super::interface::{
-    CONTENT_MAX, HEADER_GAP, PAGE_BOTTOM, PAGE_TOP, SECTION_GAP, SECTION_HEAD_GAP, empty_state,
-    notice, page_title, section_header, track_skeleton,
+    CONTENT_MAX, GRID_GAP, HEADER_GAP, PAGE_BOTTOM, PAGE_TOP, SECTION_GAP, SECTION_HEAD_GAP,
+    card_columns, card_height, card_skeleton, empty_state, notice, page_title, section_header,
+    track_skeleton,
 };
 use super::*;
+use crate::providers::{CARD_MAX_PAGES, CardPage, SearchCard, SearchKind};
 use std::array;
 
 /// 搜索页空状态显示的最近搜索条数；存档保留更多，便于去重后仍有内容。
 const RECENT_SHOWN: usize = 12;
 
-/// 单个平台对当前关键词的搜索结果。
-#[derive(Default)]
-struct Results {
+/// 单个平台、单个分类对当前关键词的搜索结果。
+struct Results<T> {
     /// 这份结果对应的关键词与账号 epoch；与当前不一致时需要重搜。
     query: String,
     epoch: u64,
-    tracks: Vec<Track>,
+    items: Vec<T>,
     loading: bool,
     error: Option<String>,
     /// 每次发起递增，迟到的旧回执不覆盖新结果。
     sequence: u64,
+    /// 卡片结果：平台声明还有下一页、下一页页码与“加载更多”的状态。单曲不分页。
+    more: bool,
+    next_page: usize,
+    loading_more: bool,
+    more_error: Option<String>,
+}
+
+impl<T> Default for Results<T> {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            epoch: 0,
+            items: Vec::new(),
+            loading: false,
+            error: None,
+            sequence: 0,
+            more: false,
+            next_page: 0,
+            loading_more: false,
+            more_error: None,
+        }
+    }
+}
+
+impl<T> Results<T> {
+    fn needs(&self, query: &str, epoch: u64) -> bool {
+        !query.is_empty() && !self.loading && (self.query != query || self.epoch != epoch)
+    }
+
+    fn begin(&mut self, query: &str, epoch: u64) -> u64 {
+        self.sequence += 1;
+        self.query = query.to_string();
+        self.epoch = epoch;
+        self.items.clear();
+        self.error = None;
+        self.loading = true;
+        self.more = false;
+        self.next_page = 0;
+        self.loading_more = false;
+        self.more_error = None;
+        self.sequence
+    }
+
+    /// 接收回执；序号过期的旧请求不改变任何状态。账号已变化时只结束加载，等待按新账号重搜。
+    fn finish(
+        &mut self,
+        sequence: u64,
+        current_account: bool,
+        result: Result<Vec<T>, String>,
+    ) -> bool {
+        if self.sequence != sequence {
+            return false;
+        }
+        self.loading = false;
+        if !current_account {
+            self.epoch = u64::MAX;
+            return false;
+        }
+        match result {
+            Ok(items) => {
+                self.items = items;
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+}
+
+impl Results<SearchCard> {
+    /// 接收一页卡片：首页替换、后续页按 ID 去重追加。旧序号或账号已变化的回执不改变结果。
+    fn finish_page(
+        &mut self,
+        sequence: u64,
+        current_account: bool,
+        result: Result<CardPage, String>,
+    ) -> bool {
+        if self.sequence != sequence {
+            return false;
+        }
+        let append = self.loading_more;
+        self.loading = false;
+        self.loading_more = false;
+        if !current_account {
+            self.epoch = u64::MAX;
+            return false;
+        }
+        match result {
+            Ok(page) => {
+                if !append {
+                    self.items.clear();
+                }
+                for card in page.cards {
+                    if !self.items.iter().any(|existing| existing.id == card.id) {
+                        self.items.push(card);
+                    }
+                }
+                self.more = page.more;
+                self.next_page += 1;
+                true
+            }
+            Err(error) => {
+                if append {
+                    self.more_error = Some(error);
+                } else {
+                    self.error = Some(error);
+                }
+                false
+            }
+        }
+    }
+
+    /// 开始读取下一页；正在读取或没有下一页时返回 None。返回本次序号与页码。
+    fn begin_more(&mut self) -> Option<(u64, usize)> {
+        if self.loading || self.loading_more || !self.more {
+            return None;
+        }
+        self.loading_more = true;
+        self.more_error = None;
+        Some((self.sequence, self.next_page))
+    }
+}
+
+/// 歌手详情的专辑分区：按 30 张一页读取，结果绑定歌手、来源与发起时的账号 epoch。
+pub(crate) struct ArtistAlbums {
+    /// 每次打开歌手详情唯一；重开同一歌手时旧实例的回执靠它丢弃（序号会从 0 重新计）。
+    token: u64,
+    source: OnlineSource,
+    id: String,
+    epoch: u64,
+    /// 当前显示专辑分区（否则为热门歌曲）。
+    pub(crate) albums_tab: bool,
+    albums: Results<SearchCard>,
+    /// 已发起过首次读取；切到专辑分区时才读，失败后由用户重试。
+    started: bool,
+    scroll: UniformListScrollHandle,
+}
+
+impl ArtistAlbums {
+    pub(crate) fn new(source: OnlineSource, id: String, epoch: u64, albums_tab: bool) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            source,
+            id,
+            epoch,
+            albums_tab,
+            albums: Results::default(),
+            started: false,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
 }
 
 /// 单个平台的热搜词；本次运行只自动读取一次，失败后由用户重试。
@@ -35,9 +190,15 @@ struct Hot {
 pub(crate) struct SearchPage {
     /// 当前显示的平台分栏。
     pub(crate) source: OnlineSource,
+    /// 当前显示的结果分类；各平台共用，切平台时保持。
+    pub(crate) kind: SearchKind,
     /// 最近一次提交的关键词；空串表示显示热搜。
     pub(crate) query: String,
-    results: [Results; 2],
+    results: [Results<Track>; 2],
+    /// 歌单、专辑、歌手三类卡片结果，按平台与分类分别保留。
+    cards: [[Results<SearchCard>; 3]; 2],
+    /// 卡片网格的滚动位置；换分类或重搜时回到顶部。
+    cards_scroll: UniformListScrollHandle,
     hot: [Hot; 2],
     /// 上一帧是否渲染在搜索页；用于在离开的那一帧交还搜索框焦点。
     rendered_search: bool,
@@ -47,8 +208,11 @@ impl SearchPage {
     pub(crate) fn new(source: OnlineSource) -> Self {
         Self {
             source,
+            kind: SearchKind::Songs,
             query: String::new(),
             results: array::from_fn(|_| Results::default()),
+            cards: array::from_fn(|_| array::from_fn(|_| Results::default())),
+            cards_scroll: UniformListScrollHandle::new(),
             hot: array::from_fn(|_| Hot::default()),
             rendered_search: false,
         }
@@ -56,21 +220,39 @@ impl SearchPage {
 
     /// 当前平台分栏的结果。
     pub(crate) fn tracks(&self) -> &[Track] {
-        &self.results[self.source.index()].tracks
+        &self.results[self.source.index()].items
     }
 
     /// 所有平台分栏的结果，用于同步喜欢状态。
     pub(crate) fn tracks_mut(&mut self) -> impl Iterator<Item = &mut Track> {
         self.results
             .iter_mut()
-            .flat_map(|results| results.tracks.iter_mut())
+            .flat_map(|results| results.items.iter_mut())
     }
 
+    /// 卡片分类在数组中的位置；单曲没有卡片。
+    fn card_slot(kind: SearchKind) -> Option<usize> {
+        kind.index().checked_sub(1)
+    }
+
+    fn card_results(&self, source: OnlineSource, kind: SearchKind) -> Option<&Results<SearchCard>> {
+        Some(&self.cards[source.index()][Self::card_slot(kind)?])
+    }
+
+    fn card_results_mut(
+        &mut self,
+        source: OnlineSource,
+        kind: SearchKind,
+    ) -> Option<&mut Results<SearchCard>> {
+        Some(&mut self.cards[source.index()][Self::card_slot(kind)?])
+    }
+
+    /// 当前平台与分类是否需要按当前关键词（重新）搜索。
     fn needs_search(&self, source: OnlineSource, epoch: u64) -> bool {
-        let results = &self.results[source.index()];
-        !self.query.is_empty()
-            && !results.loading
-            && (results.query != self.query || results.epoch != epoch)
+        match self.card_results(source, self.kind) {
+            Some(cards) => cards.needs(&self.query, epoch),
+            None => self.results[source.index()].needs(&self.query, epoch),
+        }
     }
 
     fn needs_hot(&self, source: OnlineSource) -> bool {
@@ -78,20 +260,12 @@ impl SearchPage {
         self.query.is_empty() && !hot.loading && !hot.loaded
     }
 
-    /// 开始一次搜索，返回本次的序号。
+    /// 开始一次单曲搜索，返回本次的序号。
     fn begin(&mut self, source: OnlineSource, epoch: u64) -> u64 {
         let query = self.query.clone();
-        let results = &mut self.results[source.index()];
-        results.sequence += 1;
-        results.query = query;
-        results.epoch = epoch;
-        results.tracks.clear();
-        results.error = None;
-        results.loading = true;
-        results.sequence
+        self.results[source.index()].begin(&query, epoch)
     }
 
-    /// 接收回执；序号过期的旧请求不改变任何状态。账号已变化时只结束加载，等待按新账号重搜。
     fn finish(
         &mut self,
         source: OnlineSource,
@@ -99,25 +273,15 @@ impl SearchPage {
         current_account: bool,
         result: Result<Vec<Track>, String>,
     ) -> bool {
-        let results = &mut self.results[source.index()];
-        if results.sequence != sequence {
-            return false;
-        }
-        results.loading = false;
-        if !current_account {
-            results.epoch = u64::MAX;
-            return false;
-        }
-        match result {
-            Ok(tracks) => {
-                results.tracks = tracks;
-                true
-            }
-            Err(error) => {
-                results.error = Some(error);
-                false
-            }
-        }
+        self.results[source.index()].finish(sequence, current_account, result)
+    }
+
+    /// 开始一次卡片搜索；网格回到顶部。
+    fn begin_cards(&mut self, source: OnlineSource, kind: SearchKind, epoch: u64) -> Option<u64> {
+        let query = self.query.clone();
+        let sequence = self.card_results_mut(source, kind)?.begin(&query, epoch);
+        self.cards_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        Some(sequence)
     }
 }
 
@@ -142,9 +306,176 @@ impl MusicDemo {
         }
         self.search_page.query = query;
         if !self.search_page.query.is_empty() {
-            self.run_search(self.search_page.source, window, cx);
+            self.run_current_search(self.search_page.source, window, cx);
         }
         cx.notify();
+    }
+
+    /// 按当前分类发起搜索：单曲进曲目列表，其余进卡片网格。
+    fn run_current_search(
+        &mut self,
+        source: OnlineSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.search_page.kind {
+            SearchKind::Songs => self.run_search(source, window, cx),
+            kind => self.run_card_search(source, kind, window, cx),
+        }
+    }
+
+    /// 切换结果分类；该分类没有当前关键词的结果时由渲染补搜。
+    fn select_search_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
+        if self.search_page.kind == kind {
+            return;
+        }
+        self.search_page.kind = kind;
+        self.search_page
+            .cards_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.rebuild_track_list();
+        cx.notify();
+    }
+
+    fn run_card_search(
+        &mut self,
+        source: OnlineSource,
+        kind: SearchKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.providers.epoch(source);
+        let Some(sequence) = self.search_page.begin_cards(source, kind, epoch) else {
+            return;
+        };
+        let query = self.search_page.query.clone();
+        self.fetch_cards(source, kind, sequence, 0, epoch, query, window, cx);
+    }
+
+    /// 卡片结果的下一页；结果追加到当前列表，失败只在网格底部提示重试。
+    fn load_more_cards(
+        &mut self,
+        source: OnlineSource,
+        kind: SearchKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(results) = self.search_page.card_results_mut(source, kind) else {
+            return;
+        };
+        let epoch = results.epoch;
+        let query = results.query.clone();
+        let Some((sequence, page)) = results.begin_more() else {
+            return;
+        };
+        self.fetch_cards(source, kind, sequence, page, epoch, query, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_cards(
+        &mut self,
+        source: OnlineSource,
+        kind: SearchKind,
+        sequence: u64,
+        page: usize,
+        epoch: u64,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let providers = self.providers.clone();
+        let task = io_pool::run(move || providers.search_cards(source, kind, &query, page, epoch));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            view.update(cx, |this, cx| {
+                let current = this.providers.is_current(source, epoch);
+                if let Some(cards) = this.search_page.card_results_mut(source, kind) {
+                    cards.finish_page(sequence, current, result);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 切换歌手详情的分区；第一次进入专辑分区时开始读取。
+    pub(crate) fn select_artist_tab(&mut self, albums: bool, cx: &mut Context<Self>) {
+        let Some(artist) = self.artist.as_mut() else {
+            return;
+        };
+        if artist.albums_tab == albums {
+            return;
+        }
+        artist.albums_tab = albums;
+        if albums && !artist.started {
+            self.load_artist_albums(cx);
+        }
+        cx.notify();
+    }
+
+    /// 读取歌手专辑的下一页（首次即第一页）。账号变化后从第一页按新账号重读；
+    /// 重开详情或账号变化后迟到的回执丢弃。
+    pub(crate) fn load_artist_albums(&mut self, cx: &mut Context<Self>) {
+        let Some(artist) = self.artist.as_mut() else {
+            return;
+        };
+        let current_epoch = self.providers.epoch(artist.source);
+        if artist.epoch != current_epoch && !artist.albums.loading && !artist.albums.loading_more {
+            artist.epoch = current_epoch;
+            artist.albums = Results::default();
+            artist.started = false;
+        }
+        let request = if artist.started {
+            artist.albums.begin_more()
+        } else if artist.albums.loading {
+            None
+        } else {
+            artist.started = true;
+            let id = artist.id.clone();
+            Some((artist.albums.begin(&id, artist.epoch), 0))
+        };
+        let Some((sequence, page)) = request else {
+            return;
+        };
+        let (token, source, id, epoch) =
+            (artist.token, artist.source, artist.id.clone(), artist.epoch);
+        let providers = self.providers.clone();
+        let task = io_pool::run(move || providers.artist_albums(source, &id, page * 30, epoch));
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            view.update(cx, |this, cx| {
+                let current = this.providers.is_current(source, epoch);
+                if let Some(artist) = this.artist.as_mut().filter(|artist| artist.token == token) {
+                    let first = !artist.albums.loading_more;
+                    artist.albums.finish_page(sequence, current, result);
+                    if !current && artist.albums.sequence == sequence {
+                        // 账号已变化：提示重试；重试时按新账号从第一页读起。
+                        artist.started = false;
+                        if first {
+                            artist.albums.error = Some("账号会话已变化，请重试".into());
+                        } else {
+                            artist.albums.more_error = Some("账号会话已变化，请重试".into());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 重试歌手专辑：首页失败重新开始，翻页失败重读那一页。
+    fn retry_artist_albums(&mut self, cx: &mut Context<Self>) {
+        if let Some(artist) = self.artist.as_mut()
+            && artist.albums.error.is_some()
+        {
+            artist.started = false;
+        }
+        self.load_artist_albums(cx);
     }
 
     /// 点热搜词：填入搜索框并搜索。
@@ -191,7 +522,7 @@ impl MusicDemo {
             .search_page
             .needs_search(source, self.providers.epoch(source))
         {
-            self.run_search(source, window, cx);
+            self.run_current_search(source, window, cx);
         }
     }
 
@@ -275,22 +606,30 @@ impl MusicDemo {
         let source = self.search_page.source;
         let inner = (width - gutter * 2.0).min(CONTENT_MAX);
         let query = &self.search_page.query;
+        let kind = self.search_page.kind;
         let results = &self.search_page.results[source.index()];
-        let count = results.tracks.len();
-        let has_tracks =
-            !query.is_empty() && !results.loading && results.error.is_none() && count > 0;
+        let cards = self.search_page.card_results(source, kind);
+        let (loading, error, count) = match cards {
+            Some(cards) => (cards.loading, cards.error.as_ref(), cards.items.len()),
+            None => (results.loading, results.error.as_ref(), results.items.len()),
+        };
+        let has_items = !query.is_empty() && !loading && error.is_none() && count > 0;
+        let has_tracks = has_items && kind == SearchKind::Songs;
         // 页头只放关键词、数量与平台；搜索中与失败由正文表达，不写进副标题。
         let title = if query.is_empty() {
             page_title(
                 "搜索",
-                Some(format!("在{}中搜索歌曲或歌手 · ⌘F", source.label())),
+                Some(format!(
+                    "在{}中搜索歌曲、歌单、专辑或歌手 · ⌘F",
+                    source.label()
+                )),
                 &p,
             )
         } else {
             page_title(
                 format!("“{query}”"),
-                Some(if has_tracks {
-                    format!("{count} 首 · {}", source.label())
+                Some(if has_items {
+                    format!("{count} {} · {}", kind.unit(), source.label())
                 } else {
                     source.label().to_string()
                 }),
@@ -349,6 +688,8 @@ impl MusicDemo {
             .or_else(|| self.playback_state.snapshot.error.clone());
         let body = if query.is_empty() {
             self.hot_view(cx)
+        } else if cards.is_some() {
+            self.cards_view(source, kind, inner, cx)
         } else if results.loading {
             // 与结果等尺寸的骨架：表头先到位，结果到达时不跳动。
             v_flex()
@@ -420,10 +761,380 @@ impl MusicDemo {
                     .pt(px(PAGE_TOP))
                     .gap(px(HEADER_GAP))
                     .child(header)
+                    .when(!query.is_empty(), |view| view.child(self.kind_tabs(cx)))
                     .when_some(message, |view, message| view.child(notice(message, &p)))
                     .child(body),
             )
             .into_any_element()
+    }
+
+    /// 结果分类分段：歌曲、歌单、专辑、歌手。
+    fn kind_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        const TAB_WIDTH: f32 = 52.0;
+        let p = ui::palette(cx);
+        let current = self.search_page.kind;
+        h_flex()
+            .flex_shrink_0()
+            .child(ui::segmented(
+                "search-kind-indicator",
+                Some(current.index()),
+                TAB_WIDTH,
+                SearchKind::ALL
+                    .into_iter()
+                    .map(|kind| {
+                        ui::segment(
+                            ("search-kind", kind.index()),
+                            kind.label(),
+                            kind == current,
+                            TAB_WIDTH,
+                            cx,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.select_search_kind(kind, cx)),
+                        )
+                    })
+                    .collect(),
+                &p,
+            ))
+            .into_any_element()
+    }
+
+    /// 歌单、专辑、歌手的封面卡网格；点卡片进入对应来源的详情。
+    fn cards_view(
+        &self,
+        source: OnlineSource,
+        kind: SearchKind,
+        inner: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = ui::palette(cx);
+        let (columns, tile_width) = card_columns(inner);
+        let Some(results) = self.search_page.card_results(source, kind) else {
+            return div().into_any_element();
+        };
+        if results.loading {
+            return h_flex()
+                .flex_wrap()
+                .gap(px(GRID_GAP))
+                .children(
+                    (0..columns * 2).map(|index| {
+                        card_skeleton(("search-card-skeleton", index), tile_width, &p)
+                    }),
+                )
+                .into_any_element();
+        }
+        if let Some(error) = &results.error {
+            return empty_state(
+                "icons/search.svg",
+                "搜索没有完成",
+                error.clone(),
+                Some(
+                    ui::push_button("retry-search", "重新搜索", true, cx).on_click(cx.listener(
+                        move |this, _, window, cx| this.run_card_search(source, kind, window, cx),
+                    )),
+                ),
+                &p,
+            )
+            .into_any_element();
+        }
+        if results.items.is_empty() {
+            return empty_state(
+                "icons/search.svg",
+                format!("未找到相关{}", kind.label()),
+                "可修改关键词，或切换到其他平台查看",
+                None,
+                &p,
+            )
+            .into_any_element();
+        }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.card_grid(
+                "search-card-grid",
+                source,
+                kind,
+                columns,
+                tile_width,
+                |this, source, kind| this.search_page.card_results(source, kind),
+                &self.search_page.cards_scroll,
+                cx,
+            ))
+            .children(self.more_footer(
+                "search-cards",
+                results,
+                Some(CARD_MAX_PAGES * 30),
+                move |this, window, cx| this.load_more_cards(source, kind, window, cx),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// 封面卡网格：每行 `columns` 张，按需渲染；`items` 每帧从视图取最新结果。
+    #[allow(clippy::too_many_arguments)]
+    fn card_grid(
+        &self,
+        id: &'static str,
+        source: OnlineSource,
+        kind: SearchKind,
+        columns: usize,
+        tile_width: f32,
+        items: fn(&Self, OnlineSource, SearchKind) -> Option<&Results<SearchCard>>,
+        scroll: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = items(self, source, kind).map_or(0, |results| results.items.len());
+        uniform_list(
+            id,
+            count.div_ceil(columns),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|row| {
+                        let cards = items(this, source, kind)
+                            .map(|results| {
+                                results
+                                    .items
+                                    .iter()
+                                    .skip(row * columns)
+                                    .take(columns)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        h_flex()
+                            .h(px(card_height(tile_width) + GRID_GAP))
+                            .gap(px(GRID_GAP))
+                            .items_start()
+                            .children(cards.into_iter().enumerate().map(|(offset, card)| {
+                                this.search_card(
+                                    source,
+                                    kind,
+                                    row * columns + offset,
+                                    card,
+                                    tile_width,
+                                    cx,
+                                )
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(scroll)
+        .flex_1()
+        .h_full()
+        .into_any_element()
+    }
+
+    /// 网格底部：有下一页时“加载更多”，翻页失败时说明并重试，到达上限时说明。
+    fn more_footer(
+        &self,
+        id: &'static str,
+        results: &Results<SearchCard>,
+        cap: Option<usize>,
+        load: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = ui::palette(cx);
+        let capped = cap.is_some_and(|cap| !results.more && results.items.len() >= cap);
+        if !results.more && !capped {
+            return None;
+        }
+        let note = if let Some(error) = &results.more_error {
+            error.clone()
+        } else if capped {
+            format!(
+                "最多显示前 {} 条，可修改关键词缩小范围",
+                CARD_MAX_PAGES * 30
+            )
+        } else {
+            format!("已显示 {} 条", results.items.len())
+        };
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(12.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(p.separator)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(p.secondary)
+                        .child(note),
+                )
+                .when(results.more, |row| {
+                    row.child(
+                        ui::push_button(
+                            (id, 0usize),
+                            if results.more_error.is_some() {
+                                "重试"
+                            } else {
+                                "加载更多"
+                            },
+                            false,
+                            cx,
+                        )
+                        .h(px(26.0))
+                        .loading(results.loading_more)
+                        .disabled(results.loading_more)
+                        .on_click(cx.listener(move |this, _, window, cx| load(this, window, cx))),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// 歌手详情的分区：热门歌曲 / 专辑。
+    pub(crate) fn artist_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const TAB_WIDTH: f32 = 72.0;
+        let artist = self.artist.as_ref()?;
+        let p = ui::palette(cx);
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .child(ui::segmented(
+                    "artist-tab-indicator",
+                    Some(usize::from(artist.albums_tab)),
+                    TAB_WIDTH,
+                    [(false, "热门歌曲"), (true, "专辑")]
+                        .into_iter()
+                        .map(|(albums, label)| {
+                            ui::segment(
+                                ("artist-tab", usize::from(albums)),
+                                label,
+                                artist.albums_tab == albums,
+                                TAB_WIDTH,
+                                cx,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_artist_tab(albums, cx)
+                                }),
+                            )
+                        })
+                        .collect(),
+                    &p,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// 歌手的专辑网格；点专辑进入专辑详情，后退回到这里。
+    pub(crate) fn artist_albums_view(&self, inner: f32, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
+        let Some(artist) = self.artist.as_ref() else {
+            return div().into_any_element();
+        };
+        let (columns, tile_width) = card_columns(inner);
+        let results = &artist.albums;
+        if results.loading || (!artist.started && results.items.is_empty()) {
+            return h_flex()
+                .flex_wrap()
+                .gap(px(GRID_GAP))
+                .children(
+                    (0..columns * 2).map(|index| {
+                        card_skeleton(("artist-album-skeleton", index), tile_width, &p)
+                    }),
+                )
+                .into_any_element();
+        }
+        if let Some(error) = &results.error {
+            return empty_state(
+                "icons/triangle-alert.svg",
+                "暂时无法加载专辑",
+                error.clone(),
+                Some(
+                    ui::push_button("artist-albums-retry", "重试", false, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.retry_artist_albums(cx))),
+                ),
+                &p,
+            )
+            .into_any_element();
+        }
+        if results.items.is_empty() {
+            return empty_state(
+                "icons/music.svg",
+                "平台没有返回这位歌手的专辑",
+                "",
+                None,
+                &p,
+            )
+            .into_any_element();
+        }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.card_grid(
+                "artist-album-grid",
+                artist.source,
+                SearchKind::Albums,
+                columns,
+                tile_width,
+                |this, _, _| this.artist.as_ref().map(|artist| &artist.albums),
+                &artist.scroll,
+                cx,
+            ))
+            .children(self.more_footer(
+                "artist-albums",
+                results,
+                None,
+                |this, _, cx| this.load_artist_albums(cx),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn search_card(
+        &self,
+        source: OnlineSource,
+        kind: SearchKind,
+        index: usize,
+        card: SearchCard,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let subtitle = match (kind, card.count) {
+            (SearchKind::Artists, _) | (_, None) => card.subtitle.clone(),
+            (_, Some(count)) if card.subtitle.is_empty() => format!("{count} 首"),
+            (_, Some(count)) => format!("{} · {count} 首", card.subtitle),
+        };
+        let preview = CollectionPreview {
+            kind: match kind {
+                SearchKind::Albums => "专辑",
+                SearchKind::Artists => "歌手",
+                _ => "歌单",
+            },
+            title: card.title.clone(),
+            creator: if kind == SearchKind::Artists {
+                "热门歌曲".into()
+            } else {
+                card.subtitle.clone()
+            },
+            cover_url: card.cover_url.clone(),
+            count: card.count,
+        };
+        let id = card.id;
+        self.cover_card(
+            ("search-card", index),
+            preview.cover_url.as_deref(),
+            card.title.into(),
+            subtitle,
+            width,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let preview = preview.clone();
+            match kind {
+                SearchKind::Albums => {
+                    this.open_library_album(source, id.clone(), preview, window, cx)
+                }
+                SearchKind::Artists => this.open_artist(source, id.clone(), preview, window, cx),
+                _ => this.open_search_playlist(source, id.clone(), preview, window, cx),
+            }
+        }))
     }
 
     /// 未搜索时的正文：最近搜索与热门搜索两个分区，胶囊自动换行，点击即搜。
@@ -636,6 +1347,7 @@ impl MusicDemo {
 mod tests {
     use super::SearchPage;
     use crate::library::{OnlineSource, demo_tracks};
+    use crate::providers::{CardPage, SearchCard, SearchKind};
     use crate::{MusicDemo, Page};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
@@ -677,6 +1389,88 @@ mod tests {
         assert!(page.needs_search(netease, 2));
         page.query = "稻香".into();
         assert!(page.needs_search(qq, 0));
+    }
+
+    fn card(id: &str) -> SearchCard {
+        SearchCard {
+            id: id.into(),
+            title: format!("卡片 {id}"),
+            subtitle: "歌手".into(),
+            cover_url: None,
+            count: Some(3),
+        }
+    }
+
+    #[test]
+    fn card_kinds_keep_results_per_source_and_kind() {
+        let netease = OnlineSource::Netease;
+        let mut page = SearchPage::new(netease);
+        page.query = "晴天".into();
+        page.kind = SearchKind::Albums;
+        assert!(page.needs_search(netease, 0));
+        let old = page.begin_cards(netease, SearchKind::Albums, 0).unwrap();
+        let new = page.begin_cards(netease, SearchKind::Albums, 0).unwrap();
+        assert!(!page.needs_search(netease, 0), "加载中不重复发起");
+        let albums = page.card_results_mut(netease, SearchKind::Albums).unwrap();
+        albums.finish(old, true, Ok(vec![card("1"), card("2")]));
+        assert!(albums.items.is_empty(), "旧序号回执不覆盖新请求");
+        albums.finish(new, true, Ok(vec![card("1")]));
+        assert!(!page.needs_search(netease, 0));
+
+        // 换分类各自补搜，单曲结果与专辑结果互不覆盖。
+        page.kind = SearchKind::Artists;
+        assert!(page.needs_search(netease, 0));
+        page.kind = SearchKind::Songs;
+        assert!(page.needs_search(netease, 0));
+        assert!(page.begin_cards(netease, SearchKind::Songs, 0).is_none());
+        let albums = page.card_results(netease, SearchKind::Albums).unwrap();
+        assert_eq!(albums.items.len(), 1);
+        // 新关键词或账号变化后卡片也过期。
+        page.kind = SearchKind::Albums;
+        assert!(page.needs_search(netease, 1));
+        page.query = "稻香".into();
+        assert!(page.needs_search(netease, 0));
+    }
+
+    fn cards(ids: &[&str], more: bool) -> Result<CardPage, String> {
+        Ok(CardPage {
+            cards: ids.iter().map(|id| card(id)).collect(),
+            more,
+        })
+    }
+
+    #[test]
+    fn card_pages_append_dedupe_and_drop_stale_replies() {
+        let mut results = super::Results::<SearchCard>::default();
+        assert!(results.begin_more().is_none(), "没有首页时不能翻页");
+        let first = results.begin("晴天", 0);
+        results.finish_page(first, true, cards(&["1", "2"], true));
+        assert_eq!(results.items.len(), 2);
+        let (sequence, page) = results.begin_more().unwrap();
+        assert_eq!(page, 1);
+        assert!(results.begin_more().is_none(), "翻页中不重复发起");
+        results.finish_page(sequence, true, cards(&["2", "3"], false));
+        let ids: Vec<_> = results.items.iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3"], "后续页按 ID 去重追加");
+        assert!(!results.more);
+        assert!(results.begin_more().is_none(), "没有下一页");
+
+        // 翻页失败只记在页脚，已显示的结果保留，可重试同一页。
+        let first = results.begin("稻香", 0);
+        results.finish_page(first, true, cards(&["9"], true));
+        let (sequence, page) = results.begin_more().unwrap();
+        results.finish_page(sequence, true, Err("超时".into()));
+        assert_eq!(results.items.len(), 1);
+        assert!(results.error.is_none());
+        assert_eq!(results.more_error.as_deref(), Some("超时"));
+        assert_eq!(results.begin_more().unwrap().1, page, "重试同一页");
+
+        // 翻页途中重新搜索：旧页回执丢弃。
+        let new = results.begin("七里香", 0);
+        assert!(!results.finish_page(sequence, true, cards(&["old"], true)));
+        results.finish_page(new, true, cards(&["7"], false));
+        assert_eq!(results.items[0].id, "7");
+        assert_eq!(results.items.len(), 1);
     }
 
     #[gpui_kit::test]
@@ -741,11 +1535,41 @@ mod tests {
                 window.find("clear-search").bounds().center().y
             );
 
+            // 切到专辑分类：按同一关键词补搜卡片，单曲结果保留；结果卡片可进入专辑详情。
+            window.click(("search-kind", SearchKind::Albums.index()), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("search-card-skeleton", 0usize)).is_some());
+            assert!(
+                window.try_find("play-all").is_none(),
+                "卡片分类不显示播放全部"
+            );
+            view.update(cx, |view, _| {
+                let results = view
+                    .search_page
+                    .card_results_mut(netease, SearchKind::Albums)
+                    .unwrap();
+                assert!(results.loading);
+                let sequence = results.sequence;
+                results.finish(sequence, true, Ok(vec![card("18909")]));
+            });
+            window.render_frame(cx);
+            window.click(("search-card", 0usize), cx);
+            assert!(view.read(cx).page == Page::Library, "点专辑进入详情");
+            assert!(view.read(cx).playlist_loading);
+            window.render_frame(cx);
+            window.click("back", cx);
+            assert!(view.read(cx).page == Page::Search, "返回搜索页");
+            assert!(view.read(cx).search_page.kind == SearchKind::Albums);
+            window.render_frame(cx);
+            window.click(("search-kind", SearchKind::Songs.index()), cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
+
             // 切到 QQ 分栏按同一关键词补搜，网易结果保留。
             window.click("qq", cx);
             window.render_frame(cx);
             assert!(view.read(cx).search_page.results[1].loading);
-            assert_eq!(view.read(cx).search_page.results[0].tracks.len(), count);
+            assert_eq!(view.read(cx).search_page.results[0].items.len(), count);
 
             // 离开再回来，结果仍在；平台分栏沿用最近选择。
             window.click("library", cx);
@@ -811,6 +1635,100 @@ mod tests {
             assert!(view.read(cx).library.read(cx).searches().is_empty());
             window.render_frame(cx);
             assert!(window.try_find(("recent-search", 0usize)).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn artist_albums_tab_pages_and_back_returns_to_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1200.0), px(800.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+            )
+            .unwrap()
+        });
+        let netease = OnlineSource::Netease;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |view, cx| {
+                let preview = crate::CollectionPreview {
+                    kind: "歌手",
+                    title: "歌手甲".into(),
+                    creator: "热门歌曲".into(),
+                    cover_url: None,
+                    count: None,
+                };
+                view.open_artist(netease, "6452".into(), preview, window, cx);
+            });
+            let first_token = view.read(cx).artist.as_ref().unwrap().token;
+            window.render_frame(cx);
+            assert!(view.read(cx).page == Page::Library);
+            assert!(
+                view.read(cx)
+                    .artist
+                    .as_ref()
+                    .is_some_and(|artist| !artist.started)
+            );
+            // 切到专辑分区才开始读取；骨架先到位。
+            window.click(("artist-tab", 1usize), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("artist-album-skeleton", 0usize)).is_some());
+            view.update(cx, |view, _| {
+                let albums = &mut view.artist.as_mut().unwrap().albums;
+                assert!(albums.loading);
+                let sequence = albums.sequence;
+                albums.finish_page(sequence, true, cards(&["18909", "2"], true));
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("artist-albums", 0usize)).is_some(),
+                "有下一页时显示加载更多"
+            );
+            window.click(("artist-albums", 0usize), cx);
+            assert!(view.read(cx).artist.as_ref().unwrap().albums.loading_more);
+            // 点专辑进入详情，后退回到歌手的专辑分区并重新读取。
+            window.click(("search-card", 0usize), cx);
+            assert!(view.read(cx).artist.is_none());
+            assert!(matches!(
+                view.read(cx).detail,
+                Some(crate::Detail::Album { .. })
+            ));
+            window.render_frame(cx);
+            window.click("back", cx);
+            let artist = view.read(cx).artist.as_ref().expect("回到歌手详情");
+            assert_ne!(
+                artist.token, first_token,
+                "重开的歌手详情不接收旧实例的回执"
+            );
+            assert!(artist.albums_tab);
+            assert!(artist.albums.loading);
+            assert!(matches!(
+                view.read(cx).detail,
+                Some(crate::Detail::Artist { .. })
+            ));
+            assert_eq!(
+                view.read(cx)
+                    .collection_preview
+                    .as_ref()
+                    .map(|preview| preview.title.as_str()),
+                Some("歌手甲")
+            );
+            // 前进再回到专辑。
+            window.render_frame(cx);
+            window.click("forward", cx);
+            assert!(matches!(
+                view.read(cx).detail,
+                Some(crate::Detail::Album { .. })
+            ));
         })
         .unwrap();
     }

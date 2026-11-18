@@ -29,7 +29,7 @@
 
 ## 文件与检查
 
-- `src/domain.rs` 为身份与时间边界，`src/playback.rs` 为应用级服务/队列/播放协调，`src/library_state.rs` 为运行内曲库，`src/storage.rs` 为存档读写、`src/persistence.rs` 为保存调度；`src/main.rs` 只持有视图和状态投影，`src/audio.rs` 为音频线程，`src/library.rs` 为曲目/文件逻辑，`src/providers.rs` 及子模块（含 `account.rs` 的账号歌单）为两平台请求，`src/lyrics/` 为歌词模块（解析、网易云/QQ/酷狗/汽水游客取词与同录音匹配），`src/motion.rs` 为全部动效的唯一入口（新增效果放这里，源码扫描测试会拦截散落的动画代码），`src/control.rs` 为统一按钮外壳，`src/shortcuts.rs` 为快捷键与应用菜单，`src/transport.rs` 为窗口外的播放入口与系统推送判定，`src/system_media.rs` 为 macOS 媒体键、“正在播放”与菜单栏图标，`src/perf.rs` 为可开关的性能浮层，`src/io_pool.rs` 为平台网络请求的有界线程池。`scripts/run-demo.sh` 构建并启动 Demo。
+- `src/domain.rs` 为身份与时间边界，`src/playback.rs` 为应用级服务/队列/播放协调，`src/library_state.rs` 为运行内曲库，`src/storage.rs` 为存档读写、`src/persistence.rs` 为保存调度；`src/main.rs` 只持有视图和状态投影，`src/audio.rs` 为音频线程，`src/library.rs` 为曲目/文件逻辑，`src/providers.rs` 及子模块（含 `account.rs` 的账号歌单、`login.rs`/`qq_login.rs` 的网易与 QQ 扫码、`vault.rs` 的会话保存）为两平台请求，`src/lyrics/` 为歌词模块（解析、网易云/QQ/酷狗/汽水游客取词与同录音匹配），`src/motion.rs` 为全部动效的唯一入口（新增效果放这里，源码扫描测试会拦截散落的动画代码），`src/control.rs` 为统一按钮外壳，`src/shortcuts.rs` 为快捷键与应用菜单，`src/transport.rs` 为窗口外的播放入口与系统推送判定，`src/system_media.rs` 为 macOS 媒体键、“正在播放”与菜单栏图标，`src/perf.rs` 为可开关的性能浮层，`src/io_pool.rs` 为平台网络请求的有界线程池。`scripts/run-demo.sh` 构建并启动 Demo。
 - 内部时长/位置/歌词时间用 `Duration`，未知时长用 `Option<Duration>`；平台数字/字符串 ID 在入口按类型解析。暂停、seek 等操作携带原播放会话，平台读取携带发起时的账号 epoch，不在后台执行时改绑新账号。
 - 格式检查 `cargo fmt --check`；逻辑检查 `cargo test --locked`；静态检查 `cargo clippy --locked --all-targets -- -D warnings`。代码检查已恢复，按任务风险与维护者指示执行，不因旧的延期说明阻止已授权检查；启动应用和真实平台验收分别记录。本机 macOS 命令可按开发指南设置 `DEVELOPER_DIR`，不修改系统默认选择。
 - 当前项目不在旧仓库 Git 工作树内；未经明确请求不初始化远端、提交或推送。

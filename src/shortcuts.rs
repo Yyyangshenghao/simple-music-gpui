@@ -125,11 +125,11 @@ impl MusicDemo {
             .on_action(
                 cx.listener(|this, _: &LocateCurrent, window, cx| this.locate_current(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
-                this.go_history(false, cx);
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+                this.go_history(false, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NavigateForward, _, cx| {
-                this.go_history(true, cx);
+            .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
+                this.go_history(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLyrics, window, cx| {
                 if this.lyrics_open || this.current_track().is_some() {
@@ -196,7 +196,13 @@ impl MusicDemo {
 
     /// Esc 逐层返回：先取消确认与浮层，再收起歌词和账号页；没有可关闭的内容时继续传递。
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queue_clear_confirm {
+        if self.qr_open() {
+            self.cancel_qr(window, cx);
+        } else if self.cookie_open {
+            self.cookie_open = false;
+        } else if self.account_open {
+            self.account_open = false;
+        } else if self.queue_clear_confirm {
             self.queue_clear_confirm = false;
         } else if self.more_open {
             self.more_open = false;
@@ -216,8 +222,6 @@ impl MusicDemo {
             self.lyrics_settings_open = false;
         } else if self.lyrics_open {
             self.toggle_lyrics(window, cx);
-        } else if self.account_open {
-            self.toggle_account(window, cx);
         } else {
             cx.propagate();
             return;
@@ -229,18 +233,21 @@ impl MusicDemo {
     /// 关闭所有弹出菜单。
     pub(crate) fn close_menus(&mut self) {
         self.more_open = false;
+        self.account_open = false;
         self.library_sort_open = false;
         self.library_add_open = false;
         self.track_menu = None;
         self.lyrics_picker.open = false;
+        self.lyrics_settings_open = false;
         self.close_collect();
     }
 
     /// 菜单打开时铺在其下的透明遮罩：点外部只关闭菜单，不穿透到底下的曲目行或按钮。
     /// 触发按钮也在遮罩下面，所以再点它同样是关闭，不会关了又开。
     pub(crate) fn menu_scrim(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let picker = self.lyrics_open && self.lyrics_picker.open;
+        let picker = self.lyrics_open && (self.lyrics_picker.open || self.lyrics_settings_open);
         (self.more_open
+            || self.account_open
             || self.library_sort_open
             || self.library_add_open
             || self.track_menu.is_some()
@@ -276,10 +283,9 @@ impl MusicDemo {
             })
     }
 
-    /// 页面上此刻是否真的显示着曲目列表；首页、账号页、歌单列表页和热搜状态都没有。
+    /// 页面上此刻是否真的显示着曲目列表；首页、歌单列表页和热搜状态都没有。
     pub(crate) fn track_list_visible(&self) -> bool {
         !(self.lyrics_open
-            || self.account_open
             || self.user_playlists_open
             || self.discovery_items.is_some()
             || (self.page == Page::Explore && self.home)
@@ -351,6 +357,7 @@ impl MusicDemo {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (self.page as u8, self.filter as u8, self.home).hash(&mut hasher);
         (self.search_page.source == OnlineSource::Netease).hash(&mut hasher);
+        self.search_page.kind.index().hash(&mut hasher);
         self.playlist
             .as_ref()
             .map(|page| page.title.as_str())
@@ -362,12 +369,7 @@ impl MusicDemo {
             self.tracks_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         // 歌词暂时隐藏浏览内容，只有实际换页才重置歌单架、账号与热搜的滚动位置。
-        (
-            self.account_open,
-            self.user_playlists_open,
-            self.library_source,
-        )
-            .hash(&mut hasher);
+        (self.user_playlists_open, self.library_source).hash(&mut hasher);
         let identity = hasher.finish();
         if std::mem::replace(&mut self.browse_identity, identity) != identity {
             self.playlists_scroll = Default::default();
@@ -529,20 +531,60 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn space_does_not_play_a_hidden_list_behind_the_account_page(cx: &mut TestAppContext) {
+    fn account_menu_lists_every_platform_and_login_layers_close_one_by_one(
+        cx: &mut TestAppContext,
+    ) {
         let (handle, view) = open(cx);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            view.update(cx, |view, cx| {
-                view.select_filter(crate::Filter::Netease, cx);
-                view.home = false;
-                view.replace_online_results(crate::library::demo_tracks());
+            // 账号菜单不换页：在任何页面点头像都列出全部平台。
+            window.click("account", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).account_open);
+            for id in ["login-netease", "login-qq", "login-qishui", "cookie-login"] {
+                assert!(window.find(id).visible(), "{id}");
+            }
+            // Cookie 登录是独立的居中弹层，打开时菜单收起。
+            window.click("cookie-login", cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).account_open && view.read(cx).cookie_open);
+            window.find("apply-cookie");
+            window.click("cookie-qq", cx);
+            assert_eq!(view.read(cx).cookie_source, crate::OnlineSource::Qq);
+            window.press("escape", cx);
+            assert!(!view.read(cx).cookie_open);
+
+            // 预置一张已过期的 QQ 扫码弹层，测试不发网络请求。
+            let stale = |method| crate::QrPanel {
+                target: crate::QrTarget::Qq(method),
+                width: 0,
+                modules: std::sync::Arc::new(Vec::new()),
+                phase: crate::QrPhase::Stale("二维码已过期".into()),
+                login: None,
+            };
+            view.update(cx, |view, _| {
                 view.account_open = true;
+                view.qr = Some(stale(crate::QqMethod::Wechat));
             });
             window.render_frame(cx);
-            window.press("space", cx);
-            view.update(cx, |view, cx| view.receive_playback(window, cx));
-            assert!(view.read(cx).playback_state.queue.is_empty());
+            for id in ["qr-dialog", "qr-retry", "qr-method-qq", "qr-method-wechat"] {
+                assert!(window.find(id).visible(), "{id}");
+            }
+            // Esc 先关扫码弹层，再关账号菜单。
+            window.press("escape", cx);
+            assert!(!view.read(cx).qr_open());
+            assert!(view.read(cx).account_open);
+            window.press("escape", cx);
+            assert!(!view.read(cx).account_open);
+            // 点弹层内部不关闭，关闭按钮关闭。
+            view.update(cx, |view, _| view.qr = Some(stale(crate::QqMethod::Qq)));
+            window.render_frame(cx);
+            window.click("qr-status", cx);
+            assert!(view.read(cx).qr_open());
+            window.click("qr-close", cx);
+            assert!(!view.read(cx).qr_open());
+            window.render_frame(cx);
+            assert!(window.try_find("qr-dialog").is_none());
         })
         .unwrap();
     }

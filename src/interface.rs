@@ -30,6 +30,10 @@ pub(crate) const SECTION_HEAD_GAP: f32 = 12.0;
 /// 网格与并排卡片的间距。
 pub(crate) const GRID_GAP: f32 = 16.0;
 /// 边长 44 以下的封面、菜单项。
+/// 歌词工具列：距歌词区左缘的距离、玻璃条内边距，以及浮层的左边界（工具列右侧再留 10）。
+pub(crate) const LYRICS_RAIL_INSET: f32 = 14.0;
+const LYRICS_RAIL_PAD: f32 = 6.0;
+pub(crate) const LYRICS_FLYOUT_LEFT: f32 = LYRICS_RAIL_INSET + 34.0 + LYRICS_RAIL_PAD * 2.0 + 12.0;
 pub(crate) const RADIUS_XS: f32 = 6.0;
 /// 行、按钮、输入框与边长 45～96 的封面。
 pub(crate) const RADIUS_SM: f32 = 8.0;
@@ -487,6 +491,21 @@ pub(crate) fn name_matches<'a>(needle: &str, fields: impl IntoIterator<Item = &'
 }
 
 /// 听歌台所占的左栏宽度，含卡片四周的留白。
+/// 把歌词版本、歌词设置这类浮层放到工具列右侧并垂直居中；绘制在点外部关闭的遮罩之上。
+pub(crate) fn lyrics_flyout(panel: impl IntoElement, progress: f32) -> AnyElement {
+    deferred(
+        v_flex()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(LYRICS_FLYOUT_LEFT))
+            .justify_center()
+            .child(motion::flyout_frame(panel, progress)),
+    )
+    .with_priority(2)
+    .into_any_element()
+}
+
 fn deck_width(width: f32) -> f32 {
     if width < 1200.0 { 280.0 } else { 308.0 }
 }
@@ -670,7 +689,8 @@ fn source_filter(source: OnlineSource) -> Filter {
 
 impl MusicDemo {
     pub(crate) fn push_history(&mut self) {
-        self.navigation_back.push((self.page, self.filter));
+        let detail = self.current_detail();
+        self.navigation_back.push((self.page, self.filter, detail));
         if self.navigation_back.len() > 32 {
             self.navigation_back.remove(0);
         }
@@ -679,7 +699,7 @@ impl MusicDemo {
 
     /// 一级导航“为你推荐”：回到当前平台的推荐首页。
     fn open_explore(&mut self, cx: &mut Context<Self>) {
-        if self.page == Page::Explore && self.home && !self.account_open {
+        if self.page == Page::Explore && self.home {
             return;
         }
         self.push_history();
@@ -695,7 +715,7 @@ impl MusicDemo {
 
     /// 资料库二级分类。
     fn open_section(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        if self.page == Page::Library && self.filter == filter && !self.account_open {
+        if self.page == Page::Library && self.filter == filter {
             return;
         }
         self.push_history();
@@ -703,7 +723,12 @@ impl MusicDemo {
         self.library_sort_open = false;
     }
 
-    pub(crate) fn go_history(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(crate) fn go_history(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.lyrics_open && !forward {
             self.close_lyrics(cx);
             return;
@@ -719,9 +744,9 @@ impl MusicDemo {
         } else {
             self.navigation_back.pop()
         };
-        if let Some((page, filter)) = route {
+        if let Some((page, filter, detail)) = route {
             self.close_lyrics(cx);
-            let current = (self.page, self.filter);
+            let current = (self.page, self.filter, self.current_detail());
             if forward {
                 self.navigation_back.push(current);
             } else {
@@ -730,8 +755,20 @@ impl MusicDemo {
             self.select_filter(filter, cx);
             self.page = page;
             self.home = page == Page::Explore;
+            if let Some(detail) = detail {
+                self.show_detail(detail, window, cx);
+            }
             cx.notify();
         }
+    }
+
+    /// 当前详情及其分区状态，用于写入返回历史。
+    fn current_detail(&self) -> Option<Detail> {
+        let mut detail = self.detail.clone()?;
+        if let Detail::Artist { albums, .. } = &mut detail {
+            *albums = self.artist.as_ref().is_some_and(|artist| artist.albums_tab);
+        }
+        Some(detail)
     }
 
     /// 侧栏中应标为选中的资料库分类；从歌单架打开的歌单详情仍归属原分类。
@@ -744,7 +781,7 @@ impl MusicDemo {
         }
         self.navigation_back
             .last()
-            .map(|(_, filter)| *filter)
+            .map(|(_, filter, _)| *filter)
             .filter(|filter| matches!(filter, Filter::Playlists | Filter::Collected))
     }
 
@@ -770,7 +807,7 @@ impl MusicDemo {
             return;
         }
         let filter = source_filter(source);
-        if self.filter == filter && self.home && !self.account_open {
+        if self.filter == filter && self.home {
             return;
         }
         self.select_filter(filter, cx);
@@ -833,24 +870,18 @@ impl MusicDemo {
         cx.notify();
     }
 
+    /// 右上角头像按钮：展开或收起账号菜单。菜单不换页，底下的页面与播放照常。
     pub(crate) fn toggle_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_lyrics(cx);
-        if self.selected_source().is_none() {
-            let filter = source_filter(self.library_source);
-            self.push_history();
-            self.select_filter(filter, cx);
-        }
-        self.cancel_qishui_qr();
-        self.track_menu = None;
-        self.account_open = !self.account_open;
-        self.user_playlists_open = false;
-        // 关闭时 Cookie 输入框随面板消失，焦点不能留在它上面。
+        let open = !self.account_open;
+        self.close_menus();
+        self.account_open = open;
+        // 按钮不夺焦点；交还主视图，Esc 才是关菜单。
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn on_home_route(&self) -> bool {
-        self.page == Page::Explore && self.home && !self.account_open
+        self.page == Page::Explore && self.home
     }
 
     pub(crate) fn cancel_home(&mut self) {
@@ -1208,9 +1239,7 @@ impl MusicDemo {
             ("explore", "为你推荐", Page::Explore),
             ("library", "资料库", Page::Library),
         ];
-        let selected = items
-            .iter()
-            .position(|(_, _, page)| *page == self.page && !self.account_open);
+        let selected = items.iter().position(|(_, _, page)| *page == self.page);
         let indicator = ui::segment_indicator(
             "nav-indicator",
             selected.unwrap_or(0) as f32 * item_width,
@@ -1366,8 +1395,8 @@ impl MusicDemo {
         let compact = width < 820.0;
         let can_back =
             !self.navigation_back.is_empty() || (self.page == Page::Explore && !self.home);
-        let source = self.selected_source().unwrap_or(self.library_source);
-        let signed_in = self.providers.has_cookie(source);
+        // 任一平台已登录即点亮状态点；各平台的明细在菜单里。
+        let signed_in = self.any_signed_in();
         h_flex()
             .id("toolbar")
             .h(px(TOOLBAR_HEIGHT))
@@ -1382,7 +1411,9 @@ impl MusicDemo {
                             .disabled(!can_back)
                             .accessibility_label("后退")
                             .tooltip("后退")
-                            .on_click(cx.listener(|this, _, _, cx| this.go_history(false, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go_history(false, window, cx)
+                            })),
                     )
                     .child(
                         ui::icon_button(
@@ -1396,7 +1427,9 @@ impl MusicDemo {
                         .disabled(self.navigation_forward.is_empty())
                         .accessibility_label("前进")
                         .tooltip("前进")
-                        .on_click(cx.listener(|this, _, _, cx| this.go_history(true, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.go_history(true, window, cx)),
+                        ),
                     ),
             )
             .child(self.nav_bar(compact, cx))
@@ -1435,20 +1468,12 @@ impl MusicDemo {
                             p.tertiary
                         }),
                 )
-                .accessibility_label(format!(
-                    "{}账号，{}",
-                    source.label(),
-                    if signed_in { "已登录" } else { "未登录" }
-                ))
-                .tooltip(format!(
-                    "{} · {}",
-                    source.label(),
-                    if signed_in {
-                        "已登录"
-                    } else {
-                        "未登录，点击登录"
-                    }
-                ))
+                .accessibility_label(if signed_in {
+                    "账号，已登录"
+                } else {
+                    "账号，未登录"
+                })
+                .tooltip("账号")
                 .toggled(self.account_open)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_account(window, cx))),
             )
@@ -1459,7 +1484,7 @@ impl MusicDemo {
     /// Esc 清空。搜索是目的明确的操作，不与推荐、资料库并列成一级分段。
     fn toolbar_search(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let active = self.page == Page::Search && !self.account_open;
+        let active = self.page == Page::Search;
         div()
             .w(px(if compact { 168.0 } else { 232.0 }))
             .flex_shrink_0()
@@ -2283,9 +2308,8 @@ impl MusicDemo {
                     )
                     .child(
                         ui::push_button("home-login", "登录", true, cx).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.account_open = true;
-                                cx.notify();
+                            move |this, _, window, cx| {
+                                this.start_qr(crate::QrTarget::for_source(source), window, cx);
                             },
                         )),
                     )
@@ -2727,7 +2751,7 @@ impl MusicDemo {
         cx.notify();
     }
 
-    fn open_library_album(
+    pub(crate) fn open_library_album(
         &mut self,
         source: OnlineSource,
         id: String,
@@ -2736,6 +2760,121 @@ impl MusicDemo {
         cx: &mut Context<Self>,
     ) {
         self.push_history();
+        self.show_detail(
+            Detail::Album {
+                source,
+                id,
+                preview,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 歌手详情：以歌单详情的形状展示热门歌曲，另有可分页的专辑分区。
+    pub(crate) fn open_artist(
+        &mut self,
+        source: OnlineSource,
+        id: String,
+        preview: CollectionPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_history();
+        let detail = Detail::Artist {
+            source,
+            id,
+            preview,
+            albums: false,
+        };
+        self.show_detail(detail, window, cx);
+    }
+
+    /// 从搜索结果进入平台歌单：切到该平台的详情并逐页读取整单，返回时回到搜索页。
+    pub(crate) fn open_search_playlist(
+        &mut self,
+        source: OnlineSource,
+        id: String,
+        preview: CollectionPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_history();
+        self.show_detail(
+            Detail::Playlist {
+                source,
+                id,
+                preview,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 打开（或从历史重新打开）一个平台详情；不写返回历史。
+    fn show_detail(&mut self, detail: Detail, window: &mut Window, cx: &mut Context<Self>) {
+        match detail.clone() {
+            Detail::Playlist {
+                source,
+                id,
+                preview,
+            } => {
+                self.select_filter(source_filter(source), cx);
+                self.page = Page::Library;
+                self.playlist_input
+                    .update(cx, |input, cx| input.set_value(id, window, cx));
+                self.open_playlist_with(preview, window, cx);
+            }
+            Detail::Album {
+                source,
+                id,
+                preview,
+            } => {
+                self.open_remote_collection(
+                    source,
+                    preview,
+                    window,
+                    cx,
+                    move |providers, epoch| providers.open_album(source, &id, epoch),
+                );
+            }
+            Detail::Artist {
+                source,
+                id,
+                preview,
+                albums,
+            } => {
+                let artist_id = id.clone();
+                self.open_remote_collection(
+                    source,
+                    preview,
+                    window,
+                    cx,
+                    move |providers, epoch| providers.open_artist(source, &artist_id, epoch),
+                );
+                let epoch = self.providers.epoch(source);
+                self.artist = Some(crate::search_page::ArtistAlbums::new(
+                    source, id, epoch, albums,
+                ));
+                if albums {
+                    self.load_artist_albums(cx);
+                }
+            }
+        }
+        self.detail = Some(detail);
+    }
+
+    /// 打开一次性读取完整的平台合集（专辑、歌手热门歌曲）；结果绑定发起时的分类与账号。
+    fn open_remote_collection(
+        &mut self,
+        source: OnlineSource,
+        preview: CollectionPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        load: impl FnOnce(&providers::Providers, u64) -> Result<providers::PlaylistPage, String>
+        + Send
+        + 'static,
+    ) {
         self.select_filter(source_filter(source), cx);
         self.page = Page::Library;
         self.home = false;
@@ -2744,7 +2883,7 @@ impl MusicDemo {
         let sequence = self.search_sequence;
         let epoch = self.providers.epoch(source);
         let providers = self.providers.clone();
-        let task = io_pool::run(move || providers.open_album(source, &id, epoch));
+        let task = io_pool::run(move || load(&providers, epoch));
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             view.update(cx, |this, cx| {
@@ -2780,14 +2919,13 @@ impl MusicDemo {
             return empty_state(
                 "icons/circle-user.svg",
                 format!("登录{}后查看收藏的专辑", source.label()),
-                "在音源与账号中登录后，可读取平台收藏。",
+                "扫码登录后，可读取平台收藏。",
                 Some(
                     ui::push_button("library-login", "去登录", true, cx).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                        move |this, _, window, cx| {
                             this.push_history();
                             this.select_filter(source_filter(source), cx);
-                            this.account_open = true;
-                            cx.notify();
+                            this.start_qr(crate::QrTarget::for_source(source), window, cx);
                         },
                     )),
                 ),
@@ -3130,11 +3268,10 @@ impl MusicDemo {
                 "登录只影响平台歌单与推荐；本地音乐和正在播放的内容不受影响。",
                 Some(
                     ui::push_button("library-login", "去登录", true, cx).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                        move |this, _, window, cx| {
                             this.push_history();
                             this.select_filter(source_filter(source), cx);
-                            this.account_open = true;
-                            cx.notify();
+                            this.start_qr(crate::QrTarget::for_source(source), window, cx);
                         },
                     )),
                 ),
@@ -3662,16 +3799,14 @@ impl MusicDemo {
         let opening = self.playlist_loading && self.playlist.is_none();
         let preview = self.collection_preview.as_ref();
         // 歌单、专辑、每日推荐等曲目集合共用一个页头；账号页与歌单列表用普通标题。
-        let plain = self.account_open || self.user_playlists_open || self.discovery_items.is_some();
+        let plain = self.user_playlists_open || self.discovery_items.is_some();
         let collection = !plain
             && (self.playlist.is_some()
                 || preview.is_some()
                 || opening
                 // 推荐入口可能返回曲目，也可能返回歌单列表；曲目到了才用集合页头。
                 || (self.discovery_title.is_some() && count > 0));
-        let title = if self.account_open {
-            "音源与账号".to_string()
-        } else if self.user_playlists_open {
+        let title = if self.user_playlists_open {
             "我的歌单".to_string()
         } else if let Some(page) = &self.playlist {
             page.title.clone()
@@ -3915,17 +4050,9 @@ impl MusicDemo {
                 .flex_shrink_0()
                 .into_any_element()
         };
-        let body = if let Some(source) = source.filter(|_| self.account_open) {
-            div()
-                .id("account-scroll")
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.browse_scroll)
-                .child(self.account_panel(source, cx))
-                .into_any_element()
+        let artist_albums = self.artist.as_ref().is_some_and(|artist| artist.albums_tab);
+        let body = if artist_albums {
+            self.artist_albums_view(inner, cx)
         } else {
             let list = if self.discovery_items.is_some() {
                 self.discovery_list(inner, cx)
@@ -4013,6 +4140,7 @@ impl MusicDemo {
                     .pt(px(PAGE_TOP))
                     .gap(px(HEADER_GAP))
                     .child(header)
+                    .children(self.artist_tabs(cx))
                     .when(self.importing, |view| {
                         view.child(
                             notice("正在选择或扫描音乐；已有曲库仍可播放", &p).child(
@@ -4713,10 +4841,7 @@ impl MusicDemo {
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         let deck = deck_width(width);
         let main_width = width - deck;
-        let home = self.page == Page::Explore
-            && self.home
-            && !self.account_open
-            && self.selected_source().is_some();
+        let home = self.page == Page::Explore && self.home && self.selected_source().is_some();
         let gutter = content_gutter(main_width);
         let lyrics_reveal = motion::lyrics_reveal_progress(self.lyrics_open, window, cx);
         let closing_lyrics = !self.lyrics_open && lyrics_reveal > 0.0;
@@ -4749,7 +4874,7 @@ impl MusicDemo {
                 "page-{:?}-{}-{}",
                 self.page as u8, self.filter as u8, home as u8
             );
-            let content = if self.page == Page::Search && !self.account_open {
+            let content = if self.page == Page::Search {
                 self.search_view(gutter, main_width, cx)
             } else if home {
                 self.home_view(main_width, cx)
@@ -4785,7 +4910,7 @@ impl MusicDemo {
             })
             .when(self.lyrics_open || closing_lyrics, |main| {
                 main.child(motion::reveal_lyrics(
-                    self.lyrics_view(gutter, deck, width, window, cx),
+                    self.lyrics_view(gutter, deck, width, height, window, cx),
                     px(main_width),
                     lyrics_reveal,
                     &p,
@@ -4825,7 +4950,10 @@ impl MusicDemo {
             .child(main)
             .children(notice)
             .children(self.menu_scrim(cx))
-            .children(self.track_menu_view(window, cx));
+            .children(self.track_menu_view(window, cx))
+            .children(self.account_menu(window, cx))
+            .children(self.cookie_dialog(window, cx))
+            .children(self.qr_dialog(window, cx));
         self.with_shortcuts(root, cx).into_any_element()
     }
 
@@ -5098,22 +5226,228 @@ impl MusicDemo {
         )
     }
 
-    /// 歌词占满右栏，顶部只保留歌词设置和收起按钮。背景与窗口层同一张模糊封面，
+    /// 歌词占满右栏；歌词工具（版本、设置、翻译、音译、收起）竖排在左缘、紧靠听歌台，
+    /// 版本与设置的浮层从这一列旁边展开。背景与窗口层同一张模糊封面，
     /// 按整窗尺寸左移 `offset` 对齐，揭开过程中与听歌台下方的背景无缝相接。
     fn lyrics_view(
         &self,
         gutter: f32,
         offset: f32,
         window_width: f32,
+        height: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let lp = ui::lyrics_palette(ui::palette(cx));
+        let has_translation = self
+            .lyrics
+            .lines
+            .iter()
+            .any(|line| !line.translation.is_empty());
+        let has_romanization = self
+            .lyrics
+            .lines
+            .iter()
+            .any(|line| !line.romanization.is_empty());
+        // 翻译、音译的开关始终占位：这首歌没有对应内容时置灰，其余按钮的位置不随歌曲变化。
+        let quick = |id: &'static str,
+                     label: &'static str,
+                     name: &'static str,
+                     on: bool,
+                     available: bool,
+                     cx: &App| {
+            let on = on && available;
+            let hint = if !available {
+                format!("这份歌词没有{name}")
+            } else if on {
+                format!("隐藏{name}")
+            } else {
+                format!("显示{name}")
+            };
+            Control::new(id, cx)
+                .surface(lp.hover, lp.pressed)
+                .foreground(if on { lp.text } else { lp.secondary })
+                .hover_foreground(lp.text)
+                .when(on, |button| button.bg(lp.selection))
+                .p_0()
+                .size(px(34.0))
+                .rounded(px(17.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .label(label)
+                .accessibility_label(hint.clone())
+                .tooltip(hint)
+                .toggled(on)
+                .disabled(!available)
+        };
+        // 上下边缘的消隐带：把背景按位置分条重画在歌词之上，越靠边越不透明，歌词像融进背景。
+        // 手动浏览时让出底部（那里有“回到当前句”）。
+        const FADE_STEPS: usize = 8;
+        const FADE_STEP: f32 = 11.0;
+        const FADE_TOP: f32 = 0.0;
+        let (fade_base, fade_image, scrim_top, scrim_bottom) = self.lyrics_backdrop_layers(cx);
+        let fade_strip = |edge: usize, step: usize| {
+            // step 0 最靠边、最不透明。
+            let alpha = 1.0 - (step as f32 + 0.5) / FADE_STEPS as f32;
+            let y = if edge == 0 {
+                FADE_TOP + FADE_STEP * step as f32
+            } else {
+                height - FADE_STEP * (step + 1) as f32
+            };
+            let mid = y + FADE_STEP / 2.0;
+            // 背景是“模糊图 + 上浅下深的黑色遮罩”两层。逐层透明度不等于整组透明度，
+            // 所以分别重画：图用 alpha，遮罩用换算后的 beta，没有歌词的地方叠完与原背景一致，不出条纹。
+            let alpha = alpha * alpha.sqrt();
+            let scrim = scrim_top + (scrim_bottom - scrim_top) * (mid / height).clamp(0.0, 1.0);
+            let beta = scrim * alpha / (1.0 - scrim + scrim * alpha);
+            div()
+                .id(("lyrics-fade", edge * FADE_STEPS + step))
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(y))
+                .h(px(FADE_STEP))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-y))
+                        .left(px(-offset))
+                        .w(px(window_width))
+                        .h(px(height))
+                        .map(|layer| match fade_image.clone() {
+                            Some(image) => layer.child(
+                                div()
+                                    .absolute()
+                                    .inset(px(-48.0))
+                                    .opacity(alpha)
+                                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                            ),
+                            None => layer.bg(fade_base.opacity(alpha)),
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui_kit::black().opacity(beta)),
+                )
+        };
+        let timed = !self.lyrics.lines.is_empty();
+        let mut fades = Vec::new();
+        if timed {
+            fades.extend((0..FADE_STEPS).map(|step| fade_strip(0, step)));
+        }
+        if timed && !self.lyrics_browsing {
+            fades.extend((0..FADE_STEPS).map(|step| fade_strip(1, step)));
+        }
         let searchable = self
             .current_track()
             .is_some_and(|track| !matches!(track.input, AudioInput::Bundled(_)));
         let button = |id: &'static str, icon: &'static str, size: f32, on: bool, cx: &App| {
             ui::immersive_icon_button(id, icon, size, 34.0, on, cx)
         };
+        let origin = self.lyrics.origin.as_ref().map_or_else(
+            || "选择歌词：预览逐字或逐行版本，再确认使用".to_string(),
+            |origin| {
+                format!(
+                    "歌词版本 · 正在使用{}{}歌词",
+                    origin.source.label(),
+                    self.lyrics.format_label()
+                )
+            },
+        );
+        let rail = v_flex()
+            .id("lyrics-rail")
+            .test_support()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(LYRICS_RAIL_INSET))
+            .justify_center()
+            .child(
+                v_flex()
+                    .p(px(LYRICS_RAIL_PAD))
+                    .gap(px(4.0))
+                    .items_center()
+                    .rounded(px(LYRICS_RAIL_PAD + 17.0))
+                    .bg(lp.hover)
+                    .border_1()
+                    .border_color(lp.hover)
+                    .child(
+                        button(
+                            "lyrics-versions",
+                            "icons/list-music.svg",
+                            16.0,
+                            self.lyrics_picker.open,
+                            cx,
+                        )
+                        .accessibility_label("歌词版本")
+                        .tooltip(origin)
+                        .toggled(self.lyrics_picker.open)
+                        .disabled(!searchable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_lyric_picker(window, cx);
+                        })),
+                    )
+                    .child(
+                        button(
+                            "lyrics-settings",
+                            "icons/settings-2.svg",
+                            16.0,
+                            self.lyrics_settings_open,
+                            cx,
+                        )
+                        .accessibility_label("歌词设置")
+                        .tooltip("歌词设置：时间偏移、翻译与音译")
+                        .toggled(self.lyrics_settings_open)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let open = !this.lyrics_settings_open;
+                            // 设置与歌词版本两个浮层互斥。
+                            this.close_menus();
+                            this.lyrics_settings_open = open;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        quick(
+                            "lyrics-translation-quick",
+                            "译",
+                            "翻译",
+                            self.lyrics_translation,
+                            has_translation,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lyrics_translation = !this.lyrics_translation;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        quick(
+                            "lyrics-romanization-quick",
+                            "音",
+                            "音译",
+                            self.lyrics_romanization,
+                            has_romanization,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lyrics_romanization = !this.lyrics_romanization;
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().w(px(18.0)).h(px(1.0)).my(px(3.0)).bg(lp.selection))
+                    .child(
+                        button("hide-lyrics", "icons/chevron-left.svg", 18.0, false, cx)
+                            .accessibility_label("收起歌词")
+                            .tooltip("收起歌词 · Esc")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_lyrics(window, cx);
+                            })),
+                    ),
+            );
         v_flex()
             .id("lyrics-view")
             .test_support()
@@ -5135,8 +5469,9 @@ impl MusicDemo {
                     .relative()
                     .size_full()
                     .min_h_0()
-                    .px(px(gutter))
-                    .pt(px(12.0))
+                    // 左侧给工具列留位，窄窗口下歌词也不会压到按钮。
+                    .pl(px(gutter.max(LYRICS_FLYOUT_LEFT)))
+                    .pr(px(gutter))
                     .pb(px(20.0))
                     .items_center()
                     .child(
@@ -5145,118 +5480,24 @@ impl MusicDemo {
                             .max_w(px(880.0))
                             .flex_1()
                             .min_h_0()
-                            .gap(px(12.0))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .justify_end()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.0))
-                                            .text_color(
-                                                ui::lyrics_palette(ui::palette(cx)).secondary,
-                                            )
-                                            .child(self.lyrics.origin.as_ref().map_or_else(
-                                                String::new,
-                                                |origin| {
-                                                    format!(
-                                                        "{} · {}歌词",
-                                                        origin.source.label(),
-                                                        self.lyrics.format_label()
-                                                    )
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        button(
-                                            "lyrics-versions",
-                                            "icons/list-music.svg",
-                                            16.0,
-                                            self.lyrics_picker.open,
-                                            cx,
-                                        )
-                                        .accessibility_label("歌词版本")
-                                        .tooltip("选择歌词：预览逐字或逐行版本，再确认使用")
-                                        .toggled(self.lyrics_picker.open)
-                                        .disabled(!searchable)
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.toggle_lyric_picker(window, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        button(
-                                            "lyrics-settings",
-                                            "icons/settings-2.svg",
-                                            16.0,
-                                            self.lyrics_settings_open,
-                                            cx,
-                                        )
-                                        .accessibility_label("歌词设置")
-                                        .tooltip("歌词设置：偏移、翻译与音译")
-                                        .toggled(self.lyrics_settings_open)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.lyrics_settings_open =
-                                                    !this.lyrics_settings_open;
-                                                // 设置与歌词版本两个浮层互斥。
-                                                this.lyrics_picker.open = false;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        button(
-                                            "hide-lyrics",
-                                            "icons/chevron-down.svg",
-                                            18.0,
-                                            false,
-                                            cx,
-                                        )
-                                        .accessibility_label("收起歌词")
-                                        .tooltip("收起歌词 · Esc")
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.toggle_lyrics(window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(self.lyrics_panel(window, cx)),
+                            .child(self.lyrics_panel(cx)),
                     ),
             )
+            .children(fades)
+            .child(rail)
+            .children(self.lyric_picker(window, cx))
+            .children(self.lyric_settings(window, cx))
             .into_any_element()
     }
 
     /// 歌词背景：曲目色压暗作底，封面模糊图换歌时淡入，再叠上下加深的遮罩保证白字可读。
     /// 减少透明度时只保留实色底，不加载模糊图。
     fn lyrics_backdrop(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
-        let track = self.current_track();
-        let tint = Hsla::from(rgb(track.map_or(0x3a3a3c, |track| track.color)));
-        let base = Hsla {
-            s: tint.s.min(0.45),
-            l: 0.16,
-            a: 1.0,
-            ..tint
-        };
-        let url = track.and_then(|track| track.cover_url.clone());
-        let image = url.as_deref().filter(|_| !p.solid).and_then(|url| {
-            self.artwork
-                .update(cx, |cache, cx| cache.get(url, ArtworkSize::Backdrop, cx))
-        });
+        let (base, image, top, bottom) = self.lyrics_backdrop_layers(cx);
+        let url = self
+            .current_track()
+            .and_then(|track| track.cover_url.clone());
         let black: Hsla = rgb(0x000000).into();
-        let (top, bottom) = if p.contrast {
-            (0.50, 0.66)
-        } else {
-            (0.30, 0.48)
-        };
         div()
             .absolute()
             .inset_0()
@@ -5278,6 +5519,33 @@ impl MusicDemo {
                 linear_color_stop(black.opacity(bottom), 1.0),
             )))
             .into_any_element()
+    }
+
+    /// 歌词背景的组成：压暗的曲目色、模糊封面（减少透明度或未取到时为空）、遮罩上下两端的不透明度。
+    fn lyrics_backdrop_layers(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (Hsla, Option<Arc<RenderImage>>, f32, f32) {
+        let p = ui::palette(cx);
+        let track = self.current_track();
+        let tint = Hsla::from(rgb(track.map_or(0x3a3a3c, |track| track.color)));
+        let base = Hsla {
+            s: tint.s.min(0.45),
+            l: 0.16,
+            a: 1.0,
+            ..tint
+        };
+        let url = track.and_then(|track| track.cover_url.clone());
+        let image = url.as_deref().filter(|_| !p.solid).and_then(|url| {
+            self.artwork
+                .update(cx, |cache, cx| cache.get(url, ArtworkSize::Backdrop, cx))
+        });
+        let (top, bottom) = if p.contrast {
+            (0.50, 0.66)
+        } else {
+            (0.30, 0.48)
+        };
+        (base, image, top, bottom)
     }
 }
 

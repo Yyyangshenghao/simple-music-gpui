@@ -41,6 +41,11 @@ pub struct LyricWord {
 }
 
 impl LyricLine {
+    /// 间奏行：没有正文，界面画成三个圆点。
+    pub fn interlude(&self) -> bool {
+        self.text.is_empty()
+    }
+
     /// 当前句的逐字填色：把每个字段的进度按字符摊开，返回尚未唱满的字符及其点亮程度（0～1）。
     /// 已唱满的字符不返回，沿用整句颜色。
     pub fn unsung(&self, clock: Duration) -> Vec<(Range<usize>, f32)> {
@@ -150,6 +155,7 @@ impl Lyrics {
         let (main, plain) = parse_lrc(main)?;
         let (translation, _) = parse_lrc(translation)?;
         let (romanization, _) = parse_lrc(romanization)?;
+        // 只有时间没有正文的行是上一句的结束标记，由 `assemble` 换成间奏行或丢弃。
         let main = main
             .into_iter()
             .map(|(time, text)| (time, text, Vec::new()))
@@ -208,6 +214,16 @@ impl Lyrics {
         fn worded(line: &WordLine) -> &str {
             &line.1
         }
+        let millis = |value: i64| Duration::from_millis(value.max(0) as u64);
+        let breaks: Vec<Duration> = main
+            .iter()
+            .filter(|(_, text, _)| text.trim().is_empty())
+            .map(|(time, ..)| millis(*time))
+            .collect();
+        let main: Vec<WordLine> = main
+            .into_iter()
+            .filter(|(_, text, _)| !text.trim().is_empty())
+            .collect();
         let main = strip_credits(main, worded, title);
         let plain = strip_credits(plain, String::as_str, title);
         let translation = strip_credits(translation, timed, "");
@@ -234,7 +250,6 @@ impl Lyrics {
         for (((time, text, words), translation), romanization) in
             main.into_iter().zip(translation).zip(romanization)
         {
-            let millis = |value: i64| Duration::from_millis(value.max(0) as u64);
             let line = LyricLine {
                 time: millis(time),
                 text,
@@ -256,7 +271,7 @@ impl Lyrics {
             lines.push(line);
         }
         Ok(Self {
-            lines,
+            lines: with_interludes(lines, &breaks),
             plain,
             instrumental: false,
             origin: None,
@@ -293,6 +308,40 @@ impl Lyrics {
         let end = duration + Duration::from_secs(3);
         self.lines.iter().all(|line| line.time <= end)
     }
+}
+
+/// 间奏至少这么长才单独占一行。
+const INTERLUDE_MIN: Duration = Duration::from_secs(5);
+
+/// 在长间奏处插入没有正文的间奏行：开头的前奏，以及上一句结束（逐字歌词取最后一个字的
+/// 结束时间，逐行歌词取平台给出的空白时间行）到下一句之间。短于 `INTERLUDE_MIN` 的空档不插入。
+fn with_interludes(lines: Vec<LyricLine>, breaks: &[Duration]) -> Vec<LyricLine> {
+    let interlude = |time| LyricLine {
+        time,
+        text: String::new(),
+        translation: String::new(),
+        romanization: String::new(),
+        words: Vec::new(),
+    };
+    let mut output = Vec::with_capacity(lines.len() + 2);
+    if lines.first().is_some_and(|line| line.time >= INTERLUDE_MIN) {
+        output.push(interlude(Duration::ZERO));
+    }
+    let mut lines = lines.into_iter().peekable();
+    while let Some(line) = lines.next() {
+        let gap = lines.peek().and_then(|next| {
+            let end = line.words.last().map(|word| word.end).or_else(|| {
+                breaks
+                    .iter()
+                    .copied()
+                    .find(|time| *time > line.time && *time < next.time)
+            })?;
+            (next.time.saturating_sub(end) >= INTERLUDE_MIN).then_some(end)
+        });
+        output.push(line);
+        output.extend(gap.map(interlude));
+    }
+    output
 }
 
 fn is_digits(text: &str) -> bool {
@@ -1008,7 +1057,12 @@ mod tests {
             [00:29.00]故事的小黄花\n[00:33.00]制作人：不是署名而是正文\n[00:40.00]鼓起勇气说：你好\n\
             [04:20.00]录音：某某\n[04:21.00]未经著作权人许可，不得翻唱";
         let lyrics = Lyrics::parse_titled(text, "", "", "晴天").unwrap();
-        let texts: Vec<_> = lyrics.lines.iter().map(|line| line.text.as_str()).collect();
+        // 署名去掉后正文从 29 秒开始，前面是一个前奏间奏行。
+        assert!(lyrics.lines[0].interlude());
+        let texts: Vec<_> = lyrics.lines[1..]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
         assert_eq!(
             texts,
             [
@@ -1088,6 +1142,55 @@ mod tests {
         assert!(lyrics.fits(None));
         let late = Lyrics::parse("[00:10.00]尾声", "", "").unwrap();
         assert!(!late.fits(Some(Duration::from_secs(6))));
+    }
+
+    #[test]
+    fn lrc_drops_timed_lines_without_text() {
+        let lyrics = Lyrics::parse(
+            "[00:01.00]第一句\n[00:05.00]\n[00:06.00]   \n[00:09.00]第二句",
+            "[00:01.00]one\n[00:05.00]\n[00:09.00]two",
+            "",
+        )
+        .unwrap();
+        let lines: Vec<_> = lyrics
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.translation.as_str()))
+            .collect();
+        assert_eq!(lines, [("第一句", "one"), ("第二句", "two")]);
+        // 短空档不占行，期间仍停在上一句。
+        assert_eq!(lyrics.current(Duration::from_secs(7), 0), Some(0));
+    }
+
+    #[test]
+    fn long_gaps_become_interlude_lines() {
+        // 前奏 6 秒；第一句在 10 秒处结束，离下一句 10 秒；没有结束标记的空档不猜。
+        let lrc = "[00:06.00]第一句\n[00:10.00]\n[00:20.00]第二句\n[00:40.00]第三句";
+        let lyrics = Lyrics::parse(lrc, "", "").unwrap();
+        let lines: Vec<_> = lyrics
+            .lines
+            .iter()
+            .map(|line| (line.time.as_secs(), line.text.as_str(), line.interlude()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (0, "", true),
+                (6, "第一句", false),
+                (10, "", true),
+                (20, "第二句", false),
+                (40, "第三句", false),
+            ]
+        );
+        // 逐字歌词用最后一个字的结束时间。
+        let yrc = "[0,1000](0,1000,0)唱\n[9000,1000](9000,1000,0)完";
+        let lyrics = Lyrics::from_yrc(yrc, "", "", "").unwrap();
+        let times: Vec<_> = lyrics
+            .lines
+            .iter()
+            .map(|line| (line.time.as_millis(), line.interlude()))
+            .collect();
+        assert_eq!(times, [(0, false), (1000, true), (9000, false)]);
     }
 
     #[test]

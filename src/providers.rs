@@ -12,7 +12,9 @@ mod login;
 #[cfg(test)]
 mod progressive_probe;
 pub mod qishui;
+mod qq_login;
 mod search;
+pub use search::{CARD_MAX_PAGES, CardPage, SearchCard, SearchKind};
 mod vault;
 pub use account::{UserAlbum, UserPlaylist, UserPlaylistPage};
 use aes::{
@@ -24,6 +26,7 @@ pub(crate) use discovery::NETEASE_RADAR_ID;
 pub use discovery::{DiscoveryContent, DiscoveryPlaylist};
 pub use login::{QrLogin, QrStatus, qr_modules};
 use md5::{Digest, Md5};
+pub use qq_login::{QqMethod, QqQr};
 use reqwest::{
     Url,
     blocking::{Client, Response},
@@ -46,7 +49,7 @@ const MAX_AUDIO: u64 = 96 * 1024 * 1024;
 #[derive(Clone, Default)]
 pub struct Providers {
     sessions: Arc<Mutex<[Session; 2]>>,
-    vault: Arc<OnceLock<vault::VaultLink>>,
+    vaults: Arc<[OnceLock<vault::VaultLink>; 2]>,
     pub qishui: Arc<qishui::QishuiAccount>,
 }
 
@@ -240,9 +243,7 @@ impl Providers {
         session.cookie = cookie;
         session.nickname = None;
         // 导入的 Cookie 未经核验不保存；替换后旧的扫码登录也不应在重启时回来。
-        if source == OnlineSource::Netease {
-            self.vault_send(vault::Op::Delete);
-        }
+        self.vault_send(source, vault::Op::Delete);
         Ok(())
     }
 
@@ -252,15 +253,19 @@ impl Providers {
         session.epoch += 1;
         session.cookie.clear();
         session.nickname = None;
-        if source == OnlineSource::Netease {
-            self.vault_send(vault::Op::Delete);
-        }
+        self.vault_send(source, vault::Op::Delete);
     }
 
     pub fn has_cookie(&self, source: OnlineSource) -> bool {
         !self.sessions.lock().unwrap()[source.index()]
             .cookie
             .is_empty()
+    }
+
+    /// 平台核验过的昵称；游客与仅导入 Cookie 时为空。
+    pub fn nickname(&self, source: OnlineSource) -> Option<String> {
+        let session = self.session(source);
+        session.nickname.filter(|_| !session.cookie.is_empty())
     }
 
     pub fn account_label(&self, source: OnlineSource) -> String {
@@ -444,7 +449,7 @@ impl Providers {
                 }
                 if candidates.is_empty() {
                     return Err(if !qq_playback_ready(cookie) {
-                        "QQ 未返回音频：请导入含完整播放票据的 Cookie；网页登录状态不等于播放授权"
+                        "QQ 未返回音频：请扫码登录 QQ 音乐后重试；歌曲也可能受会员或版权限制"
                     } else {
                         "QQ 未返回音频，可能受会员、购买或版权限制"
                     }
@@ -569,30 +574,8 @@ pub(crate) fn search_tracks(
             )
         }
         OnlineSource::Qq => {
-            let module = "music.search.SearchCgiService";
-            let payload = json!({(module): {"module": module, "method": "DoSearchForQQMusicDesktop", "param": {"search_type": 0, "query": query, "page_num": 1, "num_per_page": 30}}});
-            let mut answer = None;
-            for attempt in 0..5 {
-                if !still_current() {
-                    return Err("账号会话已变化，请重新搜索".into());
-                }
-                let value = qq_request(&payload, "")?;
-                let outer = value["code"].as_i64().unwrap_or(0);
-                let code = if outer != 0 {
-                    outer
-                } else {
-                    value[module]["code"].as_i64().unwrap_or(0)
-                };
-                if code == 0 && value.get(module).is_some() {
-                    answer = Some(value);
-                    break;
-                }
-                if code != 2001 || attempt == 4 {
-                    return Err(format!("QQ 搜索失败（{code}），请稍后重试"));
-                }
-                std::thread::sleep(Duration::from_millis(300));
-            }
-            let value = answer.ok_or("QQ 搜索未返回结果")?;
+            let module = QQ_SEARCH_MODULE;
+            let value = qq_search(0, query, 1, still_current)?;
             map_tracks(
                 source,
                 value[module]
@@ -604,6 +587,40 @@ pub(crate) fn search_tracks(
         }
     };
     Ok(result)
+}
+
+const QQ_SEARCH_MODULE: &str = "music.search.SearchCgiService";
+
+/// QQ 桌面搜索：`search_type` 0 单曲、1 歌手、2 专辑、3 歌单；`page_num` 从 1 开始，每页 30 条。
+/// 上游偶发 2001 时短暂重试；`still_current` 返回 false 即放弃。
+pub(crate) fn qq_search(
+    search_type: u8,
+    query: &str,
+    page_num: usize,
+    still_current: &dyn Fn() -> bool,
+) -> Result<Value, String> {
+    let module = QQ_SEARCH_MODULE;
+    let payload = json!({(module): {"module": module, "method": "DoSearchForQQMusicDesktop", "param": {"search_type": search_type, "query": query, "page_num": page_num, "num_per_page": 30}}});
+    for attempt in 0..5 {
+        if !still_current() {
+            return Err("账号会话已变化，请重新搜索".into());
+        }
+        let value = qq_request(&payload, "")?;
+        let outer = value["code"].as_i64().unwrap_or(0);
+        let code = if outer != 0 {
+            outer
+        } else {
+            value[module]["code"].as_i64().unwrap_or(0)
+        };
+        if code == 0 && value.get(module).is_some() {
+            return Ok(value);
+        }
+        if code != 2001 || attempt == 4 {
+            return Err(format!("QQ 搜索失败（{code}），请稍后重试"));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err("QQ 搜索未返回结果".into())
 }
 
 pub fn map_tracks(source: OnlineSource, songs: &[Value]) -> Vec<Track> {

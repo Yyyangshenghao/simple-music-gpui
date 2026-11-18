@@ -1,15 +1,20 @@
-//! 网易扫码会话保存于数据目录下的独立文件（0600），不进入 state.json。写入/删除在会话锁内按账号版本入队，由专用线程串行执行，
+//! 网易与 QQ 的扫码会话各自保存于数据目录下的独立文件（0600），不进入 state.json。写入/删除在会话锁内按账号版本入队，由专用线程串行执行，
 //! 界面线程不等待磁盘；启动时读取一次，恢复后再由平台核验，网络失败不视为退出。
 use super::{OnlineSource, Providers, Value, json, netease_raw, normalize_cookie};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Sender},
     },
     time::Duration,
 };
 
-const FORMAT: &str = "simple-music-gpui-netease-session";
+fn format(source: OnlineSource) -> &'static str {
+    match source {
+        OnlineSource::Netease => "simple-music-gpui-netease-session",
+        OnlineSource::Qq => "simple-music-gpui-qq-session",
+    }
+}
 const MAX_BYTES: usize = 32 * 1024;
 
 pub trait Vault: Send + Sync {
@@ -27,18 +32,18 @@ impl Vault for FileVault {
         let file = match std::fs::File::open(&self.0) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("无法读取保存的网易云登录，本次需重新登录".into()),
+            Err(_) => return Err("无法读取保存的登录，本次需重新登录".into()),
         };
         let mut bytes = Vec::new();
         file.take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "无法读取保存的网易云登录，本次需重新登录")?;
+            .map_err(|_| "无法读取保存的登录，本次需重新登录")?;
         Ok(Some(bytes))
     }
 
     fn save(&self, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write;
-        let failed = || "网易云登录未能保存，重启后需重新登录".to_string();
+        let failed = || "登录未能保存，重启后需重新登录".to_string();
         let dir = self.0.parent().ok_or_else(failed)?;
         std::fs::create_dir_all(dir).map_err(|_| failed())?;
         // NamedTempFile 在 Unix 上以 0600 创建，替换后保持仅本人可读。
@@ -54,7 +59,7 @@ impl Vault for FileVault {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(format!(
-                "未能删除保存的网易云登录，请手动删除 {}",
+                "未能删除保存的登录，请手动删除 {}",
                 self.0.display()
             )),
         }
@@ -81,21 +86,21 @@ pub enum Restored {
     Expired,
 }
 
-pub(super) fn encode(cookie: &str, nickname: &str) -> Vec<u8> {
-    json!({"format": FORMAT, "version": 1, "cookie": cookie, "nickname": nickname})
+pub(super) fn encode(source: OnlineSource, cookie: &str, nickname: &str) -> Vec<u8> {
+    json!({"format": format(source), "version": 1, "cookie": cookie, "nickname": nickname})
         .to_string()
         .into_bytes()
 }
 
-fn decode(bytes: &[u8]) -> Option<(String, String)> {
+fn decode(source: OnlineSource, bytes: &[u8]) -> Option<(String, String)> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
     let value: Value = serde_json::from_slice(bytes).ok()?;
-    if value["format"].as_str() != Some(FORMAT) || value["version"].as_u64() != Some(1) {
+    if value["format"].as_str() != Some(format(source)) || value["version"].as_u64() != Some(1) {
         return None;
     }
-    let cookie = normalize_cookie(OnlineSource::Netease, value["cookie"].as_str()?).ok()?;
+    let cookie = normalize_cookie(source, value["cookie"].as_str()?).ok()?;
     let nickname = super::login::nickname(&value["nickname"])?;
     Some((cookie, nickname))
 }
@@ -117,9 +122,9 @@ fn classify(value: &Value) -> Option<Restored> {
 }
 
 impl Providers {
-    /// 启用凭据保存；重复调用只保留第一次的后端。
-    pub fn enable_vault(&self, vault: Arc<dyn Vault>) {
-        if self.vault.get().is_some() {
+    /// 启用某平台的凭据保存；重复调用只保留第一次的后端。
+    pub fn enable_vault(&self, source: OnlineSource, vault: Arc<dyn Vault>) {
+        if self.vaults[source.index()].get().is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel::<Op>();
@@ -143,7 +148,7 @@ impl Providers {
                 }
             });
         if started.is_ok() {
-            let _ = self.vault.set(VaultLink {
+            let _ = self.vaults[source.index()].set(VaultLink {
                 vault,
                 sender,
                 failure,
@@ -153,46 +158,57 @@ impl Providers {
     }
 
     // 调用方持有会话锁，保证入队顺序与账号版本一致；新的账号操作清掉旧提示。
-    pub(super) fn vault_send(&self, op: Op) {
-        if let Some(link) = self.vault.get() {
+    pub(super) fn vault_send(&self, source: OnlineSource, op: Op) {
+        if let Some(link) = self.vaults[source.index()].get() {
             *link.note.lock().unwrap() = None;
             let _ = link.sender.send(op);
         }
     }
 
-    fn vault_note(&self, text: String) {
-        if let Some(link) = self.vault.get() {
+    fn vault_note(&self, source: OnlineSource, text: String) {
+        if let Some(link) = self.vaults[source.index()].get() {
             *link.note.lock().unwrap() = Some(text);
         }
     }
 
-    pub fn vault_notice(&self) -> Option<String> {
-        let link = self.vault.get()?;
+    pub fn vault_notice(&self, source: OnlineSource) -> Option<String> {
+        let link = self.vaults[source.index()].get()?;
         let failure = link.failure.lock().unwrap().clone();
         failure.or_else(|| link.note.lock().unwrap().clone())
     }
 
     /// 等待已入队的写入完成（退出前调用），超时后放弃等待。
     pub fn vault_flush(&self, timeout: Duration) {
-        let Some(link) = self.vault.get() else {
-            return;
-        };
-        let (done, wait) = mpsc::sync_channel(1);
-        if link.sender.send(Op::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(timeout);
+        let deadline = std::time::Instant::now() + timeout;
+        // 先全部入队再逐个等待，一个平台写盘慢不占掉另一个的等待时间。
+        let waits: Vec<_> = self
+            .vaults
+            .iter()
+            .filter_map(OnceLock::get)
+            .filter_map(|link| {
+                let (done, wait) = mpsc::sync_channel(1);
+                link.sender.send(Op::Flush(done)).ok().map(|_| wait)
+            })
+            .collect();
+        for wait in waits {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = wait.recv_timeout(left);
         }
     }
 
     /// 阻塞读取保存的登录并恢复会话；启动后若已登录/导入/清除过账号则放弃恢复。返回昵称与恢复后的账号版本。
-    pub fn restore_saved(&self) -> Result<Option<(String, u64)>, String> {
-        let Some(link) = self.vault.get() else {
+    pub fn restore_saved(&self, source: OnlineSource) -> Result<Option<(String, u64)>, String> {
+        let Some(link) = self.vaults[source.index()].get() else {
             return Ok(None);
         };
-        let epoch = self.epoch(OnlineSource::Netease);
+        let epoch = self.epoch(source);
         let loaded = link.vault.load().and_then(|bytes| {
             bytes
                 .map(|bytes| {
-                    decode(&bytes).ok_or("保存的网易云登录格式无效，已忽略；请重新扫码".into())
+                    decode(source, &bytes).ok_or(format!(
+                        "保存的{}登录格式无效，已忽略；请重新扫码",
+                        source.label()
+                    ))
                 })
                 .transpose()
         });
@@ -200,12 +216,12 @@ impl Providers {
             Ok(Some(saved)) => saved,
             Ok(None) => return Ok(None),
             Err(error) => {
-                self.vault_note(error.clone());
+                self.vault_note(source, error.clone());
                 return Err(error);
             }
         };
         let mut sessions = self.sessions.lock().unwrap();
-        let session = &mut sessions[OnlineSource::Netease.index()];
+        let session = &mut sessions[source.index()];
         if session.epoch != epoch {
             return Ok(None);
         }
@@ -215,7 +231,7 @@ impl Providers {
         Ok(Some((nickname, session.epoch)))
     }
 
-    /// 核验恢复的会话：平台明确未登录时清除并删除保存；请求失败或响应不明确时保留会话并提示。
+    /// 核验恢复的网易云会话（QQ 没有可靠的失效判定，恢复后以实际请求结果为准）：平台明确未登录时清除并删除保存；请求失败或响应不明确时保留会话并提示。
     pub fn verify_restored(&self, epoch: u64) -> Result<Restored, String> {
         let session = self.session_for(OnlineSource::Netease, epoch)?;
         let outcome = netease_raw("/api/nuser/account/get", json!({}), &session.cookie)
@@ -233,7 +249,7 @@ impl Providers {
             Ok(outcome) => outcome,
             Err(reason) => {
                 let error = format!("暂时无法核验网易云登录（{reason}），已保留保存的登录");
-                self.vault_note(error.clone());
+                self.vault_note(OnlineSource::Netease, error.clone());
                 return Err(error);
             }
         };
@@ -241,15 +257,21 @@ impl Providers {
             Restored::Valid(name) => {
                 if current.nickname.as_ref() != Some(name) {
                     current.nickname = Some(name.clone());
-                    self.vault_send(Op::Save(encode(&current.cookie, name)));
+                    self.vault_send(
+                        OnlineSource::Netease,
+                        Op::Save(encode(OnlineSource::Netease, &current.cookie, name)),
+                    );
                 }
             }
             Restored::Expired => {
                 current.epoch += 1;
                 current.cookie.clear();
                 current.nickname = None;
-                self.vault_send(Op::Delete);
-                self.vault_note("网易云登录已过期，已删除保存的登录，请重新扫码".into());
+                self.vault_send(OnlineSource::Netease, Op::Delete);
+                self.vault_note(
+                    OnlineSource::Netease,
+                    "网易云登录已过期，已删除保存的登录，请重新扫码".into(),
+                );
             }
         }
         Ok(outcome)
@@ -279,16 +301,17 @@ mod tests {
 
     fn providers(memory: &Arc<Memory>) -> Providers {
         let providers = Providers::default();
-        providers.enable_vault(memory.clone());
+        providers.enable_vault(OnlineSource::Netease, memory.clone());
         providers
     }
 
     #[test]
     fn saved_login_restores_and_account_changes_remove_it() {
         let memory = Arc::new(Memory::default());
-        *memory.0.lock().unwrap() = Some(encode("MUSIC_U=saved", "保存的用户"));
+        *memory.0.lock().unwrap() =
+            Some(encode(OnlineSource::Netease, "MUSIC_U=saved", "保存的用户"));
         let first = providers(&memory);
-        let (name, epoch) = first.restore_saved().unwrap().unwrap();
+        let (name, epoch) = first.restore_saved(OnlineSource::Netease).unwrap().unwrap();
         assert_eq!(name, "保存的用户");
         assert!(first.is_current(OnlineSource::Netease, epoch));
         assert!(
@@ -301,7 +324,10 @@ mod tests {
             .unwrap();
         first.vault_flush(Duration::from_secs(1));
         assert!(memory.0.lock().unwrap().is_none());
-        assert_eq!(providers(&memory).restore_saved(), Ok(None));
+        assert_eq!(
+            providers(&memory).restore_saved(OnlineSource::Netease),
+            Ok(None)
+        );
     }
 
     // 读取保存的登录期间用户已扫码/导入/清除：恢复结果必须丢弃。
@@ -312,7 +338,7 @@ mod tests {
             self.0
                 .set_cookie(OnlineSource::Netease, "MUSIC_U=newer")
                 .unwrap();
-            Ok(Some(encode("MUSIC_U=saved", "旧")))
+            Ok(Some(encode(OnlineSource::Netease, "MUSIC_U=saved", "旧")))
         }
         fn save(&self, _: &[u8]) -> Result<(), String> {
             Ok(())
@@ -325,11 +351,14 @@ mod tests {
     #[test]
     fn restore_is_discarded_when_the_account_changed_while_loading() {
         let providers = Providers::default();
-        providers.enable_vault(Arc::new(ChangesDuringLoad(Providers {
-            sessions: providers.sessions.clone(),
-            ..Providers::default()
-        })));
-        assert_eq!(providers.restore_saved(), Ok(None));
+        providers.enable_vault(
+            OnlineSource::Netease,
+            Arc::new(ChangesDuringLoad(Providers {
+                sessions: providers.sessions.clone(),
+                ..Providers::default()
+            })),
+        );
+        assert_eq!(providers.restore_saved(OnlineSource::Netease), Ok(None));
         assert!(
             !providers
                 .account_label(OnlineSource::Netease)
@@ -343,11 +372,19 @@ mod tests {
         let providers = providers(&memory);
         let login = super::super::login::tests::tests_login(&providers);
         providers
-            .commit_login(&login, "MUSIC_U=fresh".into(), "新".into())
+            .commit_login(
+                OnlineSource::Netease,
+                &login.guard,
+                "MUSIC_U=fresh".into(),
+                "新".into(),
+            )
             .unwrap();
         providers.vault_flush(Duration::from_secs(1));
         assert_eq!(
-            decode(memory.0.lock().unwrap().as_deref().unwrap()),
+            decode(
+                OnlineSource::Netease,
+                memory.0.lock().unwrap().as_deref().unwrap()
+            ),
             Some(("MUSIC_U=fresh".into(), "新".into()))
         );
         providers.clear_cookie(OnlineSource::Netease);
@@ -395,15 +432,21 @@ mod tests {
             }
         }
         let providers = Providers::default();
-        providers.enable_vault(Arc::new(FailOnce(Mutex::new(false))));
+        providers.enable_vault(OnlineSource::Netease, Arc::new(FailOnce(Mutex::new(false))));
         providers.clear_cookie(OnlineSource::Netease);
         providers.vault_flush(Duration::from_secs(1));
-        assert_eq!(providers.vault_notice().as_deref(), Some("删除失败"));
-        providers.vault_note("核验提示".into());
-        assert_eq!(providers.vault_notice().as_deref(), Some("删除失败"));
+        assert_eq!(
+            providers.vault_notice(OnlineSource::Netease).as_deref(),
+            Some("删除失败")
+        );
+        providers.vault_note(OnlineSource::Netease, "核验提示".into());
+        assert_eq!(
+            providers.vault_notice(OnlineSource::Netease).as_deref(),
+            Some("删除失败")
+        );
         providers.clear_cookie(OnlineSource::Netease);
         providers.vault_flush(Duration::from_secs(1));
-        assert_eq!(providers.vault_notice(), None);
+        assert_eq!(providers.vault_notice(OnlineSource::Netease), None);
     }
 
     #[test]
@@ -411,14 +454,14 @@ mod tests {
         let memory = Arc::new(Memory::default());
         *memory.0.lock().unwrap() = Some(b"{\"format\":\"other\"}".to_vec());
         let providers = providers(&memory);
-        assert!(providers.restore_saved().is_err());
+        assert!(providers.restore_saved(OnlineSource::Netease).is_err());
         assert!(
             providers
                 .account_label(OnlineSource::Netease)
                 .contains("游客")
         );
-        *memory.0.lock().unwrap() = Some(encode("NMTID=only", "x"));
-        assert!(providers.restore_saved().is_err());
+        *memory.0.lock().unwrap() = Some(encode(OnlineSource::Netease, "NMTID=only", "x"));
+        assert!(providers.restore_saved(OnlineSource::Netease).is_err());
     }
 
     #[test]

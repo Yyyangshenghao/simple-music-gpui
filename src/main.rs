@@ -41,8 +41,8 @@ use lyrics::Lyrics;
 use motion::MotionExt;
 use playback::{AppServices, PlaybackCore, PlaybackState};
 use providers::{
-    DiscoveryContent, DiscoveryPlaylist, PlaylistPage, Providers, QrLogin, QrStatus,
-    UserPlaylistPage,
+    DiscoveryContent, DiscoveryPlaylist, PlaylistPage, Providers, QqMethod, QqQr, QrLogin,
+    QrStatus, UserPlaylistPage,
 };
 use std::{
     cell::RefCell,
@@ -78,22 +78,87 @@ enum Page {
     Search,
 }
 
+/// 一次扫码登录的目标平台与方式；账号页与各处“登录”入口都通过它打开同一个扫码弹层。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum QrTarget {
+    Netease,
+    Qq(QqMethod),
+    Qishui,
+}
+
+impl QrTarget {
+    pub(crate) fn for_source(source: OnlineSource) -> Self {
+        match source {
+            OnlineSource::Netease => Self::Netease,
+            OnlineSource::Qq => Self::Qq(QqMethod::Qq),
+        }
+    }
+
+    fn source(self) -> Option<OnlineSource> {
+        match self {
+            Self::Netease => Some(OnlineSource::Netease),
+            Self::Qq(_) => Some(OnlineSource::Qq),
+            Self::Qishui => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Netease => "网易云音乐",
+            Self::Qq(_) => "QQ 音乐",
+            Self::Qishui => "汽水音乐",
+        }
+    }
+
+    /// “打开 X 扫一扫”里的 X。
+    fn scanner(self) -> &'static str {
+        match self {
+            Self::Netease => "网易云音乐 App",
+            Self::Qq(method) => method.scanner(),
+            Self::Qishui => "抖音 App",
+        }
+    }
+
+    /// 账号菜单按此顺序列出平台；接入新平台时在这里加一项。
+    const ALL: [Self; 3] = [Self::Netease, Self::Qq(QqMethod::Qq), Self::Qishui];
+
+    /// 控件 ID 用的短名。
+    fn key(self) -> &'static str {
+        match self {
+            Self::Netease => "netease",
+            Self::Qq(_) => "qq",
+            Self::Qishui => "qishui",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Netease => "登录后可读取你的歌单、每日推荐与私人雷达",
+            Self::Qq(_) => "登录后可读取你的歌单，并按账号权益播放",
+            Self::Qishui => "用已登录抖音的手机授权汽水音乐",
+        }
+    }
+}
+
 enum QrAttempt {
     Netease(QrLogin),
+    Qq(QqQr),
     Qishui(providers::qishui::QishuiQr),
 }
 
 impl QrAttempt {
-    fn url(&self) -> &str {
+    fn matrix(&self) -> Result<(usize, Vec<bool>), String> {
         match self {
-            Self::Netease(login) => &login.url,
-            Self::Qishui(login) => &login.url,
+            Self::Netease(login) => providers::qr_modules(&login.url),
+            Self::Qq(login) => Ok(login.matrix.clone()),
+            Self::Qishui(login) => providers::qr_modules(&login.url),
         }
     }
 
     fn cancel(&self, providers: &Providers) -> bool {
         match self {
             Self::Netease(login) => providers.netease_qr_cancel(login),
+            Self::Qq(login) => providers.qq_qr_cancel(login),
             Self::Qishui(login) => {
                 providers.qishui.cancel(login);
                 false
@@ -104,18 +169,28 @@ impl QrAttempt {
     fn poll(&self, providers: &Providers) -> Result<QrStatus, String> {
         match self {
             Self::Netease(login) => providers.netease_qr_poll(login),
+            Self::Qq(login) => providers.qq_qr_poll(login),
             Self::Qishui(login) => providers.qishui.poll(login),
         }
     }
 }
 
-// 扫码视图状态；凭据只在核验后提交到应用级 Providers。
+#[derive(Clone, Debug, PartialEq)]
+enum QrPhase {
+    Loading,
+    Waiting,
+    Scanned(Option<String>),
+    /// 过期或失败：二维码不再可用，附原因，可一键刷新。
+    Stale(String),
+    Done(String),
+}
+
+// 扫码弹层的视图状态；凭据只在核验后提交到应用级 Providers。
 struct QrPanel {
+    target: QrTarget,
     width: usize,
     modules: Arc<Vec<bool>>,
-    status: String,
-    active: bool,
-    qishui: bool,
+    phase: QrPhase,
     login: Option<(Providers, Arc<QrAttempt>)>,
 }
 
@@ -128,7 +203,7 @@ impl QrPanel {
     }
 }
 
-// 面板被替换、隐藏或窗口释放时，在途的轮询不能再提交授权。
+// 弹层被替换、关闭或窗口释放时，在途的轮询不能再提交授权。
 impl Drop for QrPanel {
     fn drop(&mut self) {
         self.cancel();
@@ -137,6 +212,7 @@ impl Drop for QrPanel {
 
 /// 打开歌单或专辑时从卡片带入的摘要：详情返回前先撑起页头，不出现整页“正在打开”。
 /// 只属于视图；新的打开、读取推荐与切换分类都会清除，迟到的旧回执另由请求序号丢弃。
+#[derive(Clone)]
 struct CollectionPreview {
     kind: &'static str,
     title: String,
@@ -144,6 +220,31 @@ struct CollectionPreview {
     cover_url: Option<String>,
     count: Option<usize>,
 }
+
+/// 可从返回历史重新打开的平台详情。歌单、专辑与歌手的 ID 分开保存，不互相转用。
+#[derive(Clone)]
+enum Detail {
+    Playlist {
+        source: OnlineSource,
+        id: String,
+        preview: CollectionPreview,
+    },
+    Album {
+        source: OnlineSource,
+        id: String,
+        preview: CollectionPreview,
+    },
+    Artist {
+        source: OnlineSource,
+        id: String,
+        preview: CollectionPreview,
+        /// 离开时停留在专辑分区。
+        albums: bool,
+    },
+}
+
+/// 返回历史的一项：页面、分类，以及当时打开的平台详情。
+type Route = (Page, Filter, Option<Detail>);
 
 /// 曲目行的“更多”与右键菜单：行在当前列表中的下标、打开时的曲目与指针位置。
 /// 执行前核对下标处仍是同一首歌，列表换了就只关闭菜单。
@@ -334,8 +435,8 @@ impl LyricPick {
 struct MusicDemo {
     page: Page,
     home: bool,
-    navigation_back: Vec<(Page, Filter)>,
-    navigation_forward: Vec<(Page, Filter)>,
+    navigation_back: Vec<Route>,
+    navigation_forward: Vec<Route>,
     more_open: bool,
     lyrics_settings_open: bool,
     home_cancel: Option<Arc<AtomicBool>>,
@@ -369,6 +470,9 @@ struct MusicDemo {
     cookie_inputs: [Entity<InputState>; 2],
     account_open: bool,
     qr: Option<QrPanel>,
+    cookie_open: bool,
+    cookie_error: Option<String>,
+    cookie_source: OnlineSource,
     qr_sequence: u64,
     qr_task: Option<Task<()>>,
     search_sequence: u64,
@@ -419,6 +523,10 @@ struct MusicDemo {
     /// 我的库排序下拉是否展开。
     library_sort_open: bool,
     collection_preview: Option<CollectionPreview>,
+    /// 当前从卡片打开的平台详情；记入返回历史，后退时据此重新打开。切换分类即清除。
+    detail: Option<Detail>,
+    /// 歌手详情的专辑分区；只在 `detail` 为歌手时存在。
+    artist: Option<search_page::ArtistAlbums>,
     track_menu: Option<TrackMenu>,
     /// 本地音乐的“添加”菜单。
     library_add_open: bool,
@@ -672,6 +780,9 @@ impl MusicDemo {
             cookie_inputs,
             account_open: false,
             qr: None,
+            cookie_open: false,
+            cookie_error: None,
+            cookie_source: OnlineSource::Netease,
             qr_sequence: 0,
             qr_task: None,
             search_sequence: 0,
@@ -710,6 +821,8 @@ impl MusicDemo {
             track_sort: TrackSort::default(),
             library_sort_open: false,
             collection_preview: None,
+            detail: None,
+            artist: None,
             track_menu: None,
             library_add_open: false,
             recent_clear_confirm: false,
@@ -900,14 +1013,19 @@ impl MusicDemo {
         self.online_results.clear();
         self.playlist = None;
         self.playlist_loading = false;
+        // 旧的歌单架/推荐读取随序号失效（其回执先复位标志再核对序号），不能挡住新分类的读取。
+        self.user_playlists_loading = false;
+        self.discovery_loading = false;
         self.user_playlists = None;
         self.user_playlists_open = false;
-        self.cancel_qishui_qr();
+        self.dismiss_qr(cx);
         self.account_open = false;
         self.library_sort_open = false;
         self.library_add_open = false;
         self.recent_clear_confirm = false;
         self.collection_preview = None;
+        self.detail = None;
+        self.artist = None;
         self.track_menu = None;
         self.message = None;
         self.filter = filter;
@@ -1070,7 +1188,7 @@ impl MusicDemo {
         self.search_sequence += 1;
         let sequence = self.search_sequence;
         self.user_playlists_open = false;
-        self.cancel_qishui_qr();
+        self.dismiss_qr(cx);
         self.account_open = false;
         self.playlist = None;
         self.collection_preview = None;
@@ -1547,7 +1665,7 @@ impl MusicDemo {
             self.message = Some(
                 match source {
                     OnlineSource::Netease => "请先扫码登录网易云，再打开我的歌单",
-                    OnlineSource::Qq => "请先导入 QQ 登录 Cookie，再打开我的歌单",
+                    OnlineSource::Qq => "请先扫码登录 QQ 音乐，再打开我的歌单",
                 }
                 .into(),
             );
@@ -1573,7 +1691,7 @@ impl MusicDemo {
         let providers = self.providers.clone();
         self.user_playlists_loading = true;
         self.user_playlists_open = true;
-        self.cancel_qishui_qr();
+        self.dismiss_qr(cx);
         self.account_open = false;
         self.message = None;
         if !more {
@@ -2276,18 +2394,24 @@ impl MusicDemo {
         if clear {
             self.providers.clear_cookie(source);
         } else if let Err(error) = self.providers.set_cookie(source, &raw) {
-            self.message = Some(error);
+            // Cookie 弹层开着时错误留在弹层里，否则落到页面提示。
+            if self.cookie_open {
+                self.cookie_error = Some(error);
+            } else {
+                self.message = Some(error);
+            }
             cx.notify();
             return;
         }
+        self.cookie_open = false;
+        self.cookie_error = None;
         self.cookie_inputs[source.index()].update(cx, |input, cx| input.set_value("", window, cx));
         self.account_changed(
             source,
             if clear {
-                if source == OnlineSource::Netease {
-                    "已清除网易云账号会话，并删除本地保存的登录"
-                } else {
-                    "已清除本次运行的账号会话"
+                match source {
+                    OnlineSource::Netease => "已退出网易云音乐，并删除本地保存的登录",
+                    OnlineSource::Qq => "已退出 QQ 音乐，并删除本地保存的登录",
                 }
             } else {
                 "Cookie 已导入本次运行；登录与播放权限以平台实际响应为准"
@@ -2305,6 +2429,13 @@ impl MusicDemo {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.account_reset(source, done, cx) {
+            self.receive_playback(window, cx);
+        }
+    }
+
+    // 不依赖窗口的部分：清掉旧账号的结果并停止该来源的播放；播放状态随后由观察回调同步。
+    fn account_reset(&mut self, source: OnlineSource, done: &str, cx: &mut Context<Self>) -> bool {
         self.search_sequence += 1;
         self.clear_discovery();
         self.replace_online_results(Vec::new());
@@ -2316,44 +2447,58 @@ impl MusicDemo {
         let result = self
             .playback
             .update(cx, |core, cx| core.stop_source(source, cx));
-        if result.is_err() {
-            self.message = Some("账号已更新，播放停止指令暂未送达，请暂停播放".into());
-            cx.notify();
-            return;
-        }
-        self.receive_playback(window, cx);
-        self.message = Some(done.into());
+        let stopped = result.is_ok();
+        self.message = Some(if stopped {
+            done.into()
+        } else {
+            "账号已更新，播放停止指令暂未送达，请暂停播放".into()
+        });
         cx.notify();
+        stopped
     }
 
-    fn start_qr(&mut self, qishui: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let scan_prompt = if qishui {
-            "请用已登录的抖音 App 扫码"
-        } else {
-            "请用网易云音乐 App 扫码"
-        };
+    /// 作废当前扫码并收起弹层；授权若已在后台提交，返回对应平台，调用方须按账号变化处理。
+    fn retire_qr(&mut self) -> Option<OnlineSource> {
         self.qr_sequence += 1;
+        self.qr_task = None;
+        let mut panel = self.qr.take()?;
+        let source = panel.target.source();
+        source.filter(|_| panel.cancel())
+    }
+
+    /// 打开扫码弹层并开始取码；已有的扫码被替换并作废。
+    pub(crate) fn start_qr(
+        &mut self,
+        target: QrTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 换码前旧授权恰好已提交：按登录成功处理，不再出新码。
+        if let Some(source) = self.retire_qr() {
+            self.account_changed(source, QR_ALREADY_DONE, window, cx);
+            return;
+        }
         let sequence = self.qr_sequence;
         let providers = self.providers.clone();
         self.qr = Some(QrPanel {
+            target,
             width: 0,
             modules: Arc::new(Vec::new()),
-            status: "正在获取二维码…".into(),
-            active: true,
-            qishui,
+            phase: QrPhase::Loading,
             login: None,
         });
-        // 二维码约 3 分钟过期；本地最多轮询 5 分钟，面板关闭或离开账号页即停止。
+        // 二维码约 3 分钟过期；本地最多轮询 5 分钟，弹层关闭即停止。
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
         self.qr_task = Some(cx.spawn_in(window, async move |view, cx| {
             let started = io_pool::run({
                 let providers = providers.clone();
                 move || {
-                    let login = if qishui {
-                        QrAttempt::Qishui(providers.qishui.start()?)
-                    } else {
-                        QrAttempt::Netease(providers.netease_qr_start()?)
+                    let login = match target {
+                        QrTarget::Netease => QrAttempt::Netease(providers.netease_qr_start()?),
+                        QrTarget::Qq(method) => QrAttempt::Qq(providers.qq_qr_start(method)?),
+                        QrTarget::Qishui => QrAttempt::Qishui(providers.qishui.start()?),
                     };
-                    let matrix = providers::qr_modules(login.url())?;
+                    let matrix = login.matrix()?;
                     Ok::<_, String>((login, matrix))
                 }
             })
@@ -2368,13 +2513,13 @@ impl MusicDemo {
                         };
                         panel.width = width;
                         panel.modules = Arc::new(modules);
-                        panel.status = scan_prompt.into();
+                        panel.phase = QrPhase::Waiting;
                         panel.login = Some((this.providers.clone(), login.clone()));
                         cx.notify();
                         true
                     });
                     if !shown.unwrap_or(false) {
-                        // 视图已不再显示这次扫码，阻止后续任何提交。
+                        // 弹层已不再显示这次扫码，阻止后续任何提交。
                         login.cancel(&providers);
                         return;
                     }
@@ -2386,22 +2531,12 @@ impl MusicDemo {
                     return;
                 }
             };
-            for _ in 0..150 {
+            while std::time::Instant::now() < deadline {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let visible = view
-                    .update(cx, |this, cx| {
-                        let visible = this.qr_sequence == sequence
-                            && this.account_open
-                            && (qishui || this.selected_source() == Some(OnlineSource::Netease));
-                        if !visible && this.qr_sequence == sequence {
-                            this.qr_sequence += 1;
-                            this.qr = None;
-                            cx.notify();
-                        }
-                        visible
-                    })
+                let current = view
+                    .update(cx, |this, _| this.qr_sequence == sequence)
                     .unwrap_or(false);
-                if !visible {
+                if !current {
                     return;
                 }
                 let result = io_pool::run({
@@ -2410,363 +2545,583 @@ impl MusicDemo {
                     move || login.poll(&providers)
                 })
                 .await;
-                let keep = view
+                // None 继续轮询，Some(true) 为登录成功后稍作停留再关闭，Some(false) 结束。
+                let next = view
                     .update_in(cx, |this, window, cx| {
                         if this.qr_sequence != sequence {
-                            return false;
+                            return Some(false);
                         }
-                        let status = match result {
-                            Ok(QrStatus::Waiting) => scan_prompt.into(),
-                            Ok(QrStatus::Scanned(name)) => match name {
-                                Some(name) => format!("{name} 已扫码，请在手机上确认登录"),
-                                None => "已扫码，请在手机上确认登录".into(),
-                            },
+                        let phase = match result {
+                            Ok(QrStatus::Waiting) => QrPhase::Waiting,
+                            Ok(QrStatus::Scanned(name)) => QrPhase::Scanned(name),
                             Ok(QrStatus::Expired) => {
-                                this.finish_qr(sequence, "二维码已过期，请重新获取".into(), cx);
-                                return false;
+                                this.finish_qr(sequence, "二维码已过期".into(), cx);
+                                return Some(false);
                             }
                             Ok(QrStatus::LoggedIn { nickname, epoch }) => {
-                                // 已提交，面板释放时的取消不再影响结果。
-                                this.qr = None;
-                                // 提交后若又导入/清除了 Cookie，那次操作已处理界面，不再提示登录成功。
-                                if qishui {
-                                    cx.notify();
-                                } else if this.providers.is_current(OnlineSource::Netease, epoch) {
-                                    this.account_changed(
-                                        OnlineSource::Netease,
-                                        &format!("已登录网易云：{nickname}，已保存到本地"),
-                                        window,
-                                        cx,
-                                    );
+                                if let Some(panel) = this.qr.as_mut() {
+                                    // 已提交：弹层关闭时的取消不再影响结果，也不重复提示。
+                                    panel.login = None;
+                                    panel.phase = QrPhase::Done(nickname.clone());
                                 }
-                                return false;
+                                // 提交后若又导入/清除了 Cookie，那次操作已处理界面，不再提示登录成功。
+                                match target.source() {
+                                    Some(source) if this.providers.is_current(source, epoch) => {
+                                        this.account_changed(
+                                            source,
+                                            &format!(
+                                                "已登录{}：{nickname}，已保存到本地",
+                                                target.label()
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    _ => cx.notify(),
+                                }
+                                return Some(true);
                             }
                             Err(error) => {
                                 this.finish_qr(sequence, error, cx);
-                                return false;
+                                return Some(false);
                             }
                         };
                         if let Some(panel) = this.qr.as_mut() {
-                            panel.status = status;
+                            panel.phase = phase;
                         }
                         cx.notify();
-                        true
+                        None
                     })
-                    .unwrap_or(false);
-                if !keep {
-                    return;
+                    .unwrap_or(Some(false));
+                match next {
+                    None => {}
+                    Some(false) => return,
+                    Some(true) => {
+                        cx.background_executor().timer(QR_DONE_LINGER).await;
+                        view.update(cx, |this, cx| {
+                            if this.qr_sequence == sequence {
+                                this.qr = None;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                        return;
+                    }
                 }
             }
             view.update(cx, |this, cx| {
-                this.finish_qr(sequence, "等待超时，请重新获取二维码".into(), cx)
+                this.finish_qr(sequence, "等待超时，请刷新二维码".into(), cx)
             })
             .ok();
         }));
         cx.notify();
     }
 
-    fn finish_qr(&mut self, sequence: u64, status: String, cx: &mut Context<Self>) {
+    fn finish_qr(&mut self, sequence: u64, reason: String, cx: &mut Context<Self>) {
         if self.qr_sequence != sequence {
             return;
         }
         if let Some(panel) = self.qr.as_mut() {
-            panel.status = status;
-            panel.active = false;
+            panel.phase = QrPhase::Stale(reason);
         }
         cx.notify();
     }
 
-    fn cancel_qishui_qr(&mut self) {
-        if self.qr.as_ref().is_some_and(|panel| panel.qishui) {
-            self.qr_sequence += 1;
-            self.qr = None;
-            self.qr_task = None;
+    /// 页面切换等场合收起扫码弹层，在途授权作废。
+    pub(crate) fn dismiss_qr(&mut self, cx: &mut Context<Self>) {
+        if let Some(source) = self.retire_qr() {
+            self.account_reset(source, QR_ALREADY_DONE, cx);
         }
     }
 
-    fn cancel_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.qr_sequence += 1;
-        let committed = self.qr.take().is_some_and(|mut panel| panel.cancel());
-        self.qr_task = None;
-        if committed {
-            self.account_changed(
-                OnlineSource::Netease,
-                "取消前已完成网易云登录；如需退出请点击“清除会话”",
-                window,
-                cx,
-            );
+    pub(crate) fn qr_open(&self) -> bool {
+        self.qr.is_some()
+    }
+
+    /// 用户主动关闭扫码弹层（关闭按钮、点外部或 Esc）。
+    pub(crate) fn cancel_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(source) = self.retire_qr() {
+            self.account_changed(source, QR_ALREADY_DONE, window, cx);
         }
         cx.notify();
     }
 
-    /// 扫码区：左侧二维码，右侧依次是用哪个 App、三步说明、真实状态与操作。
-    fn qr_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
-        let Some(panel) = &self.qr else {
-            return div().into_any_element();
-        };
-        let qishui = panel.qishui;
-        const MODULE: f32 = 4.0;
-        // 四周保留 4 个模块的静区，便于手机识别；二维码在深浅外观下都保持白底黑码。
-        let code = (panel.width > 0).then(|| {
+    /// 二维码本体：同一行相邻的深色模块合并成一段，始终白底深码，深浅外观都能识别。
+    fn qr_code(panel: &QrPanel, side: f32) -> Option<Div> {
+        (panel.width > 0).then(|| {
+            // 取半点的整数倍，Retina 下模块边缘落在像素上。
+            let unit = (side * 2.0 / panel.width as f32).floor() / 2.0;
             v_flex()
                 .flex_shrink_0()
-                .p(px(MODULE * 4.0))
-                .bg(rgb(0xffffff))
-                .rounded(px(interface::RADIUS_MD))
-                .border_1()
-                .border_color(p.separator)
                 .children(panel.modules.chunks(panel.width).map(|row| {
-                    h_flex().children(row.iter().map(|dark| {
-                        div()
-                            .flex_shrink_0()
-                            .size(px(MODULE))
-                            .when(*dark, |cell| cell.bg(rgb(0x000000)))
-                    }))
+                    h_flex()
+                        .h(px(unit))
+                        .children(row.chunk_by(|a, b| a == b).map(|run| {
+                            div()
+                                .flex_shrink_0()
+                                .h_full()
+                                .w(px(unit * run.len() as f32))
+                                .when(run[0], |cell| cell.bg(rgb(0x111114)))
+                        }))
                 }))
-        });
-        let step = |number: usize, text: &'static str| {
-            h_flex()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(12.0))
-                        .flex_shrink_0()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.tertiary)
-                        .child(number.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(p.secondary)
-                        .child(text),
-                )
+        })
+    }
+
+    /// 居中的扫码弹层：平台与方式、二维码、状态行；过期可原地刷新，登录成功后自动收起。
+    pub(crate) fn qr_dialog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const SIDE: f32 = 196.0;
+        let panel = self.qr.as_ref()?;
+        let p = ui::palette(cx);
+        let progress = motion::menu_presence("qr-dialog", true, window, cx).unwrap_or(1.0);
+        let target = panel.target;
+        let phase = panel.phase.clone();
+        let readable = matches!(phase, QrPhase::Waiting);
+        let badge = |icon: &'static str, color: Hsla, ink: Hsla| {
+            div()
+                .size(px(56.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(color)
+                .child(ui::glyph(icon, 26.0).text_color(ink))
+                .rise_in(icon)
+                .into_any_element()
+        };
+        let overlay = match &phase {
+            QrPhase::Loading => Some(
+                div()
+                    .size(px(SIDE))
+                    .rounded(px(10.0))
+                    .bg(rgb(0xececf0))
+                    .pulse("qr-loading")
+                    .into_any_element(),
+            ),
+            QrPhase::Waiting => None,
+            // 二维码框恒为白底，徽标用深色，不随外观变化。
+            QrPhase::Scanned(_) => Some(badge(
+                "icons/smartphone.svg",
+                rgb(0x1d1d1f).into(),
+                rgb(0xffffff).into(),
+            )),
+            QrPhase::Done(_) => Some(badge(
+                "icons/check.svg",
+                rgb(0x30c060).into(),
+                rgb(0xffffff).into(),
+            )),
+            QrPhase::Stale(_) => Some(
+                ui::push_button("qr-retry", "刷新二维码", true, cx)
+                    .icon(ui::glyph("icons/refresh-cw.svg", 14.0))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.start_qr(target, window, cx)),
+                    )
+                    .into_any_element(),
+            ),
+        };
+        let frame = div()
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(SIDE + 32.0))
+            .rounded(px(18.0))
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(p.separator)
+            .children(Self::qr_code(panel, SIDE).map(|code| {
+                // 不可扫的状态下把码压淡，避免对着失效的码继续扫。
+                code.when(!readable, |code| code.opacity(0.1))
+            }))
+            .children(overlay.map(|overlay| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(overlay)
+            }));
+        let (status, tone) = match &phase {
+            QrPhase::Loading => ("正在生成二维码…".to_string(), p.secondary),
+            QrPhase::Waiting => (format!("打开{}扫一扫", target.scanner()), p.text),
+            QrPhase::Scanned(Some(name)) => (format!("{name} 已扫码，请在手机上确认"), p.text),
+            QrPhase::Scanned(None) => ("已扫码，请在手机上确认登录".to_string(), p.text),
+            QrPhase::Stale(reason) => (reason.clone(), p.warning),
+            QrPhase::Done(name) => (format!("登录成功 · {name}"), p.text),
+        };
+        let mark = match target.source() {
+            Some(source) => img(interface::source_logo(source))
+                .size(px(20.0))
+                .into_any_element(),
+            None => ui::glyph("icons/list-music.svg", 18.0)
+                .text_color(p.secondary)
+                .into_any_element(),
+        };
+        let switchable = !matches!(phase, QrPhase::Loading | QrPhase::Done(_));
+        let methods = match target {
+            QrTarget::Qq(current) => {
+                let segment = |id: &'static str, method: QqMethod, cx: &mut Context<Self>| {
+                    ui::segment(id, method.scanner(), method == current, 104.0, cx).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            // 取码中与登录成功后的停留期不换码。
+                            if method != current && switchable {
+                                this.start_qr(QrTarget::Qq(method), window, cx);
+                            }
+                        }),
+                    )
+                };
+                Some(ui::segmented(
+                    "qr-method",
+                    Some(if current == QqMethod::Qq { 0 } else { 1 }),
+                    104.0,
+                    vec![
+                        segment("qr-method-qq", QqMethod::Qq, cx),
+                        segment("qr-method-wechat", QqMethod::Wechat, cx),
+                    ],
+                    &p,
+                ))
+            }
+            _ => None,
+        };
+        let card = dialog_card("qr-dialog", &p)
+            .child(dialog_header(
+                mark,
+                format!("登录{}", target.label()).into(),
+                ui::icon_button("qr-close", "icons/x.svg", 16.0, 28.0, false, cx)
+                    .accessibility_label("关闭")
+                    .tooltip("关闭（Esc）")
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_qr(window, cx))),
+                &p,
+            ))
+            .children(methods)
+            .child(frame)
+            .child(
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(4.0))
+                    // 状态行固定占位，文案切换不挤动布局。
+                    .child(
+                        div()
+                            .id("qr-status")
+                            .test_support()
+                            .h(px(20.0))
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tone)
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.secondary)
+                            .child(target.hint()),
+                    ),
+            );
+        Some(dialog_layer(
+            "qr-scrim",
+            card,
+            progress,
+            cx.listener(|this, _, window, cx| {
+                this.cancel_qr(window, cx);
+                cx.stop_propagation();
+            }),
+        ))
+    }
+
+    pub(crate) fn any_signed_in(&self) -> bool {
+        QrTarget::ALL.iter().any(|target| self.signed_in(*target))
+    }
+
+    fn signed_in(&self, target: QrTarget) -> bool {
+        match target.source() {
+            Some(source) => self.providers.has_cookie(source),
+            None => self.providers.qishui.nickname().is_some(),
+        }
+    }
+
+    /// 账号菜单里的一行：标识、平台名、昵称或“未登录”，右侧一个中性的登录/退出按钮。
+    /// 新平台只需在 `QrTarget::ALL` 里多一项。
+    fn account_row(&self, target: QrTarget, cx: &mut Context<Self>) -> Div {
+        let p = ui::palette(cx);
+        let key = target.key();
+        let signed_in = self.signed_in(target);
+        let (mark, status, warning) = match target.source() {
+            Some(source) => (
+                img(interface::source_logo(source))
+                    .size(px(22.0))
+                    .into_any_element(),
+                match self.providers.nickname(source) {
+                    Some(name) => name,
+                    // 已导入但未核验：沿用会话给出的说明（含 QQ 缺播放票据的提示）。
+                    None if signed_in => self.providers.account_label(source),
+                    None => "未登录".into(),
+                },
+                self.providers.vault_notice(source),
+            ),
+            None => (
+                ui::glyph("icons/list-music.svg", 18.0)
+                    .text_color(p.secondary)
+                    .into_any_element(),
+                self.providers
+                    .qishui
+                    .nickname()
+                    .unwrap_or_else(|| "未登录".into()),
+                self.providers.qishui.notice(),
+            ),
+        };
+        let small = |id: String, label: &'static str, cx: &mut Context<Self>| {
+            ui::push_button(SharedString::from(id), label, false, cx)
+                .h(px(26.0))
+                .px(px(10.0))
+                .text_size(px(12.0))
+        };
+        let action = if signed_in {
+            small(format!("logout-{key}"), "退出", cx)
+                .accessibility_label(format!("退出{}", target.label()))
+                .tooltip("退出登录并删除本机保存的登录")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss_qr(cx);
+                    match target.source() {
+                        Some(source) => this.set_cookie(source, true, window, cx),
+                        None => {
+                            this.providers.qishui.clear();
+                            cx.notify();
+                        }
+                    }
+                }))
+        } else {
+            small(format!("login-{key}"), "登录", cx)
+                .accessibility_label(format!("扫码登录{}", target.label()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.account_open = false;
+                    this.start_qr(target, window, cx);
+                }))
         };
         h_flex()
-            .gap(px(16.0))
-            .items_center()
-            .children(code)
+            .min_h(px(44.0))
+            .px(px(6.0))
+            .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(22.0))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(mark),
+            )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(12.0))
                     .child(
                         div()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child(if qishui {
-                                "用抖音 App 扫码"
-                            } else {
-                                "用网易云音乐 App 扫码"
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(4.0))
-                            .child(step(1, "打开 App 的“扫一扫”"))
-                            .child(step(2, "扫描这个二维码"))
-                            .child(step(3, "在手机上确认登录")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(
-                                Icon::new(IconName::Info)
-                                    .size(px(14.0))
-                                    .text_color(p.secondary),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text)
-                                    .child(panel.status.clone()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .when(!panel.active, |row| {
-                                row.child(
-                                    ui::push_button("qr-retry", "重新获取", true, cx).on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.start_qr(qishui, window, cx)
-                                        }),
-                                    ),
-                                )
-                            })
-                            .child(
-                                ui::push_button("qr-cancel", "取消扫码", false, cx).on_click(
-                                    cx.listener(|this, _, window, cx| this.cancel_qr(window, cx)),
-                                ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn qishui_account_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = ui::palette(cx);
-        let name = self.providers.qishui.nickname();
-        let signed_in = name.is_some();
-        let showing_qr = self.qr.as_ref().is_some_and(|panel| panel.qishui);
-        let actions =
-            h_flex()
-                .gap(px(8.0))
-                .flex_shrink_0()
-                .when(!showing_qr && self.qr.is_none(), |row| {
-                    row.child(ui::push_button("qishui-qr", "抖音扫码", true, cx).on_click(
-                        cx.listener(|this, _, window, cx| this.start_qr(true, window, cx)),
-                    ))
-                })
-                .when(signed_in, |row| {
-                    row.child(
-                        ui::push_button("qishui-clear", "清除会话", false, cx)
-                            .text_color(p.error)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_qishui_qr();
-                                this.providers.qishui.clear();
-                                cx.notify();
-                            })),
-                    )
-                });
-        account_card(&p)
-            .child(account_row(
-                ui::glyph("icons/list-music.svg", 18.0)
-                    .text_color(p.secondary)
-                    .into_any_element(),
-                "汽水音乐",
-                name.map_or_else(
-                    || "未登录 · 抖音扫码授权".into(),
-                    |name| format!("已登录 · {name}"),
-                ),
-                signed_in,
-                self.providers.qishui.notice(),
-                actions,
-                &p,
-            ))
-            .when(showing_qr, |panel| {
-                panel
-                    .child(div().h(px(1.0)).bg(p.separator))
-                    .child(self.qr_panel(cx))
-            })
-    }
-
-    /// 音源与账号页：账号卡（当前平台、汽水音乐）与次级的 Cookie 导入，两组之间留 24。
-    fn account_panel(&self, source: OnlineSource, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
-        let group = |title: &'static str| {
-            div()
-                .px(px(4.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.secondary)
-                .child(title)
-        };
-        let actions = h_flex()
-            .gap(px(8.0))
-            .flex_shrink_0()
-            .when(
-                source == OnlineSource::Netease && self.qr.is_none(),
-                |row| {
-                    row.child(ui::push_button("qr-login", "扫码登录", true, cx).on_click(
-                        cx.listener(|this, _, window, cx| this.start_qr(false, window, cx)),
-                    ))
-                },
-            )
-            .child(
-                ui::push_button("official-login", "在官网登录", false, cx)
-                    .icon(Icon::new(IconName::ExternalLink).size(px(13.0)))
-                    .on_click(move |_, _, cx| cx.open_url(source.website())),
-            );
-        let showing_qr =
-            source == OnlineSource::Netease && self.qr.as_ref().is_some_and(|panel| !panel.qishui);
-        v_flex()
-            .max_w(px(640.0))
-            .gap(px(24.0))
-            .pb(px(interface::PAGE_BOTTOM))
-            .child(
-                v_flex()
-                    .gap(px(12.0))
-                    .child(group("账号"))
-                    .child(
-                        account_card(&p)
-                            .child(account_row(
-                                img(interface::source_logo(source))
-                                    .size(px(20.0))
-                                    .into_any_element(),
-                                source.label(),
-                                self.providers.account_label(source),
-                                self.providers.has_cookie(source),
-                                self.providers
-                                    .vault_notice()
-                                    .filter(|_| source == OnlineSource::Netease),
-                                actions,
-                                &p,
-                            ))
-                            .when(showing_qr, |panel| {
-                                panel
-                                    .child(div().h(px(1.0)).bg(p.separator))
-                                    .child(self.qr_panel(cx))
-                            }),
-                    )
-                    .child(self.qishui_account_panel(cx)),
-            )
-            .child(
-                v_flex()
-                    .gap(px(12.0))
-                    .child(group("导入 Cookie"))
-                    .child(
-                        account_card(&p)
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.secondary)
-                                    .child(format!(
-                                        "粘贴{}的 Cookie，仅本次运行有效。",
-                                        source.label()
-                                    )),
-                            )
-                            .child(
-                                Input::new(&self.cookie_inputs[source.index()])
-                                    .h(px(30.0))
-                                    .rounded(px(interface::RADIUS_SM))
-                                    .bg(p.content)
-                                    .content_type(InputContentType::Password),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(8.0))
-                                    .child(
-                                        ui::push_button("apply-cookie", "应用 Cookie", true, cx)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_cookie(source, false, window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        ui::push_button("clear-cookie", "清除会话", false, cx)
-                                            .text_color(p.error)
-                                            .tooltip("退出当前平台账号并删除本地保存的登录；不影响本地音乐与播放队列")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_cookie(source, true, window, cx)
-                                            })),
-                                    ),
-                            ),
+                            .truncate()
+                            .child(target.label()),
                     )
                     .child(
                         div()
-                            .px(px(4.0))
                             .text_size(px(12.0))
                             .text_color(p.secondary)
-                            .child("扫码登录保存在本地数据目录，清除会话即删除。会员与版权限制仍由平台决定。"),
+                            .truncate()
+                            .child(status),
+                    )
+                    .children(warning.map(|warning| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.warning)
+                            .child(warning)
+                    })),
+            )
+            .child(action)
+    }
+
+    /// 头像按钮下方的账号菜单：所有平台的登录都在这里，材质与应用里其他菜单一致。
+    pub(crate) fn account_menu(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let progress = motion::menu_presence("account-menu", self.account_open, window, cx)?;
+        let p = ui::palette(cx);
+        let menu = ui::popover(
+            v_flex()
+                .id("account-menu")
+                .test_support()
+                .occlude()
+                .w(px(280.0))
+                .p(px(6.0)),
+            &p,
+        )
+        .child(
+            div()
+                .px(px(6.0))
+                .pt(px(6.0))
+                .pb(px(2.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.secondary)
+                .child("账号"),
+        )
+        .children(
+            QrTarget::ALL
+                .iter()
+                .map(|target| self.account_row(*target, cx)),
+        )
+        .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(p.separator))
+        .child(
+            Control::new("cookie-login", cx)
+                .w_full()
+                .h(px(30.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .foreground(p.secondary)
+                .hover_foreground(p.text)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.0))
+                        .text_size(px(13.0))
+                        .child(
+                            div()
+                                .w(px(22.0))
+                                .flex()
+                                .justify_center()
+                                .child(ui::glyph("icons/key-round.svg", 14.0)),
+                        )
+                        .child("使用 Cookie 登录…"),
+                )
+                .accessibility_label("使用 Cookie 登录")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.account_open = false;
+                    this.cookie_error = None;
+                    this.cookie_open = true;
+                    cx.notify();
+                })),
+        );
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .top(px(ACCOUNT_MENU_TOP))
+                    .right(px(12.0))
+                    .child(motion::menu_frame(menu, progress)),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// Cookie 登录弹层：与扫码弹层同一外壳，次级入口，不占页面。
+    pub(crate) fn cookie_dialog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.cookie_open {
+            return None;
+        }
+        let p = ui::palette(cx);
+        let progress = motion::menu_presence("cookie-dialog", true, window, cx).unwrap_or(1.0);
+        let source = self.cookie_source;
+        let segment = |id: &'static str, item: OnlineSource, cx: &mut Context<Self>| {
+            ui::segment(id, item.label(), item == source, 110.0, cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.cookie_source = item;
+                    this.cookie_error = None;
+                    cx.notify();
+                },
+            ))
+        };
+        let card = dialog_card("cookie-dialog", &p)
+            .child(dialog_header(
+                ui::glyph("icons/key-round.svg", 16.0)
+                    .text_color(p.secondary)
+                    .into_any_element(),
+                "使用 Cookie 登录".into(),
+                ui::icon_button("cookie-close", "icons/x.svg", 16.0, 28.0, false, cx)
+                    .accessibility_label("关闭")
+                    .tooltip("关闭（Esc）")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cookie_open = false;
+                        cx.notify();
+                    })),
+                &p,
+            ))
+            .child(ui::segmented(
+                "cookie-source",
+                Some(source.index()),
+                110.0,
+                vec![
+                    segment("cookie-netease", OnlineSource::Netease, cx),
+                    segment("cookie-qq", OnlineSource::Qq, cx),
+                ],
+                &p,
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(
+                        Input::new(&self.cookie_inputs[source.index()])
+                            .h(px(32.0))
+                            .rounded(px(interface::RADIUS_SM))
+                            .bg(p.fill)
+                            .content_type(InputContentType::Password),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if self.cookie_error.is_some() {
+                                p.warning
+                            } else {
+                                p.secondary
+                            })
+                            .child(self.cookie_error.clone().unwrap_or_else(|| {
+                                format!(
+                                    "在浏览器登录{}后，复制请求头里的 Cookie 粘贴到这里。未经核验，仅本次运行有效。",
+                                    source.label()
+                                )
+                            })),
                     ),
             )
-            .into_any_element()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(
+                        ui::push_button("official-login", "打开官网", false, cx)
+                            .icon(Icon::new(IconName::ExternalLink).size(px(13.0)))
+                            .on_click(move |_, _, cx| cx.open_url(source.website())),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        ui::push_button("apply-cookie", "登录", true, cx).on_click(cx.listener(
+                            move |this, _, window, cx| this.set_cookie(source, false, window, cx),
+                        )),
+                    ),
+            );
+        Some(dialog_layer(
+            "cookie-scrim",
+            card,
+            progress,
+            cx.listener(|this, _, _, cx| {
+                this.cookie_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        ))
     }
 
     fn toggle_liked(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -3210,8 +3565,18 @@ impl MusicDemo {
                 _ if p.contrast => 0.80,
                 None => 0.72,
                 _ if self.lyrics_browsing => 0.72,
-                Some(1) => 0.52,
-                _ => 0.36,
+                // 字号全程一致，层次只靠明度：紧邻句明显退后，越远越暗，上下两端自然隐入背景。
+                Some(1) => 0.46,
+                Some(2) => 0.34,
+                Some(3) => 0.26,
+                _ => 0.20,
+            };
+            // 远处的句子带柔边，越远越虚；悬停、手动浏览与增强对比度下保持清晰。
+            let soften = match distance {
+                Some(far) if far >= 2 && !hovered && !self.lyrics_browsing && !p.contrast => {
+                    0.5 + 0.45 * (far.min(5) - 1) as f32
+                }
+                _ => 0.0,
             };
             // 翻译与音译随主句明度一起淡变，整体比主句再弱一档。
             let subtitle = p.text.opacity(0.78);
@@ -3229,6 +3594,40 @@ impl MusicDemo {
                         .map(|(range, lit)| (range, motion::karaoke_highlight(lit))),
                 )
             };
+            // 间奏行画三个圆点：轮到它时随间奏进度依次点亮并呼吸，其余时候是一个暗的段落记号。
+            let dots = line.interlude().then(|| {
+                let current = distance == Some(0);
+                let progress = match (self.lyrics_clock, self.lyrics.lines.get(index + 1)) {
+                    (Some(clock), Some(next)) if current && next.time > line.time => {
+                        clock.saturating_sub(line.time).as_secs_f32()
+                            / (next.time - line.time).as_secs_f32()
+                    }
+                    _ => 0.0,
+                };
+                let row = h_flex()
+                    .id(("lyric-interlude", index))
+                    .test_support()
+                    .h(px(38.0))
+                    .gap(px(9.0))
+                    .children((0..3).map(|dot| {
+                        let level = if current {
+                            0.28 + 0.72 * (progress * 3.0 - dot as f32).clamp(0.0, 1.0)
+                        } else {
+                            emphasis * 0.45
+                        };
+                        div().size(px(11.0)).rounded_full().slide_to(
+                            ("lyric-dot", index * 3 + dot),
+                            level,
+                            move |dot, level| dot.bg(p.text.opacity(level.clamp(0.08, 1.0))),
+                        )
+                    }));
+                if current && self.playback_state.snapshot.playing && !cx.reduce_motion() {
+                    row.pulse(("lyric-interlude-pulse", index))
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            });
             // 错峰跟随：整行（含命中区）相对列表滞后，不裁切行内文字。
             let lag = self
                 .lyrics_frame
@@ -3267,18 +3666,54 @@ impl MusicDemo {
                     v_flex()
                         .w_full()
                         .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(34.0))
-                                .line_height(px(38.0))
-                                .font_weight(FontWeight::EXTRA_BOLD)
-                                .line_clamp(2)
-                                .child(text)
-                                .slide_to(("lyric-fade", index), emphasis, move |text, lit| {
-                                    text.text_color(p.text.opacity(lit.clamp(0.36, 1.0)))
-                                }),
-                        )
+                        .children(dots)
+                        .when(!line.interlude(), |body| {
+                            body.child(
+                                div()
+                                    .flex_shrink_0()
+                                    // 所有句子同字号同行高：切句时不重排、不换行，只有明度过渡。
+                                    .text_size(px(32.0))
+                                    .line_height(px(38.0))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .map(|body| {
+                                                if soften > 0.0 {
+                                                    // 没有真正的高斯模糊：同一行字向八个方向错开重画，叠出柔边。
+                                                    let copy = || {
+                                                        div().line_clamp(2).child(StyledText::new(
+                                                            line.text.clone(),
+                                                        ))
+                                                    };
+                                                    body.child(copy().opacity(0.32)).children(
+                                                        (0..8).map(|step| {
+                                                            let angle = step as f32
+                                                                * std::f32::consts::FRAC_PI_4;
+                                                            copy()
+                                                                .absolute()
+                                                                .top(px(soften * angle.sin()))
+                                                                .left(px(soften * angle.cos()))
+                                                                .w_full()
+                                                                .opacity(0.11)
+                                                        }),
+                                                    )
+                                                } else {
+                                                    body.child(div().line_clamp(2).child(text))
+                                                }
+                                            })
+                                            .slide_to(
+                                                ("lyric-fade", index),
+                                                emphasis,
+                                                move |text, lit| {
+                                                    text.text_color(
+                                                        p.text.opacity(lit.clamp(0.2, 1.0)),
+                                                    )
+                                                },
+                                            ),
+                                    ),
+                            )
+                        })
                         .when(
                             self.lyrics_translation && !line.translation.is_empty(),
                             |body| {
@@ -3287,9 +3722,9 @@ impl MusicDemo {
                                         .id(("lyric-translation", index))
                                         .test_support()
                                         .flex_shrink_0()
-                                        .text_size(px(15.0))
-                                        .line_height(px(19.0))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(px(18.0))
+                                        .line_height(px(23.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .line_clamp(2)
                                         .child(line.translation.clone())
                                         .slide_to(
@@ -3297,7 +3732,7 @@ impl MusicDemo {
                                             emphasis,
                                             move |text, lit| {
                                                 text.text_color(
-                                                    subtitle.opacity(lit.clamp(0.36, 1.0)),
+                                                    subtitle.opacity(lit.clamp(0.2, 1.0)),
                                                 )
                                             },
                                         ),
@@ -3312,8 +3747,8 @@ impl MusicDemo {
                                         .id(("lyric-romanization", index))
                                         .test_support()
                                         .flex_shrink_0()
-                                        .text_size(px(13.0))
-                                        .line_height(px(16.0))
+                                        .text_size(px(14.0))
+                                        .line_height(px(18.0))
                                         .truncate()
                                         .child(line.romanization.clone())
                                         .slide_to(
@@ -3321,7 +3756,7 @@ impl MusicDemo {
                                             emphasis,
                                             move |text, lit| {
                                                 text.text_color(
-                                                    subtitle.opacity(lit.clamp(0.36, 1.0)),
+                                                    subtitle.opacity(lit.clamp(0.2, 1.0)),
                                                 )
                                             },
                                         ),
@@ -3344,7 +3779,7 @@ impl MusicDemo {
         }
     }
 
-    fn lyrics_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn lyrics_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         // 提示文字叠在模糊封面上；设置浮层仍随系统外观。
         let lp = ui::lyrics_palette(p);
@@ -3363,23 +3798,13 @@ impl MusicDemo {
             px(100.0)
         } else {
             px(96.0
-                + if has_translation { 42.0 } else { 0.0 }
-                + if has_romanization { 20.0 } else { 0.0 })
+                + if has_translation { 50.0 } else { 0.0 }
+                + if has_romanization { 22.0 } else { 0.0 })
         };
         let count = if self.lyrics.lines.is_empty() {
             self.lyrics.plain.len()
         } else {
             self.lyrics.lines.len()
-        };
-        let hint = |text: String| {
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .text_size(px(14.0))
-                .text_color(lp.secondary)
-                .child(text)
         };
         let searchable = self
             .current_track()
@@ -3399,7 +3824,26 @@ impl MusicDemo {
             !self.lyrics_open && !self.lyrics_loaded && self.current_track().is_some();
         // 换用版本时继续显示当前歌词，只有本来就没有歌词时才显示读取提示。
         let content = if (self.lyrics_loading && self.lyrics.is_empty()) || closing_while_loading {
-            hint("正在读取歌词…".into()).into_any_element()
+            // 与歌词行同位置的骨架，只在加载期间呼吸。
+            v_flex()
+                .id("lyrics-skeleton")
+                .test_support()
+                .flex_1()
+                .justify_center()
+                .px(px(12.0))
+                .gap(px(40.0))
+                .children([0.62, 0.44, 0.78, 0.5, 0.36].into_iter().enumerate().map(
+                    |(index, width)| {
+                        div()
+                            .w(relative(width))
+                            .max_w(px(560.0))
+                            .h(px(28.0))
+                            .rounded(px(8.0))
+                            .bg(lp.text.opacity(if index == 2 { 0.22 } else { 0.10 }))
+                    },
+                ))
+                .pulse("lyrics-skeleton-pulse")
+                .into_any_element()
         } else if let Some(error) = &self.lyrics_error {
             v_flex()
                 .flex_1()
@@ -3509,114 +3953,291 @@ impl MusicDemo {
                 })
                 .into_any_element()
         };
-        let small = |id: &'static str, label: &'static str, cx: &App| {
-            ui::push_button(id, label, false, cx)
-                .h(px(26.0))
-                .px(px(10.0))
-                .text_size(px(12.0))
-        };
-        let toggle = |button: Control, on: bool| {
-            button.when(on, |button| {
-                button.bg(p.accent.opacity(0.16)).text_color(p.accent)
-            })
-        };
         v_flex()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .gap(px(10.0))
-            .when(self.lyrics_settings_open, |panel| {
-                panel.child(
-                    ui::popover(
-                        h_flex().flex_wrap().gap(px(6.0)).p(px(8.0)).items_center(),
-                        &p,
-                    )
-                    .child(
-                        small("lyrics-later", "延后", cx)
-                            .tooltip("歌词延后 0.25 秒")
-                            .disabled(self.lyrics.lines.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| this.offset_lyrics(-250, cx))),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.0))
-                            .text_center()
-                            .text_size(px(12.0))
-                            .text_color(p.secondary)
-                            .child(format!(
-                                "{:+.2} 秒",
-                                f64::from(self.lyrics_offset_ms) / 1000.0
-                            )),
-                    )
-                    .child(
-                        small("lyrics-earlier", "提前", cx)
-                            .tooltip("歌词提前 0.25 秒")
-                            .disabled(self.lyrics.lines.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| this.offset_lyrics(250, cx))),
-                    )
-                    .child(
-                        small("lyrics-reset-offset", "重置偏移", cx)
-                            .disabled(self.lyrics_offset_ms == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.lyrics_offset_ms = 0;
-                                this.sync_lyrics();
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(p.separator))
-                    .child(toggle(
-                        small("lyrics-translation", "翻译", cx)
-                            .toggled(self.lyrics_translation)
-                            .disabled(!has_translation)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.lyrics_translation = !this.lyrics_translation;
-                                cx.notify();
-                            })),
-                        self.lyrics_translation && has_translation,
-                    ))
-                    .child(toggle(
-                        small("lyrics-romanization", "音译", cx)
-                            .toggled(self.lyrics_romanization)
-                            .disabled(!has_romanization)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.lyrics_romanization = !this.lyrics_romanization;
-                                cx.notify();
-                            })),
-                        self.lyrics_romanization && has_romanization,
-                    )),
-                )
-            })
             .child(content)
-            .children(self.lyric_picker(window, cx))
-            .when(
-                self.lyrics_settings_open && !self.lyrics.lines.is_empty(),
-                |panel| {
-                    panel.child(div().text_size(px(12.0)).text_color(lp.secondary).child(
-                        match self.lyrics.origin.as_ref() {
-                            Some(origin) => format!(
-                                "来源：{}{} · 点击歌词定位 · 正偏移表示提前",
-                                origin.source.label(),
-                                origin.matched.as_ref().map_or_else(String::new, |matched| {
-                                    format!(
-                                        "（{}：{matched}）",
-                                        if origin.manual {
-                                            "手动选择"
-                                        } else {
-                                            "自动匹配"
-                                        }
-                                    )
-                                })
-                            ),
-                            None => "点击歌词定位 · 正偏移表示提前".into(),
-                        },
-                    ))
-                },
-            )
             .into_any_element()
     }
 
-    /// 歌词版本面板：锚定在歌词页右上角的浮层。首项“自动选择”，其后按同录音评分列出各来源版本；
+    /// 歌词设置：从左侧工具列旁展开的浮层。时间偏移是步进器，翻译与音译是整行可点的开关，
+    /// 底部说明当前歌词的来源。点外部或按 Esc 收起；调整时歌词在后面即时变化。
+    fn lyric_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let progress = motion::menu_presence(
+            "lyric-settings",
+            self.lyrics_open && self.lyrics_settings_open,
+            window,
+            cx,
+        )?;
+        let p = ui::palette(cx);
+        let timed = !self.lyrics.lines.is_empty();
+        let has_translation = self
+            .lyrics
+            .lines
+            .iter()
+            .any(|line| !line.translation.is_empty());
+        let has_romanization = self
+            .lyrics
+            .lines
+            .iter()
+            .any(|line| !line.romanization.is_empty());
+        let caption = |text: &'static str| {
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.secondary)
+                .child(text)
+        };
+        let step = |id: &'static str, label: &'static str, tooltip: &'static str, cx: &App| {
+            ui::push_button(id, label, false, cx)
+                .w(px(64.0))
+                .h(px(30.0))
+                .p_0()
+                .text_size(px(12.0))
+                .tooltip(tooltip)
+                .disabled(!timed)
+        };
+        let offset = self.lyrics_offset_ms;
+        let offset_row = h_flex()
+            .gap(px(8.0))
+            .child(
+                step("lyrics-later", "延后", "歌词延后 0.25 秒", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.offset_lyrics(-250, cx))),
+            )
+            .child(
+                v_flex().flex_1().min_w_0().items_center().child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if offset == 0 { p.secondary } else { p.text })
+                        .child(if offset == 0 {
+                            "未偏移".to_string()
+                        } else {
+                            format!("{:+.2} 秒", f64::from(offset) / 1000.0)
+                        }),
+                ),
+            )
+            .child(
+                step("lyrics-earlier", "提前", "歌词提前 0.25 秒", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.offset_lyrics(250, cx))),
+            );
+        let offset_hint = h_flex()
+            .h(px(22.0))
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(p.secondary)
+                    .child(if !timed {
+                        "这份歌词没有时间轴，无法调整"
+                    } else if offset > 0 {
+                        "歌词比原来早出现"
+                    } else if offset < 0 {
+                        "歌词比原来晚出现"
+                    } else {
+                        "歌词慢了点“提前”，快了点“延后”"
+                    }),
+            )
+            .when(offset != 0, |row| {
+                row.child(
+                    ui::push_button("lyrics-reset-offset", "重置", false, cx)
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .text_size(px(11.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lyrics_offset_ms = 0;
+                            this.sync_lyrics();
+                            cx.notify();
+                        })),
+                )
+            });
+        // 整行可点的开关：右侧的滑块只是状态指示，命中区是整行。
+        let switch = |id: &'static str,
+                      knob: &'static str,
+                      title: &'static str,
+                      on: bool,
+                      available: bool,
+                      cx: &App| {
+            let on = on && available;
+            Control::new(id, cx)
+                .w_full()
+                .h(px(44.0))
+                .px(px(10.0))
+                .rounded(px(interface::RADIUS_SM))
+                .justify_start()
+                .toggled(on)
+                .disabled(!available)
+                .accessibility_label(format!("{title}，{}", if on { "已显示" } else { "已隐藏" }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.0))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child(title),
+                                )
+                                .child(div().text_size(px(11.0)).text_color(p.secondary).child(
+                                    if available {
+                                        "显示在每句歌词下方"
+                                    } else {
+                                        "这份歌词没有提供"
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .relative()
+                                .w(px(34.0))
+                                .h(px(20.0))
+                                .rounded(px(10.0))
+                                .slide_to(
+                                    ElementId::Name(format!("{knob}-track").into()),
+                                    if on { 1.0 } else { 0.0 },
+                                    move |track, lit| {
+                                        track.bg(motion::lerp_color(
+                                            p.fill,
+                                            p.accent,
+                                            lit.clamp(0.0, 1.0),
+                                        ))
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.0))
+                                        .size(px(16.0))
+                                        .rounded_full()
+                                        .slide_to(
+                                            knob,
+                                            if on { 1.0 } else { 0.0 },
+                                            move |knob, at| {
+                                                let at = at.clamp(0.0, 1.0);
+                                                knob.left(px(2.0 + 14.0 * at)).bg(
+                                                    motion::lerp_color(
+                                                        p.secondary,
+                                                        p.on_accent,
+                                                        at,
+                                                    ),
+                                                )
+                                            },
+                                        ),
+                                ),
+                        ),
+                )
+        };
+        let source = match self.lyrics.origin.as_ref() {
+            Some(origin) => format!(
+                "{} · {}歌词{}",
+                origin.source.label(),
+                self.lyrics.format_label(),
+                origin
+                    .matched
+                    .as_ref()
+                    .map_or_else(String::new, |matched| format!(
+                        "（{}：{matched}）",
+                        if origin.manual {
+                            "手动选择"
+                        } else {
+                            "自动匹配"
+                        }
+                    ))
+            ),
+            None => "暂无歌词".to_string(),
+        };
+        let panel = ui::popover(
+            v_flex()
+                .id("lyric-settings")
+                .test_support()
+                .occlude()
+                .w(px(300.0))
+                .p(px(16.0))
+                .gap(px(10.0)),
+            &p,
+        )
+        .rounded(px(interface::RADIUS_LG))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child("歌词设置"),
+        )
+        .child(
+            v_flex()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(interface::RADIUS_MD))
+                .bg(p.fill)
+                .child(caption("时间偏移"))
+                .child(offset_row)
+                .child(offset_hint),
+        )
+        .child(
+            v_flex()
+                .child(
+                    switch(
+                        "lyrics-translation",
+                        "lyrics-translation-knob",
+                        "翻译",
+                        self.lyrics_translation,
+                        has_translation,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lyrics_translation = !this.lyrics_translation;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    switch(
+                        "lyrics-romanization",
+                        "lyrics-romanization-knob",
+                        "音译",
+                        self.lyrics_romanization,
+                        has_romanization,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lyrics_romanization = !this.lyrics_romanization;
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(div().h(px(1.0)).bg(p.separator))
+        .child(
+            v_flex()
+                .gap(px(2.0))
+                .child(caption("来源"))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text)
+                        .line_clamp(2)
+                        .child(source),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.secondary)
+                        .child("点击任意一句歌词可跳到那里播放"),
+                ),
+        );
+        Some(interface::lyrics_flyout(panel, progress))
+    }
+
+    /// 歌词版本面板：从左侧工具列旁展开的浮层。首项“自动选择”，其后按同录音评分列出各来源版本；
     /// 正在使用的项打勾，载入中与失败的项各有标记。点外部或按 Esc 收起，再次打开沿用本曲结果。
     fn lyric_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let progress = motion::menu_presence(
@@ -3651,15 +4272,12 @@ impl MusicDemo {
         found.sort_by_key(|candidate| candidate.sort_key());
 
         let chip = |id: ElementId, label: String, selected: bool, cx: &App| {
-            ui::push_button(id, label, false, cx)
-                .h(px(24.0))
-                .px(px(9.0))
-                .rounded(px(12.0))
+            ui::push_button(id, label, selected, cx)
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(13.0))
                 .text_size(px(12.0))
                 .toggled(selected)
-                .when(selected, |chip| {
-                    chip.bg(p.accent.opacity(0.16)).text_color(p.accent)
-                })
         };
         let mut chips = vec![
             chip(
@@ -3820,10 +4438,10 @@ impl MusicDemo {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
-                            .child("选择歌词"),
+                            .child("歌词版本"),
                     )
                     .child(
                         div()
@@ -3869,21 +4487,15 @@ impl MusicDemo {
                 .id("lyric-picker")
                 .test_support()
                 .occlude()
-                .w(px(480.0))
-                .max_h(window.viewport_size().height - px(72.0))
-                .p(px(12.0))
-                .gap(px(10.0)),
+                .w(px(440.0))
+                .max_h(window.viewport_size().height - px(48.0))
+                .p(px(16.0))
+                .gap(px(12.0)),
             &p,
         )
+        .rounded(px(interface::RADIUS_LG))
         .child(header)
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap(px(6.0))
-                .px(px(2.0))
-                .children(chips),
-        )
-        .child(div().h(px(1.0)).mx(px(2.0)).bg(p.separator))
+        .child(h_flex().flex_wrap().gap(px(8.0)).children(chips))
         .child(
             v_flex()
                 .id("lyric-versions")
@@ -3894,7 +4506,7 @@ impl MusicDemo {
                     300.0
                 }))
                 .overflow_y_scroll()
-                .gap(px(2.0))
+                .gap(px(4.0))
                 .children(rows)
                 .children(status),
         )
@@ -3905,17 +4517,7 @@ impl MusicDemo {
                 .text_color(p.secondary)
                 .child("格式以实际歌词为准；选择仅对本次播放有效"),
         );
-        Some(
-            deferred(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .child(motion::menu_frame(panel, progress)),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        Some(interface::lyrics_flyout(panel, progress))
     }
 
     fn lyric_preview_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3929,9 +4531,9 @@ impl MusicDemo {
             .test_support()
             .flex_shrink_0()
             .gap(px(8.0))
-            .pt(px(10.0))
-            .border_t_1()
-            .border_color(p.separator);
+            .p(px(12.0))
+            .rounded(px(interface::RADIUS_MD))
+            .bg(p.fill);
         match &preview.result {
             None => {
                 panel = panel.child(
@@ -3994,7 +4596,8 @@ impl MusicDemo {
                     lyrics
                         .lines
                         .iter()
-                        .take(2)
+                        .filter(|line| !line.interlude())
+                        .take(3)
                         .map(|line| line.text.clone())
                         .collect()
                 };
@@ -4005,7 +4608,8 @@ impl MusicDemo {
                             .children(snippets.into_iter().map(|line| {
                                 div()
                                     .truncate()
-                                    .text_size(px(14.0))
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text)
                                     .child(line)
                             })),
@@ -4022,9 +4626,7 @@ impl MusicDemo {
                                     .child(description),
                             )
                             .child(
-                                ui::push_button("use-lyric-preview", "使用这份歌词", false, cx)
-                                    .bg(p.accent.opacity(0.18))
-                                    .foreground(p.accent)
+                                ui::push_button("use-lyric-preview", "使用这份歌词", true, cx)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.use_lyric_preview(window, cx);
                                     })),
@@ -4068,28 +4670,71 @@ impl MusicDemo {
                     .filter(|(failed, _)| failed.same(&pick))
                     .map(|(_, error)| error.clone())
             });
-        let leading = if pending {
+        // 前导格：来源标识（自动选择为魔法棒式的通用图标）；载入中与失败替换图标，使用中在右下角打勾。
+        let mark = if pending {
             div()
                 .child(
                     ui::icon("icons/loader.svg")
-                        .size(px(14.0))
+                        .size(px(16.0))
                         .text_color(p.secondary),
                 )
                 .pulse("lyric-pick-pending")
                 .into_any_element()
         } else if failure.is_some() {
             ui::icon("icons/triangle-alert.svg")
-                .size(px(14.0))
+                .size(px(16.0))
                 .text_color(p.warning)
                 .into_any_element()
-        } else if current {
-            Icon::new(IconName::Check)
-                .size(px(14.0))
-                .text_color(p.accent)
-                .into_any_element()
         } else {
-            div().into_any_element()
+            match &pick {
+                LyricPick::Version(candidate)
+                    if candidate.source == lyrics::LyricSource::Netease =>
+                {
+                    img(interface::source_logo(OnlineSource::Netease))
+                        .size(px(18.0))
+                        .into_any_element()
+                }
+                LyricPick::Version(candidate) if candidate.source == lyrics::LyricSource::Qq => {
+                    img(interface::source_logo(OnlineSource::Qq))
+                        .size(px(18.0))
+                        .into_any_element()
+                }
+                LyricPick::Version(_) => ui::glyph("icons/mic-vocal.svg", 16.0)
+                    .text_color(p.secondary)
+                    .into_any_element(),
+                LyricPick::Auto => ui::glyph("icons/refresh-cw.svg", 15.0)
+                    .text_color(if current { p.accent } else { p.secondary })
+                    .into_any_element(),
+            }
         };
+        let leading = div()
+            .relative()
+            .size(px(36.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(interface::RADIUS_SM))
+            .bg(p.fill)
+            .child(mark)
+            .when(current && !pending && failure.is_none(), |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .right(px(-4.0))
+                        .bottom(px(-4.0))
+                        .size(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(p.accent)
+                        .child(
+                            Icon::new(IconName::Check)
+                                .size(px(10.0))
+                                .text_color(p.on_accent),
+                        ),
+                )
+            });
         let (subtitle, subtitle_color) = match (&failure, pending) {
             (_, true) => ("正在读取歌词与逐字时间…".to_string(), p.secondary),
             (Some(error), false) => (format!("读取失败：{error}"), p.warning),
@@ -4109,9 +4754,9 @@ impl MusicDemo {
         );
         Control::new(id, cx)
             .w_full()
-            .h(px(56.0))
-            .px(px(10.0))
-            .rounded(px(10.0))
+            .h(px(60.0))
+            .px(px(12.0))
+            .rounded(px(interface::RADIUS_MD))
             .justify_start()
             .toggled(current || inspecting)
             .when(current || inspecting, |row| row.bg(p.accent.opacity(0.12)))
@@ -4126,15 +4771,8 @@ impl MusicDemo {
             .child(
                 h_flex()
                     .w_full()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_center()
-                            .child(leading),
-                    )
+                    .gap(px(12.0))
+                    .child(div().flex_shrink_0().child(leading))
                     .child(
                         v_flex()
                             .flex_1()
@@ -4168,7 +4806,19 @@ impl MusicDemo {
                                         .text_color(p.secondary)
                                         .child(duration),
                                 )
-                                .child(div().text_size(px(11.0)).text_color(tone).child(badge)),
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .h(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(interface::RADIUS_XS))
+                                        .bg(tone.opacity(0.14))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tone)
+                                        .child(badge),
+                                ),
                         )
                     }),
             )
@@ -4527,89 +5177,69 @@ fn open_main_window(cx: &mut App) {
     cx.activate(true);
 }
 
-/// 账号页的分组卡：填充底、圆角 16、内边距 16。
-fn account_card(p: &ui::Palette) -> Div {
-    v_flex()
-        .gap(px(12.0))
-        .p(px(16.0))
-        .rounded(px(interface::RADIUS_LG))
-        .bg(p.fill)
+/// 账号菜单相对窗口顶部的位置：紧贴工具栏头像按钮下方。
+const ACCOUNT_MENU_TOP: f32 = 46.0;
+
+/// 登录弹层的卡片外壳：与菜单同材质，圆角更大；弹层内的点击不算“点外部”。
+fn dialog_card(id: &'static str, p: &ui::Palette) -> impl IntoElement + ParentElement {
+    ui::popover(v_flex(), p)
+        .id(id)
+        .test_support()
+        .occlude()
+        .w(px(320.0))
+        .p(px(20.0))
+        .gap(px(16.0))
+        .items_center()
+        .rounded(px(20.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// 账号行：标识、名称、带状态点的状态行与可选提醒，操作靠右。各平台同一结构；
-/// 登录与否由状态点与文字共同表达。
-fn account_row(
-    mark: AnyElement,
-    name: impl Into<SharedString>,
-    status: String,
-    signed_in: bool,
-    warning: Option<String>,
-    actions: Div,
-    p: &ui::Palette,
-) -> Div {
+fn dialog_header(mark: AnyElement, title: SharedString, close: Control, p: &ui::Palette) -> Div {
     h_flex()
-        .justify_between()
-        .gap(px(12.0))
+        .w_full()
+        .gap(px(10.0))
+        .child(mark)
         .child(
-            h_flex()
+            div()
                 .flex_1()
                 .min_w_0()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .size(px(36.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(interface::RADIUS_SM))
-                        .bg(p.content)
-                        .child(mark),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .truncate()
-                                .child(name.into()),
-                        )
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(if signed_in { p.accent } else { p.tertiary }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .text_color(p.secondary)
-                                        .child(status),
-                                ),
-                        )
-                        .children(warning.map(|warning| {
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(p.warning)
-                                .child(warning)
-                        })),
-                ),
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(title),
         )
-        .child(actions)
+        .child(close)
 }
+
+/// 居中弹层的遮罩：压暗底下的页面并拦住点击，点遮罩即关闭。
+fn dialog_layer(
+    id: &'static str,
+    card: impl IntoElement,
+    progress: f32,
+    dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    deferred(
+        div()
+            .id(id)
+            .test_support()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::black().opacity(0.36 * progress))
+            .on_mouse_down(MouseButton::Left, dismiss)
+            .child(motion::menu_frame(card, progress)),
+    )
+    .with_priority(3)
+    .into_any_element()
+}
+
+const QR_ALREADY_DONE: &str = "关闭前已完成登录；如需退出请点击“退出登录”";
+
+/// 扫码成功后弹层停留的时间：让人看清“登录成功”再收起。
+const QR_DONE_LINGER: Duration = Duration::from_millis(1100);
 
 // 扫码登录保存在数据目录的独立文件；读盘与平台核验放在后台，恢复和核验后各刷新一次窗口。
 fn restore_saved_login(cx: &mut App) {
@@ -4623,7 +5253,14 @@ fn restore_saved_login(cx: &mut App) {
     if !netease.exists() && legacy.is_file() {
         let _ = std::fs::rename(&legacy, &netease);
     }
-    providers.enable_vault(Arc::new(providers::FileVault(netease)));
+    providers.enable_vault(
+        OnlineSource::Netease,
+        Arc::new(providers::FileVault(netease)),
+    );
+    providers.enable_vault(
+        OnlineSource::Qq,
+        Arc::new(providers::FileVault(dir.join("qq-session.json"))),
+    );
     providers
         .qishui
         .enable_store(dir.join("qishui-session.json"));
@@ -4632,7 +5269,14 @@ fn restore_saved_login(cx: &mut App) {
         let restored = background
             .spawn({
                 let providers = providers.clone();
-                async move { (providers.restore_saved(), providers.qishui.restore()) }
+                async move {
+                    // QQ 没有可靠的失效判定接口：恢复后不另行核验，以实际请求结果为准。
+                    let _ = providers.restore_saved(OnlineSource::Qq);
+                    (
+                        providers.restore_saved(OnlineSource::Netease),
+                        providers.qishui.restore(),
+                    )
+                }
             })
             .await;
         cx.update(|cx| cx.refresh_windows());
@@ -5683,9 +6327,12 @@ mod ui_tests {
             assert_eq!(mask, window.find("lyrics-view").bounds());
             assert!(window.try_find("search").is_none());
             window.click("lyrics-settings", cx);
+            assert!(view.read(cx).lyrics_settings_open);
+            // 设置浮层打开时点外部（包括收起按钮）只关闭浮层，再点才收起歌词。
+            window.click("hide-lyrics", cx);
+            assert!(view.read(cx).lyrics_open && !view.read(cx).lyrics_settings_open);
             window.click("hide-lyrics", cx);
             assert!(!view.read(cx).lyrics_open);
-            assert!(view.read(cx).lyrics_settings_open);
             assert_eq!(window.find("lyrics-reveal-mask").bounds(), mask);
         })
         .unwrap();
@@ -5802,7 +6449,7 @@ mod ui_tests {
             let lyric = window.find(("lyric", 0usize)).bounds();
             let translation = window.find(("lyric-translation", 0usize)).bounds();
             let romanization = window.find(("lyric-romanization", 0usize)).bounds();
-            assert_eq!(translation.size.height, px(38.0));
+            assert_eq!(translation.size.height, px(46.0));
             assert!(translation.bottom() <= romanization.origin.y);
             assert!(romanization.bottom() <= lyric.bottom());
             assert_eq!(window.find("deck").bounds(), deck);
@@ -5815,12 +6462,23 @@ mod ui_tests {
             assert_eq!(lyrics_view.origin, main.origin);
             assert_eq!(lyrics_view.bottom(), main.bottom());
             assert!(lyrics_view.origin.x > deck.right() && lyrics_view.origin.y < deck.origin.y);
-            assert!(lyric.origin.y >= window.find("lyrics-earlier").bounds().bottom());
+            // 工具列竖排在歌词区左缘，窄窗口下也不压歌词；设置浮层从它右侧展开且不出歌词区。
+            let rail = window.find("lyrics-rail").bounds();
+            let settings = window.find("lyric-settings").bounds();
+            assert!(rail.origin.x >= lyrics_view.origin.x && rail.right() <= lyric.origin.x);
+            assert!(window.find("hide-lyrics").bounds().right() <= settings.origin.x);
+            assert!(settings.right() <= lyrics_view.right());
+            assert!(settings.origin.y >= lyrics_view.origin.y);
+            assert!(settings.bottom() <= lyrics_view.bottom());
+            assert!(window.find("lyrics-earlier").visible());
             assert!(lyric.bottom() <= lyrics_view.bottom());
             window.click("lyrics-romanization", cx);
             window.render_frame(cx);
             assert!(window.try_find(("lyric-romanization", 0usize)).is_none());
             assert_eq!(window.find(("lyric", 0usize)).bounds(), lyric);
+            // 再点一次设置按钮收起浮层，之后听歌台的按钮才接收点击。
+            window.click("lyrics-settings", cx);
+            assert!(!view.read(cx).lyrics_settings_open);
             window.click("next", cx);
             assert_eq!(view.read(cx).playback.read(cx).state().current, Some(1));
             assert!(view.read(cx).lyrics_open);
@@ -6386,7 +7044,7 @@ mod ui_tests {
             window.render_frame(cx);
             assert!(view.read(cx).account_open);
             assert!(!view.read(cx).user_playlists_loading);
-            window.find("qr-login");
+            window.find("login-netease");
         })
         .unwrap();
     }

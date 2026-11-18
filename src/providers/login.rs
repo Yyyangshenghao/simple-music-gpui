@@ -1,4 +1,5 @@
 //! 网易云扫码登录：unikey → 本地二维码 → 轮询授权；结果绑定发起时的账号版本，核验资料后才提交。
+//! `Guard` 与 `commit_login` 由各平台扫码共用。
 use super::{OnlineSource, Providers, Value, json, netease, netease_raw, normalize_cookie};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,11 +9,25 @@ const LOGIN_COOKIES: [&str; 5] = ["MUSIC_U", "__csrf", "MUSIC_A_T", "MUSIC_R_T",
 
 pub struct QrLogin {
     key: String,
-    epoch: u64,
     pub url: String,
-    // 取消与提交都在会话锁内修改，二者顺序确定。
+    pub(super) guard: Guard,
+}
+
+/// 一次扫码的提交凭证：记录发起时的账号版本；取消与提交都在会话锁内修改，二者顺序确定。
+pub(super) struct Guard {
+    pub(super) epoch: u64,
     cancelled: AtomicBool,
     committed: AtomicBool,
+}
+
+impl Guard {
+    pub(super) fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            cancelled: AtomicBool::new(false),
+            committed: AtomicBool::new(false),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -82,22 +97,24 @@ impl Providers {
         Ok(QrLogin {
             url: format!("https://music.163.com/login?codekey={key}"),
             key,
-            epoch,
-            cancelled: AtomicBool::new(false),
-            committed: AtomicBool::new(false),
+            guard: Guard::new(epoch),
         })
     }
 
     /// 取消扫码；返回 true 表示取消前授权已提交，界面需按账号变化处理。
     pub fn netease_qr_cancel(&self, login: &QrLogin) -> bool {
+        self.cancel_login(&login.guard)
+    }
+
+    pub(super) fn cancel_login(&self, guard: &Guard) -> bool {
         let _sessions = self.sessions.lock().unwrap();
-        login.cancelled.store(true, Ordering::SeqCst);
-        login.committed.load(Ordering::SeqCst)
+        guard.cancelled.store(true, Ordering::SeqCst);
+        guard.committed.load(Ordering::SeqCst)
     }
 
     pub fn netease_qr_poll(&self, login: &QrLogin) -> Result<QrStatus, String> {
         let stale = || "账号会话已变化，本次扫码已取消".to_string();
-        if !self.is_current(OnlineSource::Netease, login.epoch) {
+        if !self.is_current(OnlineSource::Netease, login.guard.epoch) {
             return Err(stale());
         }
         let (value, cookies) = netease_raw(
@@ -109,14 +126,14 @@ impl Providers {
             Step::Status(status) => return Ok(status),
             Step::Authorized(cookie) => cookie,
         };
-        if !self.is_current(OnlineSource::Netease, login.epoch) {
+        if !self.is_current(OnlineSource::Netease, login.guard.epoch) {
             return Err(stale());
         }
         let account = netease("/api/nuser/account/get", json!({}), &cookie)
             .map_err(|_| "已授权，但账号资料核验失败，请重新扫码")?;
         let name = nickname(&account["profile"]["nickname"])
             .ok_or("已授权，但网易云未返回账号资料，请重新扫码")?;
-        let epoch = self.commit_login(login, cookie, name.clone())?;
+        let epoch = self.commit_login(OnlineSource::Netease, &login.guard, cookie, name.clone())?;
         Ok(QrStatus::LoggedIn {
             nickname: name,
             epoch,
@@ -126,25 +143,27 @@ impl Providers {
     // 只有扫码未取消、发起后账号未被导入/清除时才提交，否则丢弃这次授权。
     pub(super) fn commit_login(
         &self,
-        login: &QrLogin,
+        source: OnlineSource,
+        guard: &Guard,
         cookie: String,
         nickname: String,
     ) -> Result<u64, String> {
         let mut sessions = self.sessions.lock().unwrap();
-        if login.cancelled.load(Ordering::SeqCst) {
+        if guard.cancelled.load(Ordering::SeqCst) {
             return Err("扫码已取消，本次授权已丢弃".into());
         }
-        let session = &mut sessions[OnlineSource::Netease.index()];
-        if session.epoch != login.epoch {
+        let session = &mut sessions[source.index()];
+        if session.epoch != guard.epoch {
             return Err("账号会话已变化，本次扫码结果已丢弃".into());
         }
         session.epoch += 1;
-        self.vault_send(super::vault::Op::Save(super::vault::encode(
-            &cookie, &nickname,
-        )));
+        self.vault_send(
+            source,
+            super::vault::Op::Save(super::vault::encode(source, &cookie, &nickname)),
+        );
         session.cookie = cookie;
         session.nickname = Some(nickname);
-        login.committed.store(true, Ordering::SeqCst);
+        guard.committed.store(true, Ordering::SeqCst);
         Ok(session.epoch)
     }
 }
@@ -203,10 +222,8 @@ pub(super) mod tests {
     fn login(providers: &Providers) -> QrLogin {
         QrLogin {
             key: "k".into(),
-            epoch: providers.epoch(OnlineSource::Netease),
             url: String::new(),
-            cancelled: AtomicBool::new(false),
-            committed: AtomicBool::new(false),
+            guard: Guard::new(providers.epoch(OnlineSource::Netease)),
         }
     }
 
@@ -217,14 +234,24 @@ pub(super) mod tests {
         providers.clear_cookie(OnlineSource::Netease);
         assert!(
             providers
-                .commit_login(&stale, "MUSIC_U=a".into(), "旧".into())
+                .commit_login(
+                    OnlineSource::Netease,
+                    &stale.guard,
+                    "MUSIC_U=a".into(),
+                    "旧".into()
+                )
                 .is_err()
         );
         let cancelled = login(&providers);
         assert!(!providers.netease_qr_cancel(&cancelled));
         assert!(
             providers
-                .commit_login(&cancelled, "MUSIC_U=a".into(), "旧".into())
+                .commit_login(
+                    OnlineSource::Netease,
+                    &cancelled.guard,
+                    "MUSIC_U=a".into(),
+                    "旧".into()
+                )
                 .is_err()
         );
         assert!(
@@ -234,7 +261,12 @@ pub(super) mod tests {
         );
         let fresh = login(&providers);
         let epoch = providers
-            .commit_login(&fresh, "MUSIC_U=a".into(), "新用户".into())
+            .commit_login(
+                OnlineSource::Netease,
+                &fresh.guard,
+                "MUSIC_U=a".into(),
+                "新用户".into(),
+            )
             .unwrap();
         assert!(providers.is_current(OnlineSource::Netease, epoch));
         assert!(providers.netease_qr_cancel(&fresh));

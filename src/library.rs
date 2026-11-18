@@ -57,7 +57,7 @@ pub fn normalize_cover_url(raw: &str, source: OnlineSource) -> Option<String> {
     let host = url.host_str()?;
     let allowed = match source {
         OnlineSource::Netease => host == "music.126.net" || host.ends_with(".music.126.net"),
-        OnlineSource::Qq => ["y.gtimg.cn", "qpic.y.qq.com"].contains(&host),
+        OnlineSource::Qq => ["y.gtimg.cn", "qpic.y.qq.com", "music-file.y.qq.com"].contains(&host),
     };
     if !allowed
         || !["http", "https"].contains(&url.scheme())
