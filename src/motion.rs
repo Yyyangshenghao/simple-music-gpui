@@ -6,7 +6,7 @@
 //! - 往返状态用 `hover_motion`、`slide_to`：弹簧中途反向从当前值继续，不排队旧动画。
 //! - 需要退场的浮层用 `*_presence`：返回 `Some(进度)` 时才渲染，关闭后渲染到淡出结束。
 //! - 系统“减少动态”下 GPUI 与 gpui-base 都直接呈现终态；静止后不再请求帧。
-use gpui_kit::base::{Presence, Transition, transition};
+use gpui_kit::base::{Presence, Spring, Transition, spring, transition};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::{prelude::*, *};
@@ -172,8 +172,470 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
     }
 }
 
+const SCENE_SHIFT: Duration = Duration::from_millis(190);
+
+pub(crate) fn scene_reveal(expanded: bool, window: &mut Window, cx: &mut App) -> f32 {
+    transition(
+        "scene-reveal",
+        if expanded { 1.0 } else { 0.0 },
+        Transition::new(if expanded {
+            Duration::from_millis(300)
+        } else {
+            PANEL
+        })
+        .ease(ease_out_quint()),
+        window,
+        cx,
+    )
+}
+
+pub(crate) fn scene_shift(
+    scene: u16,
+    target: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Point<Pixels> {
+    let travel = Transition::new(SCENE_SHIFT).ease(ease_out_quint());
+    let id = ElementId::from(("scene-shift", scene as usize));
+    point(
+        transition((id.clone(), "x"), target.x, travel.clone(), window, cx) - target.x,
+        transition((id, "y"), target.y, travel, window, cx) - target.y,
+    )
+}
+
+pub(crate) fn queue_row_shift(
+    revision: usize,
+    index: usize,
+    offset: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) -> Pixels {
+    let id = ElementId::from((SharedString::from(format!("queue-shift-{revision}")), index));
+    transition(
+        id,
+        offset,
+        Transition::new(PANEL).ease(queue_ease),
+        window,
+        cx,
+    )
+}
+
+fn queue_ease(t: f32) -> f32 {
+    cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct QueueDragPose {
+    pub(crate) origin: Point<Pixels>,
+    pub(crate) scale: f32,
+    pub(crate) tilt: f32,
+}
+
+/// 参考 Simple Music 的 useQueueDrag 和 queueDragLift，按实际帧间隔平滑跟手。
+pub(crate) struct QueueDragMotion {
+    pub(crate) pose: QueueDragPose,
+    velocity_x: f32,
+    last: Instant,
+}
+
+impl QueueDragMotion {
+    pub(crate) fn new(origin: Point<Pixels>, now: Instant) -> Self {
+        Self {
+            pose: QueueDragPose {
+                origin,
+                scale: 1.0,
+                tilt: 0.0,
+            },
+            velocity_x: 0.0,
+            last: now,
+        }
+    }
+
+    pub(crate) fn frame(
+        &mut self,
+        target: Point<Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) -> QueueDragPose {
+        let now = cx.background_executor().now();
+        if self.advance(target, now, cx.reduce_motion()) && window.is_visible() {
+            window.request_animation_frame();
+        }
+        self.pose
+    }
+
+    fn advance(&mut self, target: Point<Pixels>, now: Instant, reduced: bool) -> bool {
+        if reduced {
+            *self = Self::new(target, now);
+            return false;
+        }
+        let dt = now
+            .saturating_duration_since(self.last)
+            .as_secs_f32()
+            .min(0.05);
+        self.last = now;
+        let remaining = target - self.pose.origin;
+        if dt > 0.0 {
+            let travel = remaining * (1.0 - (-30.0 * dt).exp());
+            self.pose.origin += travel;
+            self.velocity_x = lerp(
+                self.velocity_x,
+                f32::from(travel.x) / dt,
+                1.0 - (-18.0 * dt).exp(),
+            );
+            let tilt = (self.velocity_x * 0.012).clamp(-6.0, 6.0);
+            self.pose.tilt = lerp(self.pose.tilt, tilt, 1.0 - (-14.0 * dt).exp());
+            self.pose.scale = lerp(self.pose.scale, 1.03, 1.0 - (-16.0 * dt).exp());
+        }
+        let moving = (self.pose.origin - target).magnitude() > 0.25
+            || self.pose.tilt.abs() > 0.025
+            || self.velocity_x.abs() > 2.0
+            || (1.03 - self.pose.scale) > 0.0005;
+        if !moving {
+            self.pose = QueueDragPose {
+                origin: target,
+                scale: 1.03,
+                tilt: 0.0,
+            };
+            self.velocity_x = 0.0;
+        }
+        moving
+    }
+}
+
+pub(crate) struct QueueContentShift {
+    pub(crate) cover: Pixels,
+    pub(crate) text: Pixels,
+    pub(crate) trailing: Pixels,
+}
+
+/// 封面和文字的锚点沿卡片的倾斜方向摆动，字形保持水平。
+pub(crate) fn queue_content_shift(width: Pixels, scale: f32, tilt: f32) -> QueueContentShift {
+    let center = width / 2.0;
+    let slope = tilt.to_radians().sin();
+    let shift = |x: Pixels| (x - center) * slope;
+    QueueContentShift {
+        cover: shift(px(48.0 * scale)),
+        text: shift(px(82.0 * scale)),
+        trailing: shift(width - px(24.0 * scale)),
+    }
+}
+
+/// 拖动卡片用旋转后的原生路径绘制倾斜表面。
+pub(crate) fn queue_drag_surface(
+    p: crate::ui::Palette,
+    tilt: f32,
+    opacity: f32,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let center = bounds.center();
+            let (sin, cos) = tilt.to_radians().sin_cos();
+            for (inset, dy, color) in [
+                (0.0, 5.0, p.shadow.opacity(0.30)),
+                (0.0, 0.0, p.glass_edge),
+                (1.0, 0.0, p.popover),
+            ] {
+                let half_w = bounds.size.width / 2.0 - px(inset);
+                let half_h = bounds.size.height / 2.0 - px(inset);
+                let corners = [
+                    [-half_w, -half_h],
+                    [half_w, -half_h],
+                    [half_w, half_h],
+                    [-half_w, half_h],
+                ]
+                .map(|[x, y]| {
+                    point(
+                        center.x + x * cos - y * sin,
+                        center.y + x * sin + y * cos + px(dy),
+                    )
+                });
+                let mut path = PathBuilder::fill();
+                add_rounded_quad(&mut path, corners, [8.0 - inset; 4]);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color.opacity(opacity));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+pub(crate) struct QueueLanding {
+    pub(crate) index: usize,
+    from: QueueDragPose,
+    start: Instant,
+}
+
+impl QueueLanding {
+    pub(crate) fn new(
+        index: usize,
+        mut from: QueueDragPose,
+        slot: Point<Pixels>,
+        cx: &App,
+    ) -> Self {
+        from.origin -= slot;
+        Self {
+            index,
+            from,
+            start: cx.background_executor().now(),
+        }
+    }
+
+    pub(crate) fn frame(&self, window: &mut Window, cx: &App) -> Option<(QueueDragPose, f32)> {
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(self.start);
+        if cx.reduce_motion() || !window.is_visible() || elapsed >= PANEL {
+            return None;
+        }
+        window.request_animation_frame();
+        let remaining = 1.0 - queue_ease(elapsed.as_secs_f32() / PANEL.as_secs_f32());
+        Some((
+            QueueDragPose {
+                origin: self.from.origin * remaining,
+                scale: lerp(1.0, self.from.scale, remaining),
+                tilt: self.from.tilt * remaining,
+            },
+            remaining,
+        ))
+    }
+}
+
+/// 指针靠近列表边缘时带动列表滚动。到头、离开列表或窗口隐藏即停止请求帧。
+pub(crate) fn scroll_queue_drag(
+    scroll: &ScrollHandle,
+    pointer: Point<Pixels>,
+    window: &mut Window,
+) {
+    let bounds = scroll.bounds();
+    if !window.is_visible() || !bounds.contains(&pointer) {
+        return;
+    }
+    let edge = px(28.0).min(bounds.size.height / 3.0);
+    if edge <= px(0.0) {
+        return;
+    }
+    let rise = (edge - (pointer.y - bounds.top())).max(px(0.0));
+    let fall = (edge - (bounds.bottom() - pointer.y)).max(px(0.0));
+    let offset = scroll.offset();
+    let step = px(9.0) * f32::from(rise - fall) / f32::from(edge);
+    let next = (offset.y + step).clamp(-scroll.max_offset().y, px(0.0));
+    if next != offset.y {
+        scroll.set_offset(point(offset.x, next));
+        window.request_animation_frame();
+    }
+}
+
+pub(crate) struct SceneLanding {
+    pub(crate) scene: u16,
+    from: Point<Pixels>,
+    start: Instant,
+}
+
+impl SceneLanding {
+    pub(crate) fn new(scene: u16, from: Point<Pixels>, cx: &App) -> Self {
+        Self {
+            scene,
+            from,
+            start: cx.background_executor().now(),
+        }
+    }
+
+    pub(crate) fn offset(
+        &self,
+        slot: Point<Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<Point<Pixels>> {
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(self.start);
+        if cx.reduce_motion() || !window.is_visible() || elapsed >= SCENE_SHIFT || self.from == slot
+        {
+            return None;
+        }
+        window.request_animation_frame();
+        let remaining = 1.0 - ease_out_quint()(elapsed.as_secs_f32() / SCENE_SHIFT.as_secs_f32());
+        Some(point(
+            (self.from.x - slot.x) * remaining,
+            (self.from.y - slot.y) * remaining,
+        ))
+    }
+}
+
 fn surface_color(color: Hsla, amount: f32) -> Hsla {
     color.opacity(amount.clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NavigationLens {
+    pub left: f32,
+    pub width: f32,
+    pub inset: f32,
+    pub lift: f32,
+    pub flow: Point<f32>,
+}
+
+/// 指示器占位：单段宽、高（不含轨道内边距）与轨道内边距。
+#[derive(Clone, Copy)]
+pub(crate) struct LensSlot {
+    pub width: f32,
+    pub height: f32,
+    pub pad: f32,
+}
+
+pub(crate) struct NavigationGrip {
+    pub started: Instant,
+    pub on_selection: bool,
+    pub dragging: bool,
+    pub pointer_x: f32,
+    pub offset_y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LensTravel {
+    at: Instant,
+    left: f32,
+    target: f32,
+    lift_until: Instant,
+    velocity: f32,
+    dragging: bool,
+}
+
+pub(crate) fn navigation_lens(
+    id: &'static str,
+    slot: LensSlot,
+    target: f32,
+    glass: bool,
+    grip: Option<NavigationGrip>,
+    window: &mut Window,
+    cx: &mut App,
+) -> NavigationLens {
+    let reduced = cx.reduce_motion() || !window.is_visible();
+    let now = cx.background_executor().now();
+    let dragging = grip.as_ref().is_some_and(|grip| grip.dragging);
+    let LensSlot { width, height, pad } = slot;
+    if !glass {
+        let left = transition(
+            (id, "position"),
+            target,
+            Transition::new(if dragging || reduced {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(220)
+            })
+            .ease(|t| {
+                let x = t - 1.0;
+                1.0 + x * x * (2.1 * x + 1.1)
+            }),
+            window,
+            cx,
+        );
+        return NavigationLens {
+            left,
+            width,
+            inset: pad,
+            lift: 0.0,
+            flow: point(0.0, 0.0),
+        };
+    }
+    let left = spring(
+        (id, "glass-position"),
+        target,
+        Spring::new(Duration::from_millis(288))
+            .with_damping(0.63)
+            .with_travel(!dragging && !reduced),
+        window,
+        cx,
+    );
+    let travel = window.use_keyed_state((ElementId::from(id), "glass-travel"), cx, |_, _| {
+        LensTravel {
+            at: now,
+            left,
+            target,
+            lift_until: now,
+            velocity: 0.0,
+            dragging,
+        }
+    });
+    let previous = *travel.read(cx);
+    let elapsed = now.saturating_duration_since(previous.at).as_secs_f32();
+    let mut sample = LensTravel {
+        left,
+        target,
+        dragging,
+        ..previous
+    };
+    if reduced || grip.is_some() {
+        sample.lift_until = now;
+    } else if target != previous.target && !previous.dragging {
+        sample.lift_until = now + Duration::from_millis(260);
+    }
+    if reduced {
+        sample.velocity = 0.0;
+    } else if elapsed > 0.0 {
+        // 按实际速度拉伸；指针停下后让玻璃收回。
+        sample.velocity = (left - previous.left) / elapsed * 0.6
+            + previous.velocity * (-elapsed * 24.0).exp() * 0.4;
+        if sample.velocity.abs() < 4.0 {
+            sample.velocity = 0.0;
+        }
+    }
+    if sample != previous {
+        sample.at = now;
+        travel.update(cx, |slot, _| *slot = sample);
+    }
+    let velocity = sample.velocity;
+    if velocity != 0.0 {
+        window.request_animation_frame();
+    }
+
+    let holding = !reduced
+        && grip.as_ref().is_some_and(|grip| {
+            let held = grip.on_selection
+                || dragging
+                || now.saturating_duration_since(grip.started) >= Duration::from_millis(140);
+            if !held {
+                window.request_animation_frame();
+            }
+            held
+        });
+    let lifted = !reduced && (holding || (grip.is_none() && now < sample.lift_until));
+    if lifted && !holding {
+        window.request_animation_frame();
+    }
+    let lift_spring = Spring::new(Duration::from_millis(213))
+        .with_damping(0.85)
+        .with_travel(!reduced);
+    let lift = spring((id, "lift"), f32::from(lifted), lift_spring, window, cx).clamp(0.0, 1.0);
+    let grip_bias = grip
+        .filter(|_| holding)
+        .map(|grip| {
+            point(
+                (0.35 + (grip.pointer_x - previous.left - width / 2.0) / 40.0).clamp(-1.0, 1.0),
+                (0.2 + grip.offset_y / 40.0).clamp(-1.0, 1.0),
+            )
+        })
+        .unwrap_or(point(0.0, 0.0));
+    let flow = point(
+        spring((id, "flow-x"), grip_bias.x, lift_spring, window, cx),
+        spring((id, "flow-y"), grip_bias.y, lift_spring, window, cx),
+    );
+    let stretch = (velocity.abs() / 2600.0).min(0.30);
+    let extra = width * (0.3 * lift + stretch);
+    let grow = height * (0.42 * lift - 0.4 * stretch);
+    NavigationLens {
+        left: left - extra / 2.0,
+        width: width + extra,
+        inset: pad - grow / 2.0,
+        lift,
+        flow,
+    }
 }
 
 pub(crate) fn lyrics_reveal_progress(open: bool, window: &mut Window, cx: &mut App) -> f32 {
@@ -245,8 +707,6 @@ pub(crate) fn behind_lyrics(page: Div, progress: f32) -> Div {
     }
 }
 
-/// 逐字填色的重绘间隔（约 30fps）：只在当前句播放且尚未唱完时运行。
-pub(crate) const KARAOKE_FRAME: Duration = Duration::from_millis(33);
 /// 新回执落后外推值不超过这么多时视为回执抖动，不回退已点亮的字。
 const KARAOKE_SLACK: Duration = Duration::from_millis(300);
 /// 回执迟迟不来（卡顿、缓冲）时最多外推这么久，避免字跑到声音前面太远。
@@ -561,15 +1021,28 @@ pub(crate) fn notice_frame(content: impl IntoElement, progress: f32) -> Div {
         .child(content)
 }
 
-/// 布局值的平滑过渡，如队列展开时的封面尺寸；中途反向从当前值继续。
-pub(crate) fn panel_value(id: &'static str, target: f32, window: &mut Window, cx: &mut App) -> f32 {
+/// 歌词工具列静止多久后淡出；鼠标在歌词页内移动即重新显示。
+pub(crate) const LYRICS_RAIL_IDLE: Duration = Duration::from_millis(2500);
+
+/// 歌词工具列的显隐进度（1 为完全显示）：界面据此向左滑出、从左缘滑回并同时淡入淡出。
+/// 显示用菜单进场时长，隐藏放慢一些，不抢歌词的注意力。
+pub(crate) fn lyrics_rail_fade(awake: bool, window: &mut Window, cx: &mut App) -> f32 {
     transition(
-        id,
-        target,
-        Transition::new(PANEL).ease(ease_out_quint()),
+        "lyrics-rail-fade",
+        if awake { 1.0 } else { 0.0 },
+        Transition::new(if awake { MENU } else { PANEL * 2 }).ease(ease_out_quint()),
         window,
         cx,
     )
+}
+
+/// 歌词工具列向左滑出的比例（0 为原位，1 为完全移出）；减少动态时只淡入淡出、不滑动。
+pub(crate) fn lyrics_rail_slide(shown: f32, cx: &App) -> f32 {
+    if cx.reduce_motion() {
+        0.0
+    } else {
+        (1.0 - shown).clamp(0.0, 1.0)
+    }
 }
 
 pub(crate) fn lerp(from: f32, to: f32, t: f32) -> f32 {
@@ -837,6 +1310,7 @@ pub(crate) fn play_button(
     );
     // 进度过半才开始交接：短加载看不到转圈。
     let spinner = ((hint - 0.5) * 2.0).clamp(0.0, 1.0);
+    let palette = crate::ui::palette(cx);
 
     let paint = canvas(
         |_, _, _| (),
@@ -844,13 +1318,18 @@ pub(crate) fn play_button(
             let center = bounds.center();
             let size_now = bounds.size.width * scale;
             let origin = point(center.x - size_now / 2.0, center.y - size_now / 2.0);
-            window.paint_quad(
-                fill(
-                    Bounds::new(origin, gpui_kit::size(size_now, size_now)),
-                    disc,
-                )
-                .corner_radii(size_now / 2.0),
-            );
+            let disc_bounds = Bounds::new(origin, gpui_kit::size(size_now, size_now));
+            if palette.liquid {
+                crate::ui::paint_glass_rim(
+                    disc_bounds,
+                    size_now / 2.0,
+                    palette,
+                    f32::from(hovered),
+                    window,
+                );
+            } else {
+                window.paint_quad(fill(disc_bounds, disc).corner_radii(size_now / 2.0));
+            }
             let color = glyph.opacity(glyph.a * (1.0 - spinner));
             if color.a <= 0.0 {
                 return;
@@ -1002,6 +1481,40 @@ fn add_rounded_polygon<const N: usize>(
 mod tests {
     use super::{GLYPH_BOX, KaraokeClock, lerp_color, morph_quads, surface_color};
     use gpui_kit::{Hsla, rgb};
+
+    #[test]
+    fn queue_drag_lifts_and_leans_in_the_direction_of_travel() {
+        use gpui_kit::{point, px};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let origin = point(px(0.0), px(0.0));
+        let mut drag = super::QueueDragMotion::new(origin, now);
+        let target = point(px(60.0), px(12.0));
+        assert!(drag.advance(target, now + Duration::from_millis(16), false));
+        assert!(origin.x < drag.pose.origin.x && drag.pose.origin.x < target.x);
+        assert!(1.0 < drag.pose.scale && drag.pose.scale < 1.03);
+        assert!(0.0 < drag.pose.tilt && drag.pose.tilt <= 6.0);
+        let shifts = super::queue_content_shift(px(232.0), drag.pose.scale, drag.pose.tilt);
+        assert!(shifts.cover < shifts.text && shifts.text < px(0.0));
+        assert!(shifts.trailing > px(0.0));
+        let reverse = super::queue_content_shift(px(232.0), drag.pose.scale, -drag.pose.tilt);
+        assert_eq!(reverse.cover, -shifts.cover);
+        assert_eq!(reverse.text, -shifts.text);
+        for frame in 2..=90 {
+            drag.advance(target, now + Duration::from_millis(frame * 16), false);
+        }
+        assert_eq!(drag.pose.origin, target);
+        assert_eq!(drag.pose.scale, 1.03);
+        assert_eq!(drag.pose.tilt, 0.0);
+        let shifts = super::queue_content_shift(px(232.0), drag.pose.scale, drag.pose.tilt);
+        assert_eq!([shifts.cover, shifts.text, shifts.trailing], [px(0.0); 3]);
+
+        assert!(!drag.advance(origin, now + Duration::from_secs(2), true));
+        assert_eq!(drag.pose.origin, origin);
+        assert_eq!(drag.pose.scale, 1.0);
+        assert_eq!(drag.pose.tilt, 0.0);
+    }
 
     #[test]
     fn karaoke_highlight_dims_unsung_glyphs_after_gpui_style_composition() {

@@ -57,6 +57,7 @@ impl Origin {
 
 #[derive(Clone)]
 enum Own {
+    Qishui(crate::domain::QishuiTrackId),
     Online(OnlineTrack),
     File(PathBuf),
     None,
@@ -74,6 +75,10 @@ pub struct Query {
 impl Query {
     pub fn from_track(track: &Track) -> Self {
         let (own, identities) = match &track.input {
+            AudioInput::Qishui(id) => (
+                Own::Qishui(id.clone()),
+                vec![(track.title.clone(), track.artist.clone())],
+            ),
             AudioInput::Online(online) => (
                 Own::Online(online.clone()),
                 vec![(track.title.clone(), track.artist.clone())],
@@ -96,6 +101,7 @@ impl Query {
     fn own_source(&self) -> Option<LyricSource> {
         match &self.own {
             Own::Online(track) => Some(LyricSource::of_online(track.source())),
+            Own::Qishui(_) => Some(LyricSource::Qishui),
             Own::File(_) => Some(LyricSource::Local),
             Own::None => None,
         }
@@ -202,6 +208,7 @@ pub fn load(query: &Query, cancelled: &dyn Fn() -> bool) -> Result<Lyrics, Strin
         return Ok(Lyrics::default());
     };
     let own = match &query.own {
+        Own::Qishui(id) => sources::qishui_lyrics(id.as_str(), query.title()),
         Own::Online(track) => sources::own(track, query.title()),
         Own::File(path) => text::load_sidecar(path, query.title()),
         Own::None => Ok(Lyrics::default()),
@@ -214,6 +221,7 @@ pub fn load(query: &Query, cancelled: &dyn Fn() -> bool) -> Result<Lyrics, Strin
                 matched: None,
                 manual: false,
                 key: match &query.own {
+                    Own::Qishui(id) => Some(sources::Key::Qishui(id.as_str().to_owned())),
                     Own::Online(track) => Some(sources::Key::own(track)),
                     _ => None,
                 },
@@ -294,7 +302,7 @@ fn ranked(
         if cancelled() {
             break;
         }
-        match sources::search(source, &keyword, query.duration, cancelled) {
+        match sources::search(source, &keyword, query.duration, !auto, cancelled) {
             Ok(results) => {
                 for mut candidate in results {
                     if found.iter().any(|existing| existing.same(&candidate)) {
@@ -423,8 +431,12 @@ mod tests {
                 continue;
             };
             let lyrics = fetch(&query, best);
+            let count = found
+                .iter()
+                .filter(|candidate| candidate.source == source)
+                .count();
             eprintln!(
-                "{}：{} · {} 评分 {:?}，歌词 {:?} 句",
+                "{}：{count} 个候选，首条 {} · {} 评分 {:?}，歌词 {:?} 句",
                 source.label(),
                 best.title,
                 best.artist,

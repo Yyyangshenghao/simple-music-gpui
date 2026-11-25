@@ -97,6 +97,20 @@ impl QqMediaMid {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QishuiTrackId(String);
+
+impl QishuiTrackId {
+    pub fn parse(raw: &str) -> Option<Self> {
+        ((1..=24).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum OnlineTrack {
     Netease {
@@ -117,11 +131,10 @@ impl OnlineTrack {
         }
     }
 
-    pub fn same_song(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Netease { song_id: a }, Self::Netease { song_id: b }) => a == b,
-            (Self::Qq { song_mid: a, .. }, Self::Qq { song_mid: b, .. }) => a == b,
-            _ => false,
+    pub fn song_key(&self) -> (OnlineSource, &str) {
+        match self {
+            Self::Netease { song_id } => (OnlineSource::Netease, song_id.as_str()),
+            Self::Qq { song_mid, .. } => (OnlineSource::Qq, song_mid.as_str()),
         }
     }
 }

@@ -28,9 +28,17 @@ MacBook Pro，Apple M5，32 GB，macOS 27.0.1（26A434）。Rust 1.99.1 调试�
 DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test --locked live_progressive_audio_probe -- --ignored --nocapture
 ```
 
-公开歌单冒烟和上述对照均通过。缓冲文件测试覆盖读已到达与未到达的字节位置，以及截断唤醒。实验解码在线程上进行，等待字节的读取器不能直接交给 Rodio 的实时混音回调。生产播放仍走整曲缓冲。实际出声时延、欠载、媒体时间 seek、断流恢复、切歌和退出登录的资源回收尚未通过渐进链路验收，预取排在这些门槛之后。[Rodio 0.23.0 解码说明](https://github.com/RustAudio/rodio/blob/v0.23.0/UPGRADE.md)
+2026-11-19 生产链路改为边下边播后复测（同机、调试构建、公开歌单游客曲目）：`buffer_audio` 从发起到首个采样可解码，QQ「溯」128k MP3 为 128 ms，网易「海屿你」exhigh（11,839,725 B，48 kHz）为 186 ms；限速重放对照网易整曲 9052–9056 ms、渐进 101–106 ms，QQ 整曲 2353–2358 ms、渐进 102–106 ms，采样一致。单次公网样本，不代表 P95；应用内点击到出声尚未测量。
+
+公开歌单冒烟和上述对照均通过。缓冲文件测试覆盖读已到达与未到达的字节位置，以及截断唤醒。实验解码在线程上进行，等待字节的读取器不能直接交给 Rodio 的实时混音回调。（以上为 11-10 实验时状态，生产链路已于 11-19 改为渐进。）实际出声时延、欠载、媒体时间 seek、断流恢复、切歌和退出登录的资源回收尚未通过渐进链路验收，预取排在这些门槛之后。[Rodio 0.23.0 解码说明](https://github.com/RustAudio/rodio/blob/v0.23.0/UPGRADE.md)
 
 ## 3. 播放区材质原型
+
+本轮设计回到原版 Simple Music 的 [播放键细边](../../../Mineradio-Next/src/components/Player/PlayButtonGlass.tsx) 和 [资料库选中透镜](../../../Mineradio-Next/src/pages/LibraryPage.module.css)。主播放键使用透明圆面，主导航与资料库仅在选中指示器绘制细边，普通图标与滑块使用常规反馈。macOS 深色独立预览窗口已核对首页和播放区，点击资料库和本地音乐验证了两级选中状态。以下记录为早期材质实验。
+
+本节记录使用环境变量启动的历史实验。当前版本由右上角「设置 → 界面风格」选择流体玻璃，材质已移至单个控件，见 [开发指南](../development.md#开始开发)。在 Apple Silicon macOS 27.0.1 的独立深色预览窗口核对了各自成形的播放键、切歌键、音量和进度滑块、导航、搜索框和菜单入口，并验证静音、恢复音量及更多菜单。Windows/Linux 的渲染与 GPU 开销尚未实测。
+
+对照 [liquidImgui 的演示](https://github.com/charlie-x/liquidImgui#preview) 和 [玻璃 shader](https://github.com/charlie-x/liquidImgui/blob/main/examples/example_win32_directx11/src/glass/shaders.h) 后，改为每个控件按窗口坐标采样同一张氛围背景，颜色与材质分开，斜边高光限于控件轮廓。使用上一轮相同的合成封面在 macOS 深色独立窗口复核，控件内背景沿窗口位置变化，主播放键使用半透明圆面和浅色图标，静音与恢复音量读数为 35、0、35。自动测试覆盖取样坐标、滑块拖动和实色降级。当前取样使用应用的封面氛围层，实时桌面背景与逐像素折射只属于参考演示。
 
 macOS 上可用 `SIMPLE_MUSIC_PLAYBACK_GLASS=1` 给左侧播放控制加半透明底、顶部高光及细边，保持原控件位置。默认沿用原样式，系统减少透明度或增强对比度时用实色底。构建后直接运行二进制可指定独立数据目录和外观。
 
@@ -45,6 +53,10 @@ SIMPLE_MUSIC_GPUI_DATA_DIR="$(mktemp -d)" SIMPLE_MUSIC_PLAYBACK_GLASS=1 \
 同一 macOS 调试构建、浅色空队列、前台静止、关闭性能浮层，启动 5 秒后每秒用 `ps` 采样 12 次。原样式 CPU 百分比为 `4.6, 0, 0.6, 0.6, 0, 0, 0, 0, 0, 0, 0, 0`，原型为 `0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0`。这是短时空闲观察，GPU、帧间隔、隐藏窗口和稳定资源预算仍待测。
 
 锁定依赖为 GPUI Kit 0.8.1 和 GPUI Pre 0.3.10，公开样式未提供 Sonora 分支的 `backdrop_blur`。现有 GPUI macOS 窗口背景用 `BehindWindow`。AppKit 另有 `withinWindow`，仍需验证能否采样同一 GPUI 渲染层。当前原型采用半透明底与实色降级，依赖版本保持不变。[AppKit 窗口内混合](https://developer.apple.com/documentation/appkit/nsvisualeffectview/blendingmode-swift.enum/withinwindow) · [Sonora 玻璃源码](https://github.com/sonorahq/sonora/blob/ace5ea21771adc2d1b93ab9fc409a44b270e97a3/crates/ui/src/glass.rs)
+
+2026-11-18 补测：Apple Silicon macOS 27.0.1 上，用独立 AppKit 对照窗口将 `NSGlassEffectView` 放在绘制彩色网格的 `CAMetalLayer` 上方。玻璃内部可见网格颜色的融合，说明系统材质能采样同一窗口里的 Metal 图层。对照窗的前景是独立的 AppKit `contentView`。GPUI 把听歌台的背景和交互控件画进同一 Metal 图层，直接覆盖会把控件也纳入玻璃背景。现阶段原生材质只在对照窗口验证。[Apple AppKit 玻璃用法](https://developer.apple.com/videos/play/wwdc2025/310/)
+
+另用 `SIMPLE_MUSIC_PLAYBACK_GLASS=refract` 启动 Simple Music 独立测试实例，使用预放入隔离缓存的合成封面。深色窗口可见左侧播放区的采样变形，时间与播放控件仍可见，静音与恢复音量读数在 35、0、35 间正确切换。像素测试检查边缘采样偏移和中心颜色。贴图为固定 320 × 128，计入现有有界内存缓存，无逐帧采样和屏幕采集。浅色实际窗口、极亮封面及 GPU 占用未测。
 
 ## 4. Apple Music 独立验证
 

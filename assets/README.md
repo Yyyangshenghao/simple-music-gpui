@@ -8,7 +8,7 @@
 
 ## 控件与平台标识
 
-`glyphs/play.svg`、`pause.svg`、`forward.svg`、`backward.svg` 为本项目 2026-10-31 新画的实心播放控制图形。当前界面只嵌入这四个图形、`interface/heart.svg`、`interface/heart-filled.svg` 与两个平台标识；以下其余 `interface/` 文件及 `ambient.svg` 已不再嵌入，保留待清理，来源说明照旧。
+`glyphs/play.svg`、`pause.svg`、`forward.svg`、`backward.svg` 为本项目 2026-10-31 新画的实心播放控制图形。当前界面只嵌入这四个图形、`interface/heart.svg`、`interface/heart-filled.svg`、四个 `interface/library-*.svg`（2026-11-19 起用于流体玻璃资料库分段）与两个平台标识；以下其余 `interface/` 文件及 `ambient.svg` 已不再嵌入，保留待清理，来源说明照旧。
 
 控件图标来自 GPUI Kit 随附的 Lucide 图标；`src/ui.rs` 使用官方 `icon_assets!` 按需嵌入额外图标，并回退默认控件资源。
 
@@ -16,7 +16,7 @@
 
 `interface/library-playlists.svg`、`library-collected.svg`、`library-recent.svg`、`library-local.svg`、`row-play.svg`、`caret.svg`、`refresh.svg` 的路径取自相邻原项目 `src/pages/LibraryTabIcons.tsx`、`LibraryShelf.tsx`、`TrackRow.tsx` 与 `LibraryPage.tsx`（GPL-3.0-only）。
 
-`branding/netease.svg`、`branding/qq.svg` 的矢量路径移植自相邻原项目 [`src/components/ui/brand-logos.tsx`](../../Mineradio-Next/src/components/ui/brand-logos.tsx)，用于识别当前音源。原注分别记录：网易云音乐来自 Simple Icons（CC0）；QQ 音乐来自 Wikipedia `File:QQ_Music2023.svg`（2023 版双色标识）。此处按来源分别记录，不将 QQ 或全部第三方品牌统一声明为 CC0；项目整体 GPL-3.0-only 声明不替代各标识的来源说明。
+`branding/netease.svg`、`branding/qq.svg` 的矢量路径移植自相邻原项目 [`src/components/ui/brand-logos.tsx`](../../Mineradio-Next/src/components/ui/brand-logos.tsx)，用于识别当前音源。原注分别记录：网易云音乐来自 Simple Icons（CC0）；QQ 音乐来自 Wikipedia `File:QQ_Music2023.svg`（2023 版双色标识）。`branding/kugou.png`、`branding/qishui.png` 原样复制自相邻原项目 `src/assets/brand/`，原注记录为 App Store 中国区官方上架图标（256×256 方图，界面裁成圆形），用于标识歌词来源及相应的平台入口。此处按来源分别记录，不将 QQ 或全部第三方品牌统一声明为 CC0；项目整体 GPL-3.0-only 声明不替代各标识的来源说明。
 
 ## 静态氛围背景与在线封面
 

@@ -1,6 +1,11 @@
 //! 汽水账号：抖音开放平台车机扫码授权（OAuth 扫码 → access_code → P-256 票据签名），
 //! 协议移植自旧版 Simple Music 依赖的 qishui-music-api（sayqz，MIT）。
 //! 会话独立于听歌音源，保存在数据目录下仅本人可读的文件，重启后恢复并向平台核验。
+mod modes;
+pub(crate) use modes::{ListeningMode, listening_modes, preference_modes};
+mod playlists;
+pub(crate) use playlists::{PlaylistDetailCursor, PlaylistDetailPage, PlaylistItem, PlaylistPage};
+
 use super::{
     QrStatus, Value, client,
     login::nickname,
@@ -111,6 +116,8 @@ struct Store {
 
 #[derive(Default)]
 pub struct QishuiAccount {
+    radio: Mutex<modes::RadioState>,
+    read_token: Mutex<Option<GuestToken>>,
     state: Mutex<State>,
     store: OnceLock<Store>,
 }
@@ -471,6 +478,156 @@ fn account(credential: &Credential) -> Result<(String, String), Failure> {
     let id = field(&user["id"]).ok_or(Failure::Network("未返回账号资料".into()))?;
     let name = nickname(&user["nickname"]).unwrap_or_else(|| "汽水用户".into());
     Ok((id, name))
+}
+
+/// 游客公开读取（搜索等车机曲库接口）：匿名 client_token，不带账号票据、Cookie 或用户 ID。
+/// 设备标识只在本进程内随机生成，与账号会话文件里的设备标识无关；令牌按平台给出的有效期复用。
+struct GuestToken {
+    device_id: String,
+    token: Option<(String, Instant)>,
+}
+
+fn guest() -> &'static Mutex<Option<GuestToken>> {
+    static GUEST: OnceLock<Mutex<Option<GuestToken>>> = OnceLock::new();
+    GUEST.get_or_init(|| Mutex::new(None))
+}
+
+/// 取（必要时换取）游客令牌；`stale` 为刚被平台拒绝的令牌，只丢弃仍是它的缓存，不误删并发换来的新令牌。
+fn device_token(
+    cache: &Mutex<Option<GuestToken>>,
+    device: Option<&str>,
+    stale: Option<&str>,
+) -> Result<(String, String), Failure> {
+    let mut slot = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if slot
+        .as_ref()
+        .is_none_or(|entry| device.is_some_and(|id| id != entry.device_id))
+    {
+        *slot = Some(GuestToken {
+            device_id: match device {
+                Some(id) => id.to_owned(),
+                None => new_device_id().map_err(Failure::Network)?,
+            },
+            token: None,
+        });
+    }
+    let state = slot.as_mut().expect("刚写入");
+    if let Some((token, _)) = &state.token
+        && stale == Some(token.as_str())
+    {
+        state.token = None;
+    }
+    if let Some((token, until)) = &state.token
+        && Instant::now() < *until
+    {
+        return Ok((state.device_id.clone(), token.clone()));
+    }
+    let mut query = params(&state.device_id);
+    query.push(("trigger_type", "cold_start".into()));
+    let value = json(send(
+        client()
+            .map_err(Failure::Network)?
+            .get(format!("https://open.qishui.com{PREFIX}/client/token/get/"))
+            .query(&query),
+    )?)?;
+    let token =
+        field(&payload(&value)["client_token"]).ok_or(Failure::Network("未返回游客令牌".into()))?;
+    // 平台给的是绝对秒数；缺失或异常时只用 10 分钟，并提前 1 分钟换新。
+    let now = now_ms() / 1000;
+    let left = payload(&value)["expires_time"]
+        .as_u64()
+        .filter(|expires| *expires > now)
+        .map_or(600, |expires| (expires - now).min(86_400));
+    let until = Instant::now() + Duration::from_secs(left.saturating_sub(60).max(30));
+    state.token = Some((token.clone(), until));
+    Ok((state.device_id.clone(), token))
+}
+
+/// 以游客身份调用只读的车机接口，返回 `data`。令牌过期（28001008）时换新重试一次。
+pub(crate) fn guest_read(path: &str, body: Value) -> Result<Value, String> {
+    token_read(path, body, guest(), None, None, "游客读取", || true)
+}
+
+fn token_read(
+    path: &str,
+    mut body: Value,
+    cache: &Mutex<Option<GuestToken>>,
+    device: Option<&str>,
+    user: Option<&str>,
+    stage: &str,
+    current: impl Fn() -> bool,
+) -> Result<Value, String> {
+    body["common_params"] = user.map_or_else(|| json!({}), |id| json!({"user_id":id}));
+    let mut stale: Option<String> = None;
+    for attempt in 0..2 {
+        let (device_id, token) =
+            device_token(cache, device, stale.as_deref()).map_err(|error| error.message(stage))?;
+        if !current() {
+            return Err("汽水音乐账号已变化，请重新读取".into());
+        }
+        let result = send(
+            client()
+                .map_err(|error| Failure::Network(error).message(stage))?
+                .post(format!("https://open.douyin.com{PREFIX}{path}"))
+                .query(&params(&device_id))
+                .header("access-token", token.as_str())
+                .json(&body),
+        )
+        .and_then(json);
+        match result {
+            Ok(value) if value["data"].is_object() => return Ok(value["data"].clone()),
+            Ok(_) => return Err(Failure::Network("未返回数据".into()).message(stage)),
+            Err(Failure::Rejected { code: 28001008, .. }) if attempt == 0 => stale = Some(token),
+            Err(error) => return Err(error.message(stage)),
+        }
+    }
+    Err(Failure::Network("游客令牌失效".into()).message(stage))
+}
+
+/// 汽水图片由图床前缀、对象路径和缩图模板拼成；只接受汽水自己的 douyinpic 图床与安全字符，
+/// 拼出的地址不带查询参数，仍需通过封面缓存的地址校验。
+pub(crate) fn qishui_cover(image: &Value) -> Option<String> {
+    let (base, uri, template) = qishui_image_parts(image)?;
+    let template = template.unwrap_or("tplv-b829550vbb");
+    Some(format!("{base}{uri}~{template}-resize:300:300.jpg"))
+}
+
+fn qishui_image_parts(image: &Value) -> Option<(&str, &str, Option<&str>)> {
+    let uri = image["uri"].as_str().filter(|uri| {
+        (1..=200).contains(&uri.len())
+            && !uri.contains("..")
+            && uri
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+    })?;
+    let base = image["urls"].as_array()?.iter().find_map(|url| {
+        let url = url.as_str()?;
+        let host = url.strip_prefix("https://")?.strip_suffix("/img/")?;
+        crate::artwork::qishui_image_host(host).then_some(url)
+    })?;
+    let template = image["template_prefix"].as_str().filter(|template| {
+        template.len() <= 40
+            && template.strip_prefix("tplv-").is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    });
+    Some((base, uri, template))
+}
+
+/// 搜索批次标识：UUID v4 形状的随机串，同一次搜索的翻页共用。
+pub(crate) fn search_id() -> Result<String, String> {
+    let mut raw = random::<16>()?;
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
 }
 
 fn encode(device_id: &str, credential: Option<&Credential>) -> Vec<u8> {
@@ -840,6 +997,15 @@ impl QishuiAccount {
 mod tests {
     use super::*;
     use p256::ecdsa::{VerifyingKey, signature::Verifier};
+
+    impl QishuiAccount {
+        pub(crate) fn set_test_account(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.epoch += 1;
+            state.loaded = true;
+            state.credential = Some(sample("1234567890123456789"));
+        }
+    }
 
     fn sample(device_id: &str) -> Credential {
         Credential {

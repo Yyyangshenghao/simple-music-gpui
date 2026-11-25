@@ -77,6 +77,8 @@ enum State {
 struct CachedImage {
     image: Arc<RenderImage>,
     decoded_bytes: usize,
+    /// 模糊背景的平均色（0xRRGGBB），供歌词浮层取与背景同一色调；其他档位为空。
+    tone: Option<u32>,
 }
 
 pub struct ArtworkCache {
@@ -109,6 +111,17 @@ impl ArtworkCache {
     }
 
     // 只由可见控件请求；满并发时由已有请求完成后的通知带动下一次渲染。
+    /// 已载入的模糊背景的平均色；只读缓存，不发起请求（歌词背景渲染时已请求）。
+    pub fn backdrop_tone(&self, raw: &str) -> Option<u32> {
+        let url = artwork_url(raw)?;
+        let size = ArtworkSize::Backdrop;
+        let key = format!("{}{}:{url}", size.side(), size.key());
+        match &self.entries.get(&key)?.state {
+            State::Ready(cached) => cached.tone,
+            _ => None,
+        }
+    }
+
     pub fn get(
         &mut self,
         raw: &str,
@@ -254,6 +267,20 @@ fn release_images(images: Vec<Arc<RenderImage>>, cx: &mut Context<ArtworkCache>)
     });
 }
 
+/// 汽水图床域名形如 `p3-luna.douyinpic.com`。
+pub(crate) fn qishui_image_host(host: &str) -> bool {
+    host.strip_suffix("-luna.douyinpic.com")
+        .and_then(|prefix| prefix.strip_prefix('p'))
+        .is_some_and(|digits| {
+            (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+pub(crate) fn qishui_cover_url(raw: &str) -> Option<String> {
+    let url = artwork_url(raw)?;
+    qishui_image_host(url.host_str()?).then(|| url.into())
+}
+
 fn artwork_url(raw: &str) -> Option<Url> {
     if raw.len() > 2048 || raw.chars().any(char::is_control) {
         return None;
@@ -269,7 +296,7 @@ fn artwork_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     let host = url.host_str()?;
     let netease = host == "music.126.net" || host.ends_with(".music.126.net");
-    if (!netease && !["y.gtimg.cn", "qpic.y.qq.com"].contains(&host))
+    if (!netease && !["y.gtimg.cn", "qpic.y.qq.com"].contains(&host) && !qishui_image_host(host))
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
@@ -285,22 +312,52 @@ fn artwork_url(raw: &str) -> Option<Url> {
     Some(url)
 }
 
-// 先读磁盘原图；缺失或已损坏时联网，解码成功后才写回磁盘，坏图不会进入缓存。
-fn load(disk: Option<&DiskCache>, url: Url, size: ArtworkSize) -> Result<CachedImage, ()> {
-    if let Some(disk) = disk
-        && let Some(bytes) = disk.read(url.as_str())
-    {
-        if let Ok(cached) = prepare_sized(&bytes, size) {
-            return Ok(cached);
-        }
-        disk.remove(url.as_str());
+/// 汽水生成的标准封面可直接向 CDN 请求列表使用的分辨率。
+fn qishui_small_url(url: &Url, size: ArtworkSize) -> Option<Url> {
+    if size != ArtworkSize::Small || !qishui_image_host(url.host_str()?) {
+        return None;
     }
+    let path = url.path().strip_suffix("-resize:300:300.jpg")?;
+    let mut thumb = url.clone();
+    thumb.set_path(&format!("{path}-resize:128:128.jpg"));
+    Some(thumb)
+}
+
+fn cached_artwork(disk: Option<&DiskCache>, url: &Url, size: ArtworkSize) -> Option<CachedImage> {
+    let disk = disk?;
+    let bytes = disk.read(url.as_str())?;
+    match prepare_sized(&bytes, size) {
+        Ok(cached) => Some(cached),
+        Err(()) => {
+            disk.remove(url.as_str());
+            None
+        }
+    }
+}
+
+fn fetch_artwork(disk: Option<&DiskCache>, url: Url, size: ArtworkSize) -> Result<CachedImage, ()> {
     let bytes = download(url.clone())?;
     let cached = prepare_sized(&bytes, size)?;
     if let Some(disk) = disk {
         disk.store(url.as_str(), &bytes);
     }
     Ok(cached)
+}
+
+// 先复用磁盘里的标准尺寸，冷缓存的小图直接向 CDN 取缩图。
+fn load(disk: Option<&DiskCache>, url: Url, size: ArtworkSize) -> Result<CachedImage, ()> {
+    if let Some(cached) = cached_artwork(disk, &url, size) {
+        return Ok(cached);
+    }
+    if let Some(thumb) = qishui_small_url(&url, size) {
+        if let Some(cached) = cached_artwork(disk, &thumb, size) {
+            return Ok(cached);
+        }
+        if let Ok(cached) = fetch_artwork(disk, thumb, size) {
+            return Ok(cached);
+        }
+    }
+    fetch_artwork(disk, url, size)
 }
 
 /// 封面的原始字节，给系统“正在播放”用：与界面共用地址校验和磁盘缓存，不经过界面的解码缓存。
@@ -382,17 +439,24 @@ fn prepare_backdrop(bytes: &[u8]) -> Result<CachedImage, ()> {
         image::imageops::FilterType::Triangle,
     );
     let mut pixels = image::imageops::blur(&small, BACKDROP_SIGMA);
+    let mut sum = [0u64; 3];
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let [r, g, b, _] = pixel.map(f32::from);
         let luma = 0.299 * r + 0.587 * g + 0.114 * b;
         let boost = |c: f32| (luma + (c - luma) * 1.35).clamp(0.0, 255.0) as u8;
         // GPUI 图集按 BGRA 上传。
         (pixel[0], pixel[1], pixel[2]) = (boost(b), boost(g), boost(r));
+        sum[0] += u64::from(pixel[2]);
+        sum[1] += u64::from(pixel[1]);
+        sum[2] += u64::from(pixel[0]);
     }
+    let count = (pixels.len() / 4).max(1) as u64;
+    let [r, g, b] = sum.map(|channel| (channel / count) as u32);
     let decoded_bytes = pixels.len();
     Ok(CachedImage {
         image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
         decoded_bytes,
+        tone: Some(r << 16 | g << 8 | b),
     })
 }
 
@@ -407,6 +471,7 @@ fn prepare_image(bytes: &[u8], side: u32) -> Result<CachedImage, ()> {
     Ok(CachedImage {
         image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
         decoded_bytes,
+        tone: None,
     })
 }
 
@@ -657,6 +722,23 @@ mod tests {
     }
 
     #[test]
+    fn small_qishui_covers_use_cdn_thumbnails_without_changing_large_requests() {
+        let url = artwork_url(
+            "https://p3-luna.douyinpic.com/img/tos-cn/song~tplv-b829550vbb-resize:300:300.jpg?unused=1",
+        ).unwrap();
+        assert_eq!(
+            qishui_small_url(&url, ArtworkSize::Small).unwrap().as_str(),
+            "https://p3-luna.douyinpic.com/img/tos-cn/song~tplv-b829550vbb-resize:128:128.jpg",
+        );
+        assert!(qishui_small_url(&url, ArtworkSize::Medium).is_none());
+        let mode_icon =
+            Url::parse("https://p3-luna.douyinpic.com/img/mode-resize:96:96.image").unwrap();
+        assert!(qishui_small_url(&mode_icon, ArtworkSize::Small).is_none());
+        let other = Url::parse("https://y.gtimg.cn/music/song-resize:300:300.jpg").unwrap();
+        assert!(qishui_small_url(&other, ArtworkSize::Small).is_none());
+    }
+
+    #[test]
     fn response_reader_stops_at_the_encoded_byte_limit() {
         assert_eq!(
             read_limited(Cursor::new(vec![1; MAX_IMAGE_BYTES]))
@@ -783,6 +865,7 @@ mod tests {
                         state: State::Ready(CachedImage {
                             image: image.clone(),
                             decoded_bytes: 4,
+                            tone: None,
                         }),
                         touched: 0,
                     },
@@ -1000,6 +1083,7 @@ mod tests {
                         state: State::Ready(CachedImage {
                             image: image.clone(),
                             decoded_bytes: 4,
+                            tone: None,
                         }),
                         touched: 0,
                     },

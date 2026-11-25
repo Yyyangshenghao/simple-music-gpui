@@ -746,8 +746,7 @@ mod tests {
             if !playable {
                 match providers.buffer_audio(identity, 0, || false) {
                     Ok(buffered) => {
-                        let decoder =
-                            rodio::Decoder::try_from(buffered.file).expect("在线音频可解码");
+                        let decoder = buffered.file.decoder().expect("在线音频可解码");
                         assert!(decoder.sample_rate().get() > 0);
                         assert!(
                             decoder.take(96_000).any(|sample| sample.abs() > 0.00001),

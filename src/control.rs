@@ -20,6 +20,8 @@ pub struct Control {
     loading: bool,
     hover_foreground: Option<Hsla>,
     icon: Option<Icon>,
+    /// 排在文字前的任意元素（如彩色平台标识），`Icon` 只能单色着色。
+    leading: Option<AnyElement>,
     label: Option<SharedString>,
     labelled: bool,
     children: Vec<AnyElement>,
@@ -40,6 +42,7 @@ impl Control {
             loading: false,
             hover_foreground: None,
             icon: None,
+            leading: None,
             label: None,
             labelled: false,
             children: Vec::new(),
@@ -67,6 +70,11 @@ impl Control {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn leading(mut self, element: impl IntoElement) -> Self {
+        self.leading = Some(element.into_any_element());
         self
     }
 
@@ -209,6 +217,7 @@ impl RenderOnce for Control {
             .children(base)
             .when(interactive, |content| content.child(layer))
             .children(self.icon)
+            .children(self.leading)
             .children(label)
             .children(self.children);
         let content = match self.hover_foreground.filter(|_| interactive) {

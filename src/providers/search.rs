@@ -3,8 +3,8 @@
 use super::account::valid_album_mid;
 use super::catalog::{count, valid_id};
 use super::{
-    OnlineSource, PlaylistPage, Providers, Value, id_text, json, map_track, netease,
-    normalize_cover_url, playlist_cover_url, qq_request, qq_search,
+    OnlineSource, PlaylistPage, Providers, SEARCH_QUERY_MAX_CHARS, Value, id_text, json, map_track,
+    netease, normalize_cover_url, playlist_cover_url, qq_request, qq_search,
 };
 
 /// 每类卡片结果最多保留的条数，与单曲搜索一致。
@@ -108,8 +108,8 @@ impl Providers {
             return Err(format!("最多显示前 {} 条结果", CARD_MAX_PAGES * CARD_LIMIT));
         }
         let query = query.trim();
-        if query.is_empty() || query.chars().count() > 100 {
-            return Err("请输入 1～100 个字符的关键词".into());
+        if query.is_empty() || query.chars().count() > SEARCH_QUERY_MAX_CHARS {
+            return Err(format!("请输入 1～{SEARCH_QUERY_MAX_CHARS} 个字符的关键词"));
         }
         let session = self.session_for(source, expected_epoch)?;
         let still_current = || self.is_current(source, session.epoch);

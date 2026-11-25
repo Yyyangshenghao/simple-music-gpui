@@ -12,8 +12,10 @@ mod login;
 #[cfg(test)]
 mod progressive_probe;
 pub mod qishui;
+pub(crate) mod qishui_audio;
 mod qq_login;
 mod search;
+pub mod spool;
 pub use search::{CARD_MAX_PAGES, CardPage, SearchCard, SearchKind};
 mod vault;
 pub use account::{UserAlbum, UserPlaylist, UserPlaylistPage};
@@ -35,8 +37,7 @@ use reqwest::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -45,6 +46,7 @@ pub use vault::FileVault;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const MAX_JSON: u64 = 4 * 1024 * 1024;
 const MAX_AUDIO: u64 = 96 * 1024 * 1024;
+pub(crate) const SEARCH_QUERY_MAX_CHARS: usize = 100;
 
 #[derive(Clone, Default)]
 pub struct Providers {
@@ -68,7 +70,7 @@ pub struct Candidate {
 }
 
 pub struct BufferedAudio {
-    pub file: File,
+    pub file: spool::AudioReader,
     pub quality: String,
     pub trial: bool,
 }
@@ -228,7 +230,7 @@ impl Providers {
     }
 
     pub fn epoch(&self, source: OnlineSource) -> u64 {
-        self.session(source).epoch
+        self.sessions.lock().unwrap()[source.index()].epoch
     }
 
     pub fn is_current(&self, source: OnlineSource, epoch: u64) -> bool {
@@ -289,8 +291,8 @@ impl Providers {
         expected_epoch: u64,
     ) -> Result<Vec<Track>, String> {
         let query = query.trim();
-        if query.is_empty() || query.chars().count() > 100 {
-            return Err("请输入 1～100 个字符的关键词".into());
+        if query.is_empty() || query.chars().count() > SEARCH_QUERY_MAX_CHARS {
+            return Err(format!("请输入 1～{SEARCH_QUERY_MAX_CHARS} 个字符的关键词"));
         }
         let session = self.session_for(source, expected_epoch)?;
         let result = search_tracks(source, query, &session.cookie, &|| {
@@ -306,14 +308,21 @@ impl Providers {
         &self,
         track: &OnlineTrack,
         expected_epoch: u64,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<BufferedAudio, String> {
         let source = track.source();
         let session = self.session_for(source, expected_epoch)?;
-        let stale = || cancelled() || !self.is_current(source, session.epoch);
-        let candidates = self.resolve(track, &session.cookie, &stale)?;
-        buffer_candidates(candidates, &stale, |candidate| {
-            download(candidate, source, &stale)
+        // 后台下载线程只随播放请求取消或读取端全部释放而停止；已开始的曲目不因账号变化中断，与整曲缓冲一致。
+        let cancelled: spool::ReadCancellation = Arc::new(cancelled);
+        let stale: spool::ReadCancellation = {
+            let cancelled = cancelled.clone();
+            let providers = self.clone();
+            let epoch = session.epoch;
+            Arc::new(move || cancelled() || !providers.is_current(source, epoch))
+        };
+        let candidates = self.resolve(track, &session.cookie, &|| stale())?;
+        buffer_candidates(candidates, stale.clone(), |candidate| {
+            download(candidate, source.into(), &stale, cancelled.clone())
         })
     }
 
@@ -752,16 +761,31 @@ fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.parse().ok())
 }
 
-fn media_url(raw: &str, source: OnlineSource) -> Result<Url, String> {
+#[derive(Clone, Copy)]
+enum MediaOrigin {
+    Catalog(OnlineSource),
+    Qishui,
+}
+
+impl From<OnlineSource> for MediaOrigin {
+    fn from(source: OnlineSource) -> Self {
+        Self::Catalog(source)
+    }
+}
+
+fn media_url(raw: &str, source: impl Into<MediaOrigin>) -> Result<Url, String> {
     let mut url = Url::parse(raw).map_err(|_| "音频地址无效".to_string())?;
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let allowed = match source {
-        OnlineSource::Netease => ["music.126.net", "music.163.com"]
+    let allowed = match source.into() {
+        MediaOrigin::Catalog(OnlineSource::Netease) => ["music.126.net", "music.163.com"]
             .iter()
             .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}"))),
-        OnlineSource::Qq => ["qqmusic.qq.com", "qqmusic.tc.qq.com"]
+        MediaOrigin::Catalog(OnlineSource::Qq) => ["qqmusic.qq.com", "qqmusic.tc.qq.com"]
             .iter()
             .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}"))),
+        MediaOrigin::Qishui => {
+            host.ends_with(".douyinvod.com") && url.scheme() == "https" && url.port().is_none()
+        }
     };
     if !allowed
         || !["http", "https"].contains(&url.scheme())
@@ -782,15 +806,15 @@ fn media_url(raw: &str, source: OnlineSource) -> Result<Url, String> {
 // 下载成功不等于可播放：在现有有限候选内验证，坏响应不能挡住后续可用地址。
 fn buffer_candidates(
     candidates: Vec<Candidate>,
-    stale: &impl Fn() -> bool,
-    mut fetch: impl FnMut(&Candidate) -> Result<File, String>,
+    stale: spool::ReadCancellation,
+    mut fetch: impl FnMut(&Candidate) -> Result<spool::AudioReader, String>,
 ) -> Result<BufferedAudio, String> {
     let mut invalid_audio = false;
     for candidate in candidates {
         if stale() {
             return Err("播放请求已取消".into());
         }
-        let mut file = match fetch(&candidate) {
+        let file = match fetch(&candidate) {
             Ok(file) => file,
             Err(_) if stale() => return Err("播放请求已取消".into()),
             Err(_) => continue,
@@ -798,21 +822,19 @@ fn buffer_candidates(
         if stale() {
             return Err("播放请求已取消".into());
         }
-        // try_clone 共享文件偏移；验证结束先释放解码器，再把原句柄复位给播放线程。
+        // 另开读取位置验证首个采样；只需等到开头字节，尾部仍在后台下载。
         let playable = file
-            .try_clone()
-            .ok()
-            .and_then(|file| rodio::Decoder::try_from(file).ok())
-            .is_some_and(|mut decoder| decoder.next().is_some());
+            .reopen()
+            .with_cancellation(stale.clone())
+            .decoder()
+            .is_ok_and(|mut decoder| decoder.next().is_some());
         if stale() {
             return Err("播放请求已取消".into());
         }
         if !playable {
-            invalid_audio = true;
+            invalid_audio |= file.spool().failure().is_none();
             continue;
         }
-        file.rewind()
-            .map_err(|_| "音频临时文件定位失败".to_string())?;
         return Ok(BufferedAudio {
             file,
             quality: candidate.quality,
@@ -826,69 +848,163 @@ fn buffer_candidates(
     }
 }
 
+// 响应头最多等这么久；超时或切歌后播放线程立即放弃，后台请求自行结束。
+const AUDIO_HEADERS: Duration = Duration::from_secs(45);
+// 边下边播时正文与播放同步进行，总时限需覆盖整首在慢网下的下载。
+const AUDIO_TRANSFER: Duration = Duration::from_secs(10 * 60);
+
 fn download(
     candidate: &Candidate,
-    source: OnlineSource,
-    cancelled: &impl Fn() -> bool,
-) -> Result<File, String> {
-    let mut url = candidate.url.clone();
-    for _ in 0..5 {
+    source: MediaOrigin,
+    stale: &spool::ReadCancellation,
+    cancelled: spool::ReadCancellation,
+) -> Result<spool::AudioReader, String> {
+    let (ready, opened) = std::sync::mpsc::sync_channel(1);
+    let url = candidate.url.clone();
+    let transfer_cancelled = cancelled.clone();
+    std::thread::Builder::new()
+        .name("audio-download".into())
+        .spawn(move || transfer(url, source, transfer_cancelled, ready))
+        .map_err(|_| "无法启动音频下载".to_string())?;
+    let deadline = std::time::Instant::now() + AUDIO_HEADERS;
+    loop {
+        match opened.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => return result.map(|reader| reader.with_cancellation(cancelled)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stale() => {
+                return Err("播放请求已取消".into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if std::time::Instant::now() < deadline => {}
+            Err(_) => return Err("音频请求失败或超时".into()),
+        }
+    }
+}
+
+// 后台完成跳转与响应头检查；有长度时先交出读取端，再继续把正文写入缓冲。
+fn transfer(
+    mut url: Url,
+    source: MediaOrigin,
+    cancelled: spool::ReadCancellation,
+    ready: std::sync::mpsc::SyncSender<Result<spool::AudioReader, String>>,
+) {
+    let opened = (|| {
+        for _ in 0..5 {
+            if cancelled() {
+                return Err("播放请求已取消".to_string());
+            }
+            let response = client()?
+                .get(url.clone())
+                .timeout(AUDIO_TRANSFER)
+                .header(
+                    "Referer",
+                    match source {
+                        MediaOrigin::Catalog(source) => source.website(),
+                        MediaOrigin::Qishui => "https://www.qishui.com/",
+                    },
+                )
+                .send()
+                .map_err(|_| "音频请求失败或超时".to_string())?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get("Location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or("无效音频跳转")?;
+                url = media_url(
+                    url.join(location).map_err(|_| "无效音频跳转")?.as_str(),
+                    source,
+                )?;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err("音频服务拒绝请求".into());
+            }
+            return Ok(response);
+        }
+        Err("音频跳转次数过多".into())
+    })();
+    let response = match opened {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let length = response.content_length();
+    if length.is_some_and(|length| length > MAX_AUDIO) {
+        let _ = ready.send(Err("音频超过 96 MiB 暂存限制".into()));
+        return;
+    }
+    let Some(length) = length.filter(|length| *length > 0) else {
+        // 未声明长度时无法边下边定位，沿用整曲缓冲。
+        let _ = ready.send(buffer_body(response, &*cancelled));
+        return;
+    };
+    let spool = match spool::Spool::new(length) {
+        Ok(spool) => spool,
+        Err(_) => {
+            let _ = ready.send(Err("无法创建音频临时文件".into()));
+            return;
+        }
+    };
+    // 播放线程已放弃等待时没有读取端，直接结束。
+    if ready
+        .send(Ok(spool::AudioReader::new(spool.clone())))
+        .is_err()
+    {
+        return;
+    }
+    stream_body(response, &spool, &*cancelled);
+}
+
+fn stream_body(mut response: Response, spool: &Arc<spool::Spool>, cancelled: &dyn Fn() -> bool) {
+    let result = (|| -> std::io::Result<()> {
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            // 只剩下载线程持有时说明读取端已全部释放，不再继续占用网络。
+            if cancelled() || Arc::strong_count(spool) == 1 {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            let count = response.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(());
+            }
+            spool.append(&buffer[..count])?;
+        }
+    })();
+    spool.finish(result);
+}
+
+fn buffer_body(
+    mut response: Response,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<spool::AudioReader, String> {
+    let mut file = tempfile::tempfile().map_err(|_| "无法创建音频临时文件".to_string())?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut received = 0u64;
+    loop {
         if cancelled() {
             return Err("播放请求已取消".into());
         }
-        let mut response = client()?
-            .get(url.clone())
-            .timeout(Duration::from_secs(45))
-            .header("Referer", source.website())
-            .send()
-            .map_err(|_| "音频请求失败或超时".to_string())?;
-        if response.status().is_redirection() {
-            let location = response
-                .headers()
-                .get("Location")
-                .and_then(|value| value.to_str().ok())
-                .ok_or("无效音频跳转")?;
-            url = media_url(
-                url.join(location).map_err(|_| "无效音频跳转")?.as_str(),
-                source,
-            )?;
-            continue;
+        let count = response
+            .read(&mut buffer)
+            .map_err(|_| "音频读取中断".to_string())?;
+        if count == 0 {
+            break;
         }
-        if !response.status().is_success() {
-            return Err("音频服务拒绝请求".into());
-        }
-        let length = response.content_length();
-        if length.is_some_and(|length| length > MAX_AUDIO) {
+        received += count as u64;
+        if received > MAX_AUDIO {
             return Err("音频超过 96 MiB 暂存限制".into());
         }
-        let mut file = tempfile::tempfile().map_err(|_| "无法创建音频临时文件".to_string())?;
-        let mut buffer = [0u8; 64 * 1024];
-        let mut received = 0u64;
-        loop {
-            if cancelled() {
-                return Err("播放请求已取消".into());
-            }
-            let count = response
-                .read(&mut buffer)
-                .map_err(|_| "音频读取中断".to_string())?;
-            if count == 0 {
-                break;
-            }
-            received += count as u64;
-            if received > MAX_AUDIO {
-                return Err("音频超过 96 MiB 暂存限制".into());
-            }
-            file.write_all(&buffer[..count])
-                .map_err(|_| "音频暂存失败，请检查磁盘空间".to_string())?;
-        }
-        if received == 0 || length.is_some_and(|length| length != received) {
-            return Err("音频文件不完整".into());
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| "音频临时文件定位失败".to_string())?;
-        return Ok(file);
+        file.write_all(&buffer[..count])
+            .map_err(|_| "音频暂存失败，请检查磁盘空间".to_string())?;
     }
-    Err("音频跳转次数过多".into())
+    if received == 0 {
+        return Err("音频文件不完整".into());
+    }
+    Ok(spool::AudioReader::new(spool::Spool::complete(
+        file, received,
+    )))
 }
 
 #[cfg(test)]
@@ -896,7 +1012,14 @@ mod tests {
     use super::{Providers, map_tracks, media_url, normalize_cookie};
     use crate::library::{AudioInput, OnlineSource, OnlineTrack};
     use serde_json::json;
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
 
     fn audio_candidates() -> Vec<super::Candidate> {
         ["first", "second"]
@@ -909,19 +1032,18 @@ mod tests {
             .collect()
     }
 
-    fn audio_file(bytes: &[u8]) -> std::fs::File {
-        use std::io::{Seek, Write};
+    fn audio_file(bytes: &[u8]) -> super::spool::AudioReader {
+        use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(bytes).unwrap();
-        file.rewind().unwrap();
-        file
+        super::spool::AudioReader::new(super::spool::Spool::complete(file, bytes.len() as u64))
     }
 
     #[test]
     fn bad_download_does_not_hide_the_next_playable_candidate() {
         use rodio::Source;
         let mut attempts = 0;
-        let buffered = super::buffer_candidates(audio_candidates(), &|| false, |_| {
+        let buffered = super::buffer_candidates(audio_candidates(), Arc::new(|| false), |_| {
             attempts += 1;
             Ok(audio_file(if attempts == 1 {
                 b"<html>not audio</html>"
@@ -932,39 +1054,85 @@ mod tests {
         .unwrap();
         assert_eq!(attempts, 2);
         assert_eq!(buffered.quality, "second");
-        let mut decoder = rodio::Decoder::try_from(buffered.file).unwrap();
+        let mut decoder = buffered.file.decoder().unwrap();
         assert_eq!(decoder.total_duration(), Some(Duration::from_secs(16)));
         assert!(decoder.next().is_some(), "验证后必须从文件起点重新解码");
     }
 
     #[test]
     fn unusable_candidates_distinguish_decode_and_network_failures() {
-        let error =
-            super::buffer_candidates(audio_candidates(), &|| false, |_| Ok(audio_file(b"broken")))
-                .err()
-                .unwrap();
+        let error = super::buffer_candidates(audio_candidates(), Arc::new(|| false), |_| {
+            Ok(audio_file(b"broken"))
+        })
+        .err()
+        .unwrap();
         assert!(error.contains("无法解码"));
-        let error =
-            super::buffer_candidates(audio_candidates(), &|| false, |_| Err("network".into()))
-                .err()
-                .unwrap();
+        let error = super::buffer_candidates(audio_candidates(), Arc::new(|| false), |_| {
+            Err("network".into())
+        })
+        .err()
+        .unwrap();
         assert!(error.contains("缓冲失败"));
     }
 
     #[test]
     fn cancelled_download_never_tries_another_candidate() {
-        use std::cell::Cell;
-        let cancelled = Cell::new(false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
         let mut attempts = 0;
-        let error = super::buffer_candidates(audio_candidates(), &|| cancelled.get(), |_| {
-            attempts += 1;
-            cancelled.set(true);
-            Ok(audio_file(include_bytes!("../assets/morning.wav")))
-        })
+        let error = super::buffer_candidates(
+            audio_candidates(),
+            Arc::new(move || signal.load(Ordering::Acquire)),
+            |_| {
+                attempts += 1;
+                cancelled.store(true, Ordering::Release);
+                Ok(audio_file(include_bytes!("../assets/morning.wav")))
+            },
+        )
         .err()
         .unwrap();
         assert_eq!(attempts, 1);
         assert!(error.contains("取消"));
+    }
+
+    #[test]
+    fn stalled_body_probe_can_be_cancelled_before_the_download_finishes() {
+        let spool = super::spool::Spool::new(128 * 1024).unwrap();
+        let reader = super::spool::AudioReader::new(spool.clone());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let (probing, started) = mpsc::channel();
+        let (finished, outcome) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut attempts = 0;
+            let mut reader = Some(reader);
+            let checks = AtomicUsize::new(0);
+            let stale = Arc::new(move || {
+                // 前两次检查分别在取缓冲前后，第三次发生在解码读取时。
+                if checks.fetch_add(1, Ordering::Relaxed) == 2 {
+                    let _ = probing.send(());
+                }
+                signal.load(Ordering::Acquire)
+            });
+            let result = super::buffer_candidates(audio_candidates(), stale, |_| {
+                attempts += 1;
+                Ok(reader.take().unwrap())
+            });
+            let _ = finished.send((result.err(), attempts));
+        });
+        let timeout = Duration::from_secs(2);
+        let started = started.recv_timeout(timeout);
+        let pending = outcome.recv_timeout(Duration::from_millis(100));
+        cancelled.store(true, Ordering::Release);
+        let result = outcome.recv_timeout(timeout);
+        // 若回归导致取消未生效，也要唤醒解码线程再结束用例。
+        spool.finish(Err(std::io::ErrorKind::ConnectionAborted.into()));
+        worker.join().unwrap();
+        started.expect("应进入首帧解码");
+        assert_eq!(pending, Err(mpsc::RecvTimeoutError::Timeout));
+        let (error, attempts) = result.expect("取消应在下载线程结束之前返回");
+        assert_eq!(attempts, 1);
+        assert_eq!(error.as_deref(), Some("播放请求已取消"));
     }
 
     #[test]

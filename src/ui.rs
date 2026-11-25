@@ -11,14 +11,20 @@ use std::borrow::Cow;
 gpui_kit::assets::icon_assets!(
     MusicIcons,
     [
+        Activity,
+        BookOpen,
         Bookmark,
         CalendarDays,
+        Car,
+        ChevronUp,
         CirclePlus,
         Clock3,
         Compass,
         Disc3,
         GripVertical,
+        Guitar,
         KeyRound,
+        Leaf,
         ListEnd,
         ListX,
         ListMusic,
@@ -26,9 +32,14 @@ gpui_kit::assets::icon_assets!(
         ListStart,
         LocateFixed,
         MicVocal,
+        Moon,
+        Piano,
+        Pin,
+        Settings,
         QrCode,
         RefreshCw,
         Smartphone,
+        Sparkles,
         Music,
         Radio,
         Repeat,
@@ -37,7 +48,8 @@ gpui_kit::assets::icon_assets!(
         Volume1,
         Volume2,
         VolumeX,
-        X
+        X,
+        Zap
     ]
 );
 
@@ -54,6 +66,14 @@ const EMBEDDED: &[(&str, &[u8])] = &[
         include_bytes!("../assets/branding/qq.svg"),
     ),
     (
+        "branding/kugou.png",
+        include_bytes!("../assets/branding/kugou.png"),
+    ),
+    (
+        "branding/qishui.png",
+        include_bytes!("../assets/branding/qishui.png"),
+    ),
+    (
         "glyphs/play.svg",
         include_bytes!("../assets/glyphs/play.svg"),
     ),
@@ -68,6 +88,22 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     (
         "glyphs/backward.svg",
         include_bytes!("../assets/glyphs/backward.svg"),
+    ),
+    (
+        "interface/library-playlists.svg",
+        include_bytes!("../assets/interface/library-playlists.svg"),
+    ),
+    (
+        "interface/library-collected.svg",
+        include_bytes!("../assets/interface/library-collected.svg"),
+    ),
+    (
+        "interface/library-recent.svg",
+        include_bytes!("../assets/interface/library-recent.svg"),
+    ),
+    (
+        "interface/library-local.svg",
+        include_bytes!("../assets/interface/library-local.svg"),
     ),
     (
         "interface/heart.svg",
@@ -116,6 +152,7 @@ pub struct Palette {
     pub dark: bool,
     pub solid: bool,
     pub contrast: bool,
+    pub liquid: bool,
     /// 听歌台卡片底：浮在内容画布上的玻璃卡片，实色降级时不透明。
     pub deck: Hsla,
     /// 内容表面：列表、歌词与表单使用的稳定底色。
@@ -162,6 +199,7 @@ impl Palette {
                 dark,
                 solid,
                 contrast,
+                liquid: false,
                 deck: c(if solid { 0x2a2a2dff } else { 0x2c2c318c }),
                 content: c(0x1c1c1eff),
                 fill: c(if solid { 0x2c2c2eff } else { 0xffffff12 }),
@@ -194,6 +232,7 @@ impl Palette {
                 dark,
                 solid,
                 contrast,
+                liquid: false,
                 deck: c(if solid { 0xf0f0f3ff } else { 0xf4f4f7a6 }),
                 content: c(0xffffffff),
                 fill: c(if solid { 0xf2f2f5ff } else { 0x0000000d }),
@@ -228,6 +267,149 @@ impl Palette {
 struct Appearance(Palette);
 
 impl Global for Appearance {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InterfaceStyle {
+    #[default]
+    Classic,
+    LiquidGlass,
+    Minimal,
+}
+
+impl Global for InterfaceStyle {}
+
+/// 歌词页主句字号档位；翻译、音译与行高按同一比例缩放。随存档保存。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LyricsSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+    Huge,
+}
+
+impl Global for LyricsSize {}
+
+impl LyricsSize {
+    pub(crate) const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::Huge];
+
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Standard => "standard",
+            Self::Large => "large",
+            Self::Huge => "huge",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|size| size.key() == key)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Small => "小",
+            Self::Standard => "标准",
+            Self::Large => "大",
+            Self::Huge => "特大",
+        }
+    }
+
+    /// 主句字号（pt）。
+    pub(crate) fn points(self) -> f32 {
+        match self {
+            Self::Small => 26.0,
+            Self::Standard => 32.0,
+            Self::Large => 38.0,
+            Self::Huge => 44.0,
+        }
+    }
+
+    /// 相对标准档的缩放比例。
+    pub(crate) fn scale(self) -> f32 {
+        self.points() / Self::Standard.points()
+    }
+}
+
+impl InterfaceStyle {
+    pub(crate) const ALL: [Self; 3] = [Self::Classic, Self::LiquidGlass, Self::Minimal];
+
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::LiquidGlass => "liquid_glass",
+            Self::Minimal => "minimal",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.key() == key)
+    }
+
+    fn palette(self, dark: bool, solid: bool, contrast: bool) -> Palette {
+        let mut p = Palette::new(dark, solid || self == Self::Minimal, contrast);
+        if self == Self::LiquidGlass && !p.solid {
+            p.liquid = true;
+            // 数值照搬原版 Simple Music `src/styles/tokens.css` 的深浅两套 token（--sm-* 与 --glass-*）。
+            // 原版玻璃靠 backdrop-filter 模糊；GPUI 不能模糊窗口内内容，透出的是已模糊的封面氛围层。
+            if dark {
+                p.content = c(0x0c0c0cff); // --sm-bg-base
+                p.deck = c(0xffffff14); // --glass-bg-card
+                p.glass = c(0xffffff0f); // --glass-bg-base
+                p.glass_edge = c(0xffffff1a); // --glass-border-base
+                p.glass_highlight = c(0xffffff29); // 播放岛顶部内高光
+                p.fill = c(0xffffff0f); // --sm-fill-subtle / --sm-bg-elevated
+                p.hover = c(0xffffff1a); // --sm-fill-hover
+                p.pressed = c(0xffffff24); // --sm-fill-active
+                p.selection = c(0xffffff24);
+                p.separator = c(0xffffff1a); // --sm-border
+                p.text = c(0xffffffeb); // --sm-text-primary
+                p.secondary = c(0xffffff73); // --sm-text-secondary
+                p.tertiary = c(0xffffff52); // --sm-text-muted
+                p.accent = c(0xffffffeb); // --sm-accent
+                p.on_accent = c(0x0c0c0cff); // --sm-text-on-accent
+                p.shadow = c(0x00000099); // --sm-shadow
+                p.like = c(0xff6b81ff); // --sm-color-like
+                p.error = c(0xff8b8bff); // --sm-color-danger
+            } else {
+                p.content = c(0xf0f0f0ff);
+                p.deck = c(0xffffffa6);
+                p.glass = c(0xffffff80);
+                p.glass_edge = c(0x00000014);
+                p.fill = c(0x0000000d);
+                p.hover = c(0x00000014);
+                p.pressed = c(0x0000001a);
+                p.selection = c(0x0000001a);
+                p.separator = c(0x0000001a);
+                p.text = c(0x000000e6);
+                p.secondary = c(0x00000099);
+                p.tertiary = c(0x00000073);
+                p.accent = c(0x000000d9);
+                p.on_accent = c(0xffffffff);
+                p.shadow = c(0x0000001f);
+                p.like = c(0xe11d48ff);
+                p.error = c(0xb91c1cff);
+            }
+        }
+        p
+    }
+
+    pub(crate) fn select(self, window: &mut Window, cx: &mut App) {
+        if self != Self::current(cx) {
+            cx.set_global(self);
+            sync_appearance(window, cx);
+            cx.refresh_windows();
+        }
+    }
+}
 
 thread_local! {
     /// 构建某个子树期间临时替换的语义色，见 [`with_palette`]。
@@ -350,7 +532,7 @@ pub fn sync_appearance(window: &mut Window, cx: &mut App) {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ),
     };
-    let next = Palette::new(
+    let next = InterfaceStyle::current(cx).palette(
         dark,
         preferences.reduce_transparency,
         preferences.increase_contrast,
@@ -367,7 +549,7 @@ pub fn sync_appearance(window: &mut Window, cx: &mut App) {
 
 /// 首个窗口创建前的默认主题；窗口出现后由 `sync_appearance` 换成真实外观。
 pub fn init_theme(cx: &mut App) {
-    let palette = Palette::new(true, false, false);
+    let palette = InterfaceStyle::current(cx).palette(true, false, false);
     cx.set_global(Appearance(palette));
     apply_component_theme(&palette, cx);
 }
@@ -541,6 +723,7 @@ pub fn immersive_icon_button(
 /// 歌词页语义色：背景是压暗的模糊封面，深浅外观都用浅色文字；保留减少透明度与增强对比度。
 pub fn lyrics_palette(p: Palette) -> Palette {
     let mut lyrics = Palette::new(true, p.solid, p.contrast);
+    lyrics.liquid = p.liquid;
     lyrics.text = c(0xffffffff);
     lyrics.secondary = c(if p.contrast { 0xffffffd9 } else { 0xffffffa6 });
     lyrics.hover = c(0xffffff14);
@@ -549,9 +732,71 @@ pub fn lyrics_palette(p: Palette) -> Palette {
     lyrics
 }
 
+/// 歌词页旁展开的浮层（歌词版本、歌词设置）：底色取当前曲目的封面色，与身后模糊封面和左侧工具列
+/// 同一色调，再叠工具列同款白色细边；接近不透明以压住身后的大字歌词，实色降级时用普通弹层底色。
+pub fn lyrics_popover<E: Styled>(element: E, lp: &Palette, cover: u32) -> E {
+    element
+        .rounded(px(28.0))
+        .bg(if lp.solid {
+            lp.popover
+        } else {
+            lyrics_popover_tone(cover)
+        })
+        .border_1()
+        .border_color(c(0xffffff24))
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(1.0), lp.glass_highlight).inset(),
+            BoxShadow::new(px(0.0), px(16.0), lp.shadow)
+                .blur_radius(px(40.0))
+                .spread_radius(px(-12.0)),
+        ])
+}
+
+/// 封面色压到与歌词背景相近的明度：保留色相，限制饱和度，避免鲜艳封面把浮层染得刺眼。
+fn lyrics_popover_tone(cover: u32) -> Hsla {
+    let tint = Hsla::from(rgb(cover));
+    Hsla {
+        s: tint.s.min(0.32),
+        l: 0.27,
+        a: 0.97,
+        ..tint
+    }
+}
+
+/// 歌词浮层内的文字按钮：白色状态层，突出样式为白底深字，与歌词页一致。
+pub fn lyrics_push_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    prominent: bool,
+    cx: &App,
+) -> Control {
+    let p = lyrics_palette(palette(cx));
+    let (rest, foreground, hover, pressed) = if prominent {
+        (
+            p.accent,
+            p.on_accent,
+            on_filled(p.on_accent, 0.12),
+            on_filled(p.on_accent, 0.24),
+        )
+    } else {
+        (p.hover, p.text, p.hover, p.pressed)
+    };
+    Control::new(id, cx)
+        .surface(hover, pressed)
+        .foreground(foreground)
+        .bg(rest)
+        .h(px(30.0))
+        .px(px(14.0))
+        .rounded(px(15.0))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .label(label.into())
+}
+
 /// 歌词态听歌台的语义色：与歌词页同为深色，卡片退成叠在模糊封面上的薄玻璃；实色降级保持不透明。
 pub fn lyrics_deck_palette(p: Palette) -> Palette {
     let mut deck = Palette::new(true, p.solid, p.contrast);
+    deck.liquid = p.liquid;
     if !deck.solid {
         deck.deck = c(0x1c1c1e66);
         deck.separator = c(0xffffff1f);
@@ -738,6 +983,14 @@ pub fn segmented(
 /// 玻璃功能层：半透明底、顶部高光、细边与柔和悬浮阴影。GPUI 不能模糊窗口内的内容，
 /// 这里是“Liquid Glass 风格近似”，实色降级时底色不透明、只保留边界与阴影。
 pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {
+    if p.liquid {
+        // 原版 `.segNav`：--glass-bg-base 底色与 --glass-border-base 细边，不叠阴影。
+        return element
+            .rounded(px(radius))
+            .bg(p.glass)
+            .border_1()
+            .border_color(p.glass_edge);
+    }
     element
         .rounded(px(radius))
         .bg(p.glass)
@@ -752,28 +1005,50 @@ pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {
         ])
 }
 
-/// 播放控制的材质原型，单独加深滑轨并提高时间文字对比度。
-pub(crate) fn playback_palette(mut p: Palette) -> Palette {
-    if !p.solid {
-        p.glass = c(if p.dark { 0x25252aeb } else { 0xf9f9fbe6 });
-    }
-    p.secondary = p.text;
-    p.slider_track = c(if p.dark { 0x858590ff } else { 0x787880ff });
-    p.slider_fill = p.text;
-    p
+pub(crate) const AMBIENT_OVERSCAN: f32 = 48.0;
+
+/// 透明透镜的细边。亮边集中在上沿，侧边保持低对比，下沿只留弱反光。
+pub(crate) fn paint_glass_rim(
+    bounds: Bounds<Pixels>,
+    radius: Pixels,
+    p: Palette,
+    lift: f32,
+    window: &mut Window,
+) {
+    let radius = radius.min(bounds.size.width.min(bounds.size.height) / 2.0);
+    let reflection = if p.dark { c(0xffffffff) } else { c(0x374459ff) };
+    let (top, bottom) = if p.dark { (0.48, 0.20) } else { (0.29, 0.12) };
+    let shadow = BoxShadow::new(px(0.0), px(4.0), p.shadow.opacity(0.45))
+        .blur_radius(px(9.0))
+        .spread_radius(px(-5.0));
+    window.paint_drop_shadows(bounds, radius.into(), &[shadow]);
+    window.paint_quad(
+        outline(bounds, reflection.opacity(0.08), BorderStyle::default())
+            .corner_radii(radius)
+            .border_widths(px(0.5)),
+    );
+    window.paint_inset_shadows(
+        bounds,
+        radius.into(),
+        &[
+            BoxShadow::new(px(0.0), px(1.0), reflection.opacity(top + lift * 0.13))
+                .blur_radius(px(0.9))
+                .inset(),
+            BoxShadow::new(px(0.0), px(-0.7), reflection.opacity(bottom))
+                .blur_radius(px(1.0))
+                .inset(),
+        ],
+    );
 }
 
-pub(crate) fn playback_glass(p: &Palette) -> Div {
-    glass(
-        div()
-            .absolute()
-            .top(px(-4.0))
-            .bottom(px(-4.0))
-            .left(px(-6.0))
-            .right(px(-6.0)),
-        p,
-        14.0,
-    )
+/// 统一输入框的背景和圆角，保持标题栏和表单低对比。
+pub(crate) fn field_frame(
+    container: Div,
+    field: impl Styled + IntoElement,
+    radius: f32,
+    p: &Palette,
+) -> Div {
+    container.child(field.rounded(px(radius)).bg(p.fill))
 }
 
 /// 菜单与提示浮层：与玻璃层同一高光方向，底色更实。
@@ -972,6 +1247,7 @@ mod tests {
     struct SliderFixture {
         state: Entity<SliderState>,
         disabled: bool,
+        style: super::InterfaceStyle,
     }
 
     impl Render for SliderFixture {
@@ -982,7 +1258,7 @@ mod tests {
                 false,
                 "滑块回归",
                 "slider-regression",
-                &super::palette(cx),
+                &self.style.palette(true, false, false),
                 cx,
             ))
         }
@@ -990,6 +1266,15 @@ mod tests {
 
     #[gpui_kit::test]
     fn thin_slider_maps_click_and_drag_to_the_visible_track(cx: &mut TestAppContext) {
+        check_slider_interaction(cx, super::InterfaceStyle::Classic);
+    }
+
+    #[gpui_kit::test]
+    fn glass_slider_preserves_drag_mapping_and_hit_area(cx: &mut TestAppContext) {
+        check_slider_interaction(cx, super::InterfaceStyle::LiquidGlass);
+    }
+
+    fn check_slider_interaction(cx: &mut TestAppContext, style: super::InterfaceStyle) {
         cx.update(gpui_kit::init);
         cx.update(|cx| cx.set_reduce_motion(true));
         let (handle, view) = cx.update(|cx| {
@@ -997,6 +1282,7 @@ mod tests {
                 cx.new(|cx| SliderFixture {
                     state: cx.new(|_| SliderState::new().default_value(20.0)),
                     disabled: false,
+                    style,
                 })
             })
             .unwrap()
@@ -1063,6 +1349,30 @@ mod tests {
     }
 
     #[test]
+    fn glass_style_uses_plain_surfaces_when_accessibility_prefers_them() {
+        use super::InterfaceStyle;
+
+        for dark in [true, false] {
+            assert!(!InterfaceStyle::Classic.palette(dark, false, false).liquid);
+            assert!(
+                InterfaceStyle::LiquidGlass
+                    .palette(dark, false, false)
+                    .liquid
+            );
+            assert!(
+                !InterfaceStyle::LiquidGlass
+                    .palette(dark, true, false)
+                    .liquid
+            );
+            assert!(
+                !InterfaceStyle::LiquidGlass
+                    .palette(dark, false, true)
+                    .liquid
+            );
+        }
+    }
+
+    #[test]
     fn utc_fallback_day_and_greeting_follow_the_original_thresholds() {
         assert_eq!(super::greeting(4), "夜深了");
         assert_eq!(super::greeting(11), "早上好");
@@ -1111,6 +1421,18 @@ mod tests {
     fn application_assets_include_music_and_default_control_icons() {
         for path in [
             "icons/music.svg",
+            "icons/book-open.svg",
+            "icons/car.svg",
+            "icons/disc-3.svg",
+            "icons/guitar.svg",
+            "icons/leaf.svg",
+            "icons/moon.svg",
+            "icons/piano.svg",
+            "icons/pin.svg",
+            "icons/radio.svg",
+            "icons/zap.svg",
+            "icons/activity.svg",
+            "icons/sparkles.svg",
             "icons/mic-vocal.svg",
             "icons/compass.svg",
             "icons/list-music.svg",
@@ -1126,6 +1448,7 @@ mod tests {
             "icons/check.svg",
             "icons/chevron-right.svg",
             "icons/chevron-down.svg",
+            "icons/chevron-up.svg",
             "icons/circle-user.svg",
             "icons/volume-1.svg",
             "icons/play.svg",
@@ -1137,6 +1460,8 @@ mod tests {
             "interface/heart-filled.svg",
             "branding/netease.svg",
             "branding/qq.svg",
+            "branding/kugou.png",
+            "branding/qishui.png",
         ] {
             assert!(Assets.load(path).unwrap().is_some(), "未打包图标：{path}");
         }

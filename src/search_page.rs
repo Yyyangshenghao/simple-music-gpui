@@ -6,7 +6,7 @@ use super::interface::{
     track_skeleton,
 };
 use super::*;
-use crate::providers::{CARD_MAX_PAGES, CardPage, SearchCard, SearchKind};
+use crate::providers::{CARD_MAX_PAGES, CardPage, SEARCH_QUERY_MAX_CHARS, SearchCard, SearchKind};
 use std::array;
 
 /// 搜索页空状态显示的最近搜索条数；存档保留更多，便于去重后仍有内容。
@@ -207,6 +207,33 @@ pub(crate) struct SearchPage {
     hot: [Hot; 2],
     /// 上一帧是否渲染在搜索页；用于在离开的那一帧交还搜索框焦点。
     rendered_search: bool,
+}
+
+fn search_failure(
+    query: &str,
+    p: &ui::Palette,
+    cx: &mut Context<MusicDemo>,
+    retry: impl Fn(&mut MusicDemo, &mut Window, &mut Context<MusicDemo>) + 'static,
+) -> Div {
+    if query.chars().count() > SEARCH_QUERY_MAX_CHARS {
+        return empty_state(
+            "icons/search.svg",
+            format!("关键词最多 {SEARCH_QUERY_MAX_CHARS} 个字符"),
+            "",
+            None,
+            p,
+        );
+    }
+    empty_state(
+        "icons/search.svg",
+        "暂时无法搜索",
+        "",
+        Some(
+            ui::push_button("retry-search", "重试", true, cx)
+                .on_click(cx.listener(move |this, _, window, cx| retry(this, window, cx))),
+        ),
+        p,
+    )
 }
 
 impl SearchPage {
@@ -562,12 +589,7 @@ impl MusicDemo {
         result: Result<Vec<Track>, String>,
     ) {
         let result = result.map(|mut tracks| {
-            for track in &mut tracks {
-                track.liked = self
-                    .tracks
-                    .iter()
-                    .any(|existing| existing.liked && existing.same_song(track));
-            }
+            library::sync_liked(&self.tracks, &mut tracks);
             tracks
         });
         let current = self.providers.is_current(source, epoch);
@@ -624,14 +646,7 @@ impl MusicDemo {
         let has_tracks = has_items && kind == SearchKind::Songs;
         // 页头只放关键词、数量与平台；搜索中与失败由正文表达，不写进副标题。
         let title = if query.is_empty() {
-            page_title(
-                "搜索",
-                Some(format!(
-                    "在{}中搜索歌曲、歌单、专辑或歌手 · ⌘F",
-                    source.label()
-                )),
-                &p,
-            )
+            page_title("搜索", None, &p)
         } else {
             page_title(
                 format!("“{query}”"),
@@ -708,24 +723,16 @@ impl MusicDemo {
                 .child(self.column_header(false, cx))
                 .children((0..8).map(|index| track_skeleton(("search-skeleton", index), &p)))
                 .into_any_element()
-        } else if let Some(error) = &results.error {
-            empty_state(
-                "icons/search.svg",
-                "搜索没有完成",
-                error.clone(),
-                Some(
-                    ui::push_button("retry-search", "重新搜索", true, cx).on_click(
-                        cx.listener(move |this, _, window, cx| this.run_search(source, window, cx)),
-                    ),
-                ),
-                &p,
-            )
+        } else if results.error.is_some() {
+            search_failure(query, &p, cx, move |this, window, cx| {
+                this.run_search(source, window, cx);
+            })
             .into_any_element()
         } else if count == 0 {
             empty_state(
                 "icons/search.svg",
                 "未找到相关歌曲",
-                "可修改关键词，或切换到其他平台查看",
+                "试试其他关键词或平台",
                 None,
                 &p,
             )
@@ -830,25 +837,17 @@ impl MusicDemo {
                 )
                 .into_any_element();
         }
-        if let Some(error) = &results.error {
-            return empty_state(
-                "icons/search.svg",
-                "搜索没有完成",
-                error.clone(),
-                Some(
-                    ui::push_button("retry-search", "重新搜索", true, cx).on_click(cx.listener(
-                        move |this, _, window, cx| this.run_card_search(source, kind, window, cx),
-                    )),
-                ),
-                &p,
-            )
+        if results.error.is_some() {
+            return search_failure(&self.search_page.query, &p, cx, move |this, window, cx| {
+                this.run_card_search(source, kind, window, cx);
+            })
             .into_any_element();
         }
         if results.items.is_empty() {
             return empty_state(
                 "icons/search.svg",
                 format!("未找到相关{}", kind.label()),
-                "可修改关键词，或切换到其他平台查看",
+                "试试其他关键词或平台",
                 None,
                 &p,
             )
@@ -947,8 +946,8 @@ impl MusicDemo {
         if !results.more && !capped {
             return None;
         }
-        let note = if let Some(error) = &results.more_error {
-            error.clone()
+        let note = if results.more_error.is_some() {
+            "暂时无法加载更多".to_owned()
         } else if capped {
             format!(
                 "最多显示前 {} 条，可修改关键词缩小范围",
@@ -1168,10 +1167,10 @@ impl MusicDemo {
                         }),
                 )
                 .into_any_element()
-        } else if let Some(error) = &hot.error {
+        } else if hot.error.is_some() {
             h_flex()
                 .gap(px(12.0))
-                .child(notice(error.clone(), &p).flex_1())
+                .child(notice("暂时无法加载热门搜索", &p).flex_1())
                 .child(ui::push_button("retry-hot", "重试", false, cx).on_click(
                     cx.listener(move |this, _, window, cx| this.load_hot(source, window, cx)),
                 ))
@@ -1180,7 +1179,7 @@ impl MusicDemo {
             div()
                 .text_size(px(12.0))
                 .text_color(p.secondary)
-                .child("平台暂未返回热搜，可直接在右上角搜索框输入关键词")
+                .child("暂无热门搜索")
                 .into_any_element()
         } else {
             h_flex()

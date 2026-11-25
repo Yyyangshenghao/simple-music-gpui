@@ -4,6 +4,7 @@
 //! 空格不走 KeyBinding：绑定会先于按钮的键盘激活执行，也会变成菜单的按键等价物，抢走输入框的
 //! 空格。它只在根视图持有焦点时生效，所以输入框打字、Tab 选中按钮后按空格都保持原有含义。
 use crate::*;
+use gpui_kit::component::WindowExt as _;
 
 actions!(
     simple_music,
@@ -18,7 +19,7 @@ actions!(
         NavigateBack,
         NavigateForward,
         ToggleLyrics,
-        ToggleQueue,
+        OpenSettings,
         Dismiss,
     ]
 );
@@ -50,6 +51,7 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(primary!("l"), LocateCurrent, NOT_EDITING),
         KeyBinding::new(primary!("["), NavigateBack, NOT_EDITING),
         KeyBinding::new(primary!("]"), NavigateForward, NOT_EDITING),
+        KeyBinding::new(primary!(","), OpenSettings, None),
         KeyBinding::new("escape", Dismiss, NOT_EDITING),
         // 歌词过渡期间同时绘制两个页面，暂缓 Tab 遍历以免焦点进入过渡图层。
         KeyBinding::new("tab", NoAction {}, Some(LYRICS_REVEAL_CONTEXT)),
@@ -79,7 +81,11 @@ pub(crate) fn hint(label: &str, key: &str) -> String {
 /// 应用菜单：让快捷键可被发现。动作发给当前窗口的主视图；没有窗口时只有播放控制仍可用。
 pub(crate) fn set_menus(cx: &mut App) {
     cx.set_menus(vec![
-        Menu::new("Simple Music").items([MenuItem::action("退出 Simple Music", Quit)]),
+        Menu::new("Simple Music").items([
+            MenuItem::action("设置…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("退出 Simple Music", Quit),
+        ]),
         Menu::new("播放控制").items([
             MenuItem::action("播放 / 暂停（空格）", PlayPause),
             MenuItem::action("下一首", NextTrack),
@@ -97,7 +103,6 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::action("前进", NavigateForward),
             MenuItem::separator(),
             MenuItem::action("歌词", ToggleLyrics),
-            MenuItem::action("播放队列", ToggleQueue),
         ]),
     ]);
 }
@@ -122,9 +127,7 @@ impl MusicDemo {
                 let result = this.playback.update(cx, |core, cx| core.toggle_mute(cx));
                 this.acknowledge(result, window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &LocateCurrent, window, cx| this.locate_current(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &LocateCurrent, _, cx| this.locate_current(cx)))
             .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 this.go_history(false, window, cx);
             }))
@@ -136,8 +139,8 @@ impl MusicDemo {
                     this.toggle_lyrics(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleQueue, _, cx| {
-                this.toggle_queue(cx);
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)));
         self.returns_focus_on_click(root, cx)
@@ -194,9 +197,15 @@ impl MusicDemo {
         cx.notify();
     }
 
-    /// Esc 逐层返回：先取消确认与浮层，再收起歌词和账号页；没有可关闭的内容时继续传递。
+    /// Esc 逐层返回：先取消确认与浮层，再收起歌词。
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.qr_open() {
+        if self.cancel_queue_drag(window, cx) {
+            cx.notify();
+            return;
+        } else if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        } else if self.qr_open() {
             self.cancel_qr(window, cx);
         } else if self.cookie_open {
             self.cookie_open = false;
@@ -204,8 +213,6 @@ impl MusicDemo {
             self.account_open = false;
         } else if self.queue_clear_confirm {
             self.queue_clear_confirm = false;
-        } else if self.more_open {
-            self.more_open = false;
         } else if self.track_menu.is_some() {
             self.track_menu = None;
         } else if self.collect_open() {
@@ -232,7 +239,6 @@ impl MusicDemo {
 
     /// 关闭所有弹出菜单。
     pub(crate) fn close_menus(&mut self) {
-        self.more_open = false;
         self.account_open = false;
         self.library_sort_open = false;
         self.library_add_open = false;
@@ -246,8 +252,7 @@ impl MusicDemo {
     /// 触发按钮也在遮罩下面，所以再点它同样是关闭，不会关了又开。
     pub(crate) fn menu_scrim(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let picker = self.lyrics_open && (self.lyrics_picker.open || self.lyrics_settings_open);
-        (self.more_open
-            || self.account_open
+        (self.account_open
             || self.library_sort_open
             || self.library_add_open
             || self.track_menu.is_some()
@@ -286,6 +291,7 @@ impl MusicDemo {
     /// 页面上此刻是否真的显示着曲目列表；首页、歌单列表页和热搜状态都没有。
     pub(crate) fn track_list_visible(&self) -> bool {
         !(self.lyrics_open
+            || (self.on_qishui_library() && !self.on_qishui_detail())
             || self.user_playlists_open
             || self.discovery_items.is_some()
             || (self.page == Page::Explore && self.home)
@@ -301,24 +307,17 @@ impl MusicDemo {
         }
     }
 
-    /// 定位到当前播放：页面列表里有就滚过去，没有则展开队列；队列已展开时一并对齐。
-    pub(crate) fn locate_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 定位到当前播放：在播放列表与可见的歌曲页中对齐当前曲目。
+    pub(crate) fn locate_current(&mut self, cx: &mut Context<Self>) {
         let Some(current) = self.playback_state.current else {
             return;
         };
-        if self.lyrics_open {
-            self.toggle_lyrics(window, cx);
+        if let Some(row) = self.current_row(cx) {
+            self.tracks_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
         }
-        match self.current_row(cx) {
-            Some(row) => self
-                .tracks_scroll
-                .scroll_to_item(row, ScrollStrategy::Center),
-            None => self.set_queue_open(true),
-        }
-        if self.queue_open {
-            self.queue_scroll
-                .scroll_to_item(current, ScrollStrategy::Center);
-        }
+        self.queue_scroll
+            .scroll_to_item(current, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -344,7 +343,7 @@ impl MusicDemo {
                     )
                     .accessibility_label("定位到当前播放")
                     .tooltip(hint("定位到当前播放", "L"))
-                    .on_click(cx.listener(|this, _, window, cx| this.locate_current(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.locate_current(cx))),
                     &p,
                     8.0,
                 )),
@@ -461,6 +460,77 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn playlist_is_always_visible_and_scroll_does_not_move_the_controls(cx: &mut TestAppContext) {
+        use gpui_kit::{ScrollDelta, point, px};
+
+        let (handle, view) = open(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("queue-body").visible());
+            assert!(window.find("queue-count").visible());
+            assert!(window.try_find("queue-toggle").is_none());
+            assert!(window.try_find(("queue-row", 0usize)).is_none());
+            let controls = ["cover-lyrics", "progress-line", "play-pause", "mute"];
+            let bounds = controls.map(|id| window.find(id).bounds());
+
+            with_queue(&view, window, cx);
+            window.render_frame(cx);
+            assert!(window.find(("queue-row", 0usize)).visible());
+            for y in [-20.0, 20.0] {
+                window.scroll("queue-body", ScrollDelta::Pixels(point(px(0.0), px(y))), cx);
+            }
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.find("queue-body").visible());
+            assert_eq!(controls.map(|id| window.find(id).bounds()), bounds);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn playlist_scrollbar_drags_to_the_end_and_locate_keeps_lyrics_open(cx: &mut TestAppContext) {
+        use gpui_kit::{point, px};
+
+        let (handle, view) = open(cx);
+        let count = 451;
+        cx.update_window(handle, |_, window, cx| {
+            let playback = view.read(cx).playback.clone();
+            let track = crate::library::demo_tracks().remove(0);
+            playback
+                .update(cx, |core, cx| core.enqueue(vec![track; count], false, cx))
+                .unwrap();
+            view.update(cx, |view, cx| view.receive_playback(window, cx));
+            window.render_frame(cx);
+            assert!(window.find("queue-count").visible());
+            assert_eq!(view.read(cx).playback_state.queue.len(), count);
+            assert!(window.try_find(("queue-row", count - 1)).is_none());
+            let list = view.read(cx).queue_scroll.0.borrow().base_handle.bounds();
+            let x = list.right() + px(6.0);
+            window.drag(
+                point(x, list.top() + px(8.0)),
+                point(x, list.bottom() - px(1.0)),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.find(("queue-row", count - 1)).visible());
+            assert_eq!(view.read(cx).playback_state.current, Some(0));
+
+            cx.set_reduce_motion(true);
+            window.click("cover-lyrics", cx);
+            window.render_frame(cx);
+            assert!(window.find("lyrics-view").visible());
+            window.click("queue-locate", cx);
+            window.render_frame(cx);
+            assert!(window.find(("queue-row", 0usize)).visible());
+            assert!(view.read(cx).lyrics_open);
+            assert!(window.find("lyrics-view").visible());
+            window.click("cover-lyrics", cx);
+            assert!(!view.read(cx).lyrics_open);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn mouse_click_takes_focus_back_from_a_tabbed_button(cx: &mut TestAppContext) {
         let (handle, view) = open(cx);
         cx.update_window(handle, |_, window, cx| {
@@ -471,14 +541,19 @@ mod tests {
                 !view.read(cx).focus.is_focused(window),
                 "Tab 选中了某个控件"
             );
-            window.click("toggle-queue", cx);
-            assert!(view.read(cx).queue_open);
+            let mode = view.read(cx).playback.read(cx).state().mode;
+            window.click("playback-mode", cx);
+            let clicked = view.read(cx).playback.read(cx).state().mode;
+            assert!(clicked != mode);
             assert!(
                 view.read(cx).focus.is_focused(window),
                 "鼠标点击后焦点回到主视图"
             );
             window.press("space", cx);
-            assert!(view.read(cx).queue_open, "空格不再重复点队列开关");
+            assert!(
+                view.read(cx).playback.read(cx).state().mode == clicked,
+                "空格不再重复点播放模式按钮"
+            );
         })
         .unwrap();
     }
@@ -491,11 +566,11 @@ mod tests {
             view.update(cx, |view, _| {
                 view.lyrics_open = true;
                 view.lyrics_settings_open = true;
-                view.more_open = true;
+                view.account_open = true;
             });
             window.render_frame(cx);
             window.press("escape", cx);
-            assert!(!view.read(cx).more_open);
+            assert!(!view.read(cx).account_open);
             assert!(view.read(cx).lyrics_settings_open && view.read(cx).lyrics_open);
             window.press("escape", cx);
             assert!(!view.read(cx).lyrics_settings_open);
@@ -512,20 +587,20 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             with_queue(&view, window, cx);
             window.render_frame(cx);
-            window.click("more-player", cx);
-            assert!(view.read(cx).more_open);
+            window.click("account", cx);
+            assert!(view.read(cx).account_open);
             let page = view.read(cx).page;
             // 点在“资料库”的位置：关闭菜单，但不穿透去换页。
             let library = window.find("library").bounds().center();
             window.click_at("menu-scrim", library, cx);
-            assert!(!view.read(cx).more_open, "点外部关闭");
+            assert!(!view.read(cx).account_open, "点外部关闭");
             assert!(view.read(cx).page == page, "点击不穿透");
 
-            window.click("more-player", cx);
-            assert!(view.read(cx).more_open);
-            let trigger = window.find("more-player").bounds().center();
+            window.click("account", cx);
+            assert!(view.read(cx).account_open);
+            let trigger = window.find("account").bounds().center();
             window.click_at("menu-scrim", trigger, cx);
-            assert!(!view.read(cx).more_open, "再点按钮是关闭，不是关了又开");
+            assert!(!view.read(cx).account_open, "再点按钮是关闭，不是关了又开");
         })
         .unwrap();
     }
@@ -656,10 +731,10 @@ mod tests {
             window.render_frame(cx);
             window.click("search", cx);
             window.render_frame(cx);
-            window.click("more-player", cx);
-            assert!(view.read(cx).more_open);
+            window.click("account", cx);
+            assert!(view.read(cx).account_open);
             window.press("escape", cx);
-            assert!(!view.read(cx).more_open);
+            assert!(!view.read(cx).account_open);
         })
         .unwrap();
     }
@@ -693,8 +768,9 @@ mod tests {
             with_queue(&view, window, cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).current_row(cx), None, "首页没有曲目行");
-            view.update(cx, |view, cx| view.locate_current(window, cx));
-            assert!(view.read(cx).queue_open, "列表里没有时展开队列");
+            view.update(cx, |view, cx| view.locate_current(cx));
+            window.render_frame(cx);
+            assert!(window.find(("queue-row", 0usize)).visible());
         })
         .unwrap();
     }

@@ -30,6 +30,7 @@ pub enum AudioInput {
     Bundled(DemoTrackId),
     File(PathBuf),
     Online(OnlineTrack),
+    Qishui(crate::domain::QishuiTrackId),
 }
 
 #[derive(Clone)]
@@ -41,6 +42,30 @@ pub struct Track {
     pub duration: Option<Duration>,
     pub color: u32,
     pub liked: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum SongKey<'a> {
+    Bundled(DemoTrackId),
+    File(&'a Path),
+    Online(OnlineSource, &'a str),
+    Qishui(&'a str),
+}
+
+/// 批量同步红心时只扫一次曲库；索引借用歌曲身份，不复制路径或平台 ID。
+pub(crate) fn sync_liked<'a>(library: &[Track], tracks: impl IntoIterator<Item = &'a mut Track>) {
+    let mut tracks = tracks.into_iter().peekable();
+    if tracks.peek().is_none() {
+        return;
+    }
+    let liked: HashSet<_> = library
+        .iter()
+        .filter(|track| track.liked)
+        .map(Track::song_key)
+        .collect();
+    for track in tracks {
+        track.liked = liked.contains(&track.song_key());
+    }
 }
 
 // 只保存可公开读取的当前来源图片地址；请求参数和片段不进入界面或存档。
@@ -77,6 +102,16 @@ pub fn normalize_cover_url(raw: &str, source: OnlineSource) -> Option<String> {
     Some(url.into())
 }
 
+impl AudioInput {
+    pub(crate) fn cover(&self, raw: &str) -> Option<String> {
+        match self {
+            Self::Online(track) => normalize_cover_url(raw, track.source()),
+            Self::Qishui(_) => crate::artwork::qishui_cover_url(raw),
+            _ => None,
+        }
+    }
+}
+
 impl Track {
     pub fn online_source(&self) -> Option<OnlineSource> {
         match &self.input {
@@ -86,26 +121,28 @@ impl Track {
     }
 
     pub fn source_label(&self) -> &'static str {
-        self.online_source().map_or(
-            if self.is_demo() {
-                "合成试听"
-            } else {
-                "本地文件"
-            },
-            OnlineSource::label,
-        )
+        match &self.input {
+            AudioInput::Qishui(_) => "汽水音乐",
+            AudioInput::Online(track) => track.source().label(),
+            AudioInput::Bundled(_) => "合成试听",
+            AudioInput::File(_) => "本地文件",
+        }
     }
 
     pub fn same_song(&self, other: &Self) -> bool {
-        match (&self.input, &other.input) {
-            (AudioInput::Bundled(a), AudioInput::Bundled(b)) => a == b,
-            (AudioInput::File(a), AudioInput::File(b)) => a == b,
-            (AudioInput::Online(a), AudioInput::Online(b)) => a.same_song(b),
-            _ => false,
-        }
+        self.song_key() == other.song_key()
     }
-    pub fn is_demo(&self) -> bool {
-        matches!(self.input, AudioInput::Bundled(_))
+
+    fn song_key(&self) -> SongKey<'_> {
+        match &self.input {
+            AudioInput::Bundled(id) => SongKey::Bundled(*id),
+            AudioInput::Qishui(id) => SongKey::Qishui(id.as_str()),
+            AudioInput::File(path) => SongKey::File(path),
+            AudioInput::Online(track) => {
+                let (source, id) = track.song_key();
+                SongKey::Online(source, id)
+            }
+        }
     }
 }
 
@@ -313,7 +350,8 @@ pub fn format_time(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        OnlineSource, demo_tracks, format_time, import_files, import_folders, normalize_cover_url,
+        AudioInput, OnlineSource, OnlineTrack, demo_tracks, format_time, import_files,
+        import_folders, normalize_cover_url, sync_liked,
     };
     use std::{fs, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
 
@@ -321,6 +359,35 @@ mod tests {
     fn demo_tracks_have_no_cover() {
         let tracks = demo_tracks();
         assert!(tracks.iter().all(|track| track.cover_url.is_none()));
+    }
+
+    #[test]
+    fn batch_likes_respect_platform_identity_and_keep_duplicate_rows() {
+        use crate::domain::{NeteaseSongId, QqMediaMid, QqSongId, QqSongMid};
+
+        let mut liked = demo_tracks().remove(0);
+        liked.input = AudioInput::Online(OnlineTrack::Qq {
+            song_mid: QqSongMid::parse("123").unwrap(),
+            song_id: None,
+            media_mid: None,
+        });
+        liked.liked = true;
+        let mut matching = liked.clone();
+        matching.input = AudioInput::Online(OnlineTrack::Qq {
+            song_mid: QqSongMid::parse("123").unwrap(),
+            song_id: QqSongId::parse("456"),
+            media_mid: QqMediaMid::parse("newMedia"),
+        });
+        matching.liked = false;
+        let mut other_source = liked.clone();
+        other_source.input = AudioInput::Online(OnlineTrack::Netease {
+            song_id: NeteaseSongId::parse("123").unwrap(),
+        });
+        let mut candidates = [matching.clone(), other_source, matching];
+
+        sync_liked(&[liked], &mut candidates);
+
+        assert_eq!(candidates.map(|track| track.liked), [true, false, true]);
     }
 
     #[test]

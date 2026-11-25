@@ -7,7 +7,8 @@ use super::{
 };
 use crate::domain::{QqSongId, duration_from_millis};
 use crate::library::{AudioInput, OnlineSource, OnlineTrack};
-use crate::providers::{client, netease, qq_request, read_json, search_tracks};
+use crate::providers::qishui::qishui_cover;
+use crate::providers::{client, netease, qishui, qq_request, read_json, search_tracks};
 use base64::{Engine as _, engine::general_purpose};
 use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
@@ -22,9 +23,6 @@ const KRC_KEY: [u8; 16] = [
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
 ];
 const KUGOU_UA: &str = "Android14-1070-11070-201-0-Lyric-wifi";
-const QISHUI_SEARCH: &str = "https://api.qishui.com/luna/search/track";
-const QISHUI_TRACK: &str = "https://beta-luna.douyin.com/luna/h5/seo_track";
-const QISHUI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 /// 解压后的 KRC 上限，防止异常数据占满内存。
 const MAX_KRC: u64 = 1024 * 1024;
 /// 每个来源每次搜索最多保留的候选数。
@@ -89,6 +87,8 @@ pub struct Candidate {
     pub title: String,
     pub artist: String,
     pub duration: Option<Duration>,
+    /// 网易云与 QQ 搜索结果自带、已按来源校验的封面地址，供面板与当前曲目对照；其余来源没有。
+    pub cover_url: Option<String>,
     /// 与当前曲目的同录音评分；`None` 表示版本、艺人或时长存在硬冲突。
     pub score: Option<u8>,
     key: Key,
@@ -103,6 +103,7 @@ impl Candidate {
             title: title.into(),
             artist: artist.into(),
             duration: Some(Duration::from_secs(269)),
+            cover_url: None,
             score,
             key: Key::Qishui(format!("{title}{artist}")),
         }
@@ -143,11 +144,13 @@ fn online_key(track: &OnlineTrack) -> OnlineTrackKey {
     }
 }
 
-/// 在一个来源按关键词搜索候选；评分由调用方填写。
+/// 在一个来源按关键词搜索候选；评分由调用方填写。`manual` 为手动挑选：酷狗返回完整候选列表，
+/// 自动匹配只要它判定的最佳一条。
 pub(super) fn search(
     source: LyricSource,
     keyword: &str,
     duration: Option<Duration>,
+    manual: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Candidate>, String> {
     let keyword: String = keyword.chars().take(100).collect();
@@ -166,6 +169,7 @@ pub(super) fn search(
                         title: track.title,
                         artist: track.artist,
                         duration: track.duration,
+                        cover_url: track.cover_url,
                         score: None,
                         key: Key::Online(online_key(&online)),
                     }),
@@ -173,7 +177,7 @@ pub(super) fn search(
                 })
                 .collect()
         }
-        LyricSource::Kugou => kugou_search(&keyword, duration)?,
+        LyricSource::Kugou => kugou_search(&keyword, duration, manual)?,
         LyricSource::Qishui => qishui_search(&keyword)?,
         LyricSource::Local => Vec::new(),
     };
@@ -386,11 +390,16 @@ fn kugou_request(url: &str, params: Vec<(&str, String)>) -> Result<Value, String
         .and_then(read_json)
 }
 
-fn kugou_search(keyword: &str, duration: Option<Duration>) -> Result<Vec<Candidate>, String> {
+fn kugou_search(
+    keyword: &str,
+    duration: Option<Duration>,
+    manual: bool,
+) -> Result<Vec<Candidate>, String> {
+    // man=no 只回酷狗自动匹配的一条；man=yes 回同曲各时长、各上传者的歌词版本（约 10～20 条）。
     let mut params = vec![
         ("keyword", keyword.to_string()),
         ("lrctxt", "1".into()),
-        ("man", "no".into()),
+        ("man", if manual { "yes" } else { "no" }.into()),
     ];
     if let Some(duration) = duration {
         params.push(("duration", duration.as_millis().to_string()));
@@ -418,6 +427,7 @@ fn kugou_search(keyword: &str, duration: Option<Duration>) -> Result<Vec<Candida
                     .trim()
                     .to_string(),
                 duration: millis(&item["duration"]),
+                cover_url: None,
                 score: None,
                 key: Key::Kugou {
                     id,
@@ -491,53 +501,43 @@ fn kugou_lyric_data(value: &Value, title: &str) -> Result<Lyrics, String> {
     Ok(lyrics)
 }
 
-fn qishui_json(url: &str, params: &[(&str, &str)]) -> Result<Value, String> {
-    let value = client()?
-        .get(url)
-        .header("User-Agent", QISHUI_UA)
-        .header("Accept", "application/json")
-        .query(params)
-        .send()
-        .map_err(|_| "汽水音乐请求失败或超时".to_string())
-        .and_then(read_json)?;
-    // 业务错误放在 status_code / status_info 中，HTTP 仍是 200。
-    let code = value["status_code"]
-        .as_i64()
-        .or_else(|| value["status_info"]["status_code"].as_i64())
-        .unwrap_or(0);
-    if code != 0 {
-        return Err(format!("汽水音乐返回失败（{code}）"));
-    }
-    Ok(value)
-}
-
 fn qishui_id(id: &str) -> bool {
     (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 汽水搜索走车机曲库的游客接口：网页端搜索现需应用签名，未签名请求只返回空内容。
 fn qishui_search(keyword: &str) -> Result<Vec<Candidate>, String> {
-    let value = qishui_json(
-        QISHUI_SEARCH,
-        &[
-            ("q", keyword),
-            ("cursor", "0"),
-            ("count", "20"),
-            ("aid", "386088"),
-            ("device_platform", "web"),
-            ("channel", "pc_web"),
-        ],
+    let search_id = qishui::search_id()?;
+    let data = qishui::guest_read(
+        "/search/",
+        json!({
+            "q": keyword, "cursor": "0", "search_id": search_id, "from_search_id": search_id,
+            "search_method": "input", "search_type": "track", "search_scene": "normal",
+            "scene_name": "search", "ab_param": "", "last_viewed_media": {}
+        }),
     )?;
-    let groups = value["result_groups"]
+    Ok(qishui_candidates(&data))
+}
+
+fn qishui_candidates(data: &Value) -> Vec<Candidate> {
+    let groups = data["result_groups"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    Ok(groups
+    let group = groups
         .iter()
-        .flat_map(|group| group["data"].as_array().map_or(&[][..], Vec::as_slice))
+        .find(|group| group["id"] == "tracks")
+        .or(groups.first());
+    let items = group
+        .and_then(|group| group["data"].as_array())
+        .map_or(&[][..], Vec::as_slice);
+    items
+        .iter()
         .filter_map(|item| {
             let track = &item["entity"]["track"];
-            let id = value_text(&track["id"]).filter(|id| qishui_id(id))?;
-            let title = track["name"].as_str()?.trim();
-            let artist = track["artists"]
+            let base = &track["base_info"];
+            let id = value_text(&base["id"]).filter(|id| qishui_id(id))?;
+            let title = base["name"].as_str()?.trim();
+            let artist = track["related_info"]["artist_links"]
                 .as_array()
                 .map(|artists| {
                     artists
@@ -556,19 +556,17 @@ fn qishui_search(keyword: &str) -> Result<Vec<Candidate>, String> {
                 source: LyricSource::Qishui,
                 title: title.to_string(),
                 artist,
-                duration: millis(&track["duration"]),
+                duration: millis(&base["duration_ms"]),
+                cover_url: qishui_cover(&track["display_info"]["cover_url"]),
                 score: None,
                 key: Key::Qishui(id),
             })
         })
-        .collect())
+        .collect()
 }
 
-fn qishui_lyrics(id: &str, title: &str) -> Result<Lyrics, String> {
-    let value = qishui_json(
-        QISHUI_TRACK,
-        &[("track_id", id), ("device_platform", "web")],
-    )?;
+pub(super) fn qishui_lyrics(id: &str, title: &str) -> Result<Lyrics, String> {
+    let value = crate::providers::qishui_audio::detail(id)?;
     let text = value["lyric"]["content"]
         .as_str()
         .or_else(|| value["seo_track"]["lyric"]["content"].as_str())
@@ -579,6 +577,60 @@ fn qishui_lyrics(id: &str, title: &str) -> Result<Lyrics, String> {
 #[cfg(test)]
 mod tests {
     use super::{KRC_KEY, decrypt_krc, kugou_signature};
+
+    #[test]
+    #[ignore = "显式公开歌词检查：以游客身份访问汽水车机搜索与 seo_track 取词"]
+    fn live_qishui_guest_search_and_lyrics() {
+        let found = super::qishui_search("晴天 周杰伦").expect("汽水车机搜索可读");
+        let first = found.first().expect("有汽水候选");
+        eprintln!(
+            "汽水：{} 条，首条 {} · {} 封面 {:?}",
+            found.len(),
+            first.title,
+            first.artist,
+            first.cover_url
+        );
+        assert!(found.iter().any(|candidate| candidate.cover_url.is_some()));
+        let lyrics = super::fetch(first, &first.title).expect("汽水歌词可读");
+        assert!(!lyrics.lines.is_empty());
+    }
+
+    #[test]
+    fn qishui_car_search_maps_tracks_and_bounds_cover_urls() {
+        let image = |base: &str, uri: &str| serde_json::json!({"uri": uri, "urls": [base], "template_prefix": "tplv-b829550vbb"});
+        let data = serde_json::json!({"result_groups": [{"id": "tracks", "data": [
+            {"entity": {"track": {
+                "base_info": {"id": "7678897838486882344", "name": "晴天", "duration_ms": 269000},
+                "related_info": {"artist_links": [{"simple_display_name": "周杰伦"}, {"name": "乐队"}]},
+                "display_info": {"cover_url": image("https://p3-luna.douyinpic.com/img/", "tos-cn-v-2774c002/abc")}
+            }}},
+            {"entity": {"track": {
+                "base_info": {"id": "1", "name": "外链封面"},
+                "display_info": {"cover_url": image("https://evil.example/img/", "tos/abc")}
+            }}},
+            {"entity": {"track": {"base_info": {"id": "not-a-number", "name": "坏 ID"}}}}
+        ]}]});
+        let found = super::qishui_candidates(&data);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].artist, "周杰伦 / 乐队");
+        assert_eq!(found[0].duration, Some(std::time::Duration::from_secs(269)));
+        assert_eq!(
+            found[0].cover_url.as_deref(),
+            Some(
+                "https://p3-luna.douyinpic.com/img/tos-cn-v-2774c002/abc~tplv-b829550vbb-resize:300:300.jpg"
+            )
+        );
+        assert_eq!(found[1].cover_url, None);
+        assert_eq!(
+            super::qishui_cover(&image("https://p3-luna.douyinpic.com/img/", "../etc")),
+            None
+        );
+        assert!(crate::artwork::qishui_image_host("p26-luna.douyinpic.com"));
+        assert!(!crate::artwork::qishui_image_host(
+            "p3-luna.douyinpic.com.evil.example"
+        ));
+        assert!(!crate::artwork::qishui_image_host("luna.douyinpic.com"));
+    }
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
 
@@ -599,9 +651,12 @@ mod tests {
     #[test]
     #[ignore = "显式公开歌词检查：以游客身份访问酷狗搜索及逐字歌词接口"]
     fn live_kugou_lyrics_carry_word_timing() {
-        let candidates =
-            super::kugou_search("周杰伦 - 晴天", Some(std::time::Duration::from_secs(269)))
-                .expect("酷狗搜索可读");
+        let candidates = super::kugou_search(
+            "周杰伦 - 晴天",
+            Some(std::time::Duration::from_secs(269)),
+            true,
+        )
+        .expect("酷狗搜索可读");
         let lyrics =
             super::fetch(candidates.first().expect("有酷狗候选"), "晴天").expect("酷狗歌词可读");
         let worded = lyrics

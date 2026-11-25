@@ -1,11 +1,17 @@
 use crate::library::AudioInput;
-use crate::providers::Providers;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use crate::providers::{
+    Providers,
+    spool::{AudioReader, Spool},
+};
+use rodio::{
+    ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source,
+};
 use std::{
+    collections::VecDeque,
     fs::File,
     io::Cursor,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
@@ -18,6 +24,7 @@ pub struct Snapshot {
     pub session: u64,
     pub playing: bool,
     pub ended: bool,
+    pub seeking: bool,
     pub position: Duration,
     pub duration: Option<Duration>,
     pub error: Option<String>,
@@ -33,6 +40,7 @@ impl Default for Snapshot {
             session: 0,
             playing: false,
             ended: false,
+            seeking: false,
             position: Duration::ZERO,
             duration: None,
             error: None,
@@ -50,8 +58,14 @@ impl Snapshot {
         }
     }
 
-    fn refresh_media(&mut self, player: &Player, position: Duration) {
+    fn refresh_media(&mut self, player: &Player, position: Duration, download: Option<&Spool>) {
         self.refresh(player);
+        if self.ended && download.is_some_and(|spool| spool.failure().is_some()) {
+            self.ended = false;
+            self.seeking = false;
+            self.load_failed = true;
+            self.error = Some("音频下载中断，请重试".into());
+        }
         if !self.ended || self.duration.is_none() {
             self.position = position;
         }
@@ -133,8 +147,11 @@ impl AudioHandle {
                 let mut state = Snapshot::default();
                 let mut volume = initial_volume;
                 let mut media_position = Arc::new(Mutex::new(Duration::ZERO));
+                let mut resume_checkpoint = None;
+                let mut online: Option<Arc<StreamShared>> = None;
+                let mut download: Option<Arc<Spool>> = None;
                 loop {
-                    let command = if state.playing {
+                    let command = if state.playing || state.seeking {
                         match receiver.recv_timeout(Duration::from_millis(200)) {
                             Ok(command) => Some(command),
                             Err(RecvTimeoutError::Timeout) => None,
@@ -164,32 +181,46 @@ impl AudioHandle {
                             if let Some(old) = player.take() {
                                 old.stop();
                             }
+                            resume_checkpoint = None;
+                            online = None;
+                            download = None;
                             media_position = Arc::new(Mutex::new(Duration::ZERO));
                             state = Snapshot {
                                 session: revision.unwrap(),
                                 ..Snapshot::default()
                             };
                             let result = (|| -> Result<Player, String> {
-                                let source = match input {
-                                    AudioInput::Online(track) => {
-                                        let buffered = providers.buffer_audio(
-                                            &track,
-                                            account_epoch.ok_or("播放账号上下文缺失")?,
-                                            || latest.load(Ordering::Acquire) > request,
-                                        )?;
+                                let cancel_load = latest.clone();
+                                let cancel = move || cancel_load.load(Ordering::Acquire) > request;
+                                let buffered = match &input {
+                                    AudioInput::Online(track) => Some(providers.buffer_audio(
+                                        track,
+                                        account_epoch.ok_or("播放账号上下文缺失")?,
+                                        cancel,
+                                    )?),
+                                    AudioInput::Qishui(id) => {
+                                        Some(crate::providers::qishui_audio::buffer(id, cancel)?)
+                                    }
+                                    _ => None,
+                                };
+                                let source: Box<dyn Source<Item = f32> + Send> =
+                                    if let Some(buffered) = buffered {
                                         state.quality = buffered.quality;
                                         state.trial = buffered.trial;
-                                        Decoder::try_from(buffered.file)
-                                            .map(|source| {
-                                                Box::new(source)
-                                                    as Box<dyn Source<Item = f32> + Send>
-                                            })
-                                            .map_err(|_| {
-                                                "在线音频无法解码，请换一首或重试".to_string()
-                                            })?
-                                    }
-                                    input => decode(input)?,
-                                };
+                                        download = Some(buffered.file.spool().clone());
+                                        // 在线音源自带媒体时钟：欠载补静音时不推进歌词与进度。
+                                        let stream = OnlineStream::start(
+                                            buffered.file,
+                                            media_position.clone(),
+                                        )?;
+                                        online = Some(stream.shared.clone());
+                                        Box::new(stream)
+                                    } else {
+                                        Box::new(track_media_position(
+                                            decode(input)?,
+                                            media_position.clone(),
+                                        ))
+                                    };
                                 if latest.load(Ordering::Acquire) > request {
                                     return Err("播放请求已取消".into());
                                 }
@@ -204,11 +235,17 @@ impl AudioHandle {
                                 let next = Player::connect_new(output.as_ref().unwrap().mixer());
                                 next.pause();
                                 next.set_volume(volume);
-                                next.append(track_media_position(source, media_position.clone()));
+                                next.append(source);
                                 let position =
                                     crate::domain::resume_position(position, state.duration);
                                 if !position.is_zero() {
-                                    seek_media(&next, position, &media_position).map_err(|_| {
+                                    resume_checkpoint = online.as_ref().map(|_| position);
+                                    seek_media(
+                                        &next,
+                                        position,
+                                        online.is_none().then_some(&media_position),
+                                    )
+                                    .map_err(|_| {
                                         "无法恢复播放位置，可再次点击播放从头开始".to_string()
                                     })?;
                                 }
@@ -227,6 +264,8 @@ impl AudioHandle {
                                 Err(_) if latest.load(Ordering::Acquire) > request => continue,
                                 Err(error) => {
                                     output = None;
+                                    online = None;
+                                    download = None;
                                     state.error = Some(error);
                                     state.load_failed = true;
                                 }
@@ -236,6 +275,9 @@ impl AudioHandle {
                             if let Some(old) = player.take() {
                                 old.stop();
                             }
+                            resume_checkpoint = None;
+                            online = None;
+                            download = None;
                             output = None;
                             state = Snapshot {
                                 session: revision.unwrap(),
@@ -258,7 +300,11 @@ impl AudioHandle {
                                 let position = state
                                     .duration
                                     .map_or(position, |duration| position.min(duration));
-                                match seek_media(player, position, &media_position) {
+                                match seek_media(
+                                    player,
+                                    position,
+                                    online.is_none().then_some(&media_position),
+                                ) {
                                     Ok(()) => state.clear_control_error(),
                                     Err(error) => {
                                         state.error = Some(format!("无法定位到该位置：{error}"))
@@ -279,8 +325,48 @@ impl AudioHandle {
                         }
                         None => {}
                     }
+                    if let Some(stream) = &online {
+                        let mut stream = stream.state.lock().unwrap();
+                        state.seeking = stream.seeking;
+                        let error = stream.seek_error.take();
+                        drop(stream);
+                        if let Some(error) = error {
+                            online = None;
+                            download = None;
+                            state.seeking = false;
+                            // 解码器出错后位置未定义，保留最后可信时钟并让播放键从头重试。
+                            if let Some(old) = player.take() {
+                                old.stop();
+                            }
+                            output = None;
+                            state.position = resume_checkpoint
+                                .take()
+                                .unwrap_or_else(|| *media_position.lock().unwrap());
+                            state.playing = false;
+                            state.ended = false;
+                            state.load_failed = true;
+                            state.error = Some(format!("无法定位到该位置，可重新播放：{error}"));
+                        }
+                    }
                     if let Some(player) = &player {
-                        state.refresh_media(player, *media_position.lock().unwrap());
+                        let position = *media_position.lock().unwrap();
+                        state.refresh_media(player, position, download.as_deref());
+                        if state.seeking {
+                            if let Some(checkpoint) = resume_checkpoint {
+                                state.position = checkpoint;
+                                state.playing = false;
+                            }
+                        } else {
+                            resume_checkpoint = None;
+                        }
+                    }
+                    if state.load_failed
+                        && let Some(old) = player.take()
+                    {
+                        old.stop();
+                        online = None;
+                        download = None;
+                        output = None;
                     }
                     if let Some(revision) = revision {
                         state.revision = revision;
@@ -386,10 +472,12 @@ impl AudioHandle {
 fn seek_media(
     player: &Player,
     position: Duration,
-    media_position: &Mutex<Duration>,
+    local_clock: Option<&Mutex<Duration>>,
 ) -> Result<(), rodio::source::SeekError> {
     player.try_seek(position)?;
-    *media_position.lock().unwrap() = position;
+    if let Some(clock) = local_clock {
+        *clock.lock().unwrap() = position;
+    }
     Ok(())
 }
 
@@ -429,6 +517,239 @@ fn open_output() -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
     })
 }
 
+const STREAM_FRAMES: usize = 1024;
+// 约 1 秒（44.1kHz）的已解码采样；低于一半时唤醒解码线程补齐。
+const STREAM_CHUNKS: usize = 48;
+
+struct StreamShared {
+    state: Mutex<StreamState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct StreamState {
+    chunks: VecDeque<Vec<f32>>,
+    generation: u64,
+    seek: Option<Duration>,
+    seeking: bool,
+    seek_error: Option<String>,
+    finished: bool,
+    closed: bool,
+}
+
+/// 在线音源：后台线程边下边解码，实时混音回调只从有界队列取已解码采样，
+/// 数据未到时输出整帧静音而不阻塞。
+struct OnlineStream {
+    shared: Arc<StreamShared>,
+    chunk: Vec<f32>,
+    index: usize,
+    silence: usize,
+    // 已输出采样在当前帧内的声道位置；定位后先补齐本帧，避免左右声道错位。
+    phase: usize,
+    channels: ChannelCount,
+    sample_rate: SampleRate,
+    duration: Option<Duration>,
+    position: Arc<Mutex<Duration>>,
+    base: Duration,
+    frames: u64,
+}
+
+impl OnlineStream {
+    fn start(reader: AudioReader, position: Arc<Mutex<Duration>>) -> Result<Self, String> {
+        let shared = Arc::new(StreamShared {
+            state: Mutex::new(StreamState::default()),
+            changed: Condvar::new(),
+        });
+        let (ready, format) = mpsc::sync_channel(1);
+        let worker = shared.clone();
+        let clock = position.clone();
+        std::thread::Builder::new()
+            .name("online-decode".into())
+            .spawn(move || {
+                let Ok(decoder) = reader.decoder() else {
+                    let _ = ready.send(None);
+                    return;
+                };
+                let _ = ready.send(Some((
+                    decoder.channels(),
+                    decoder.sample_rate(),
+                    decoder.total_duration(),
+                )));
+                decode_stream(decoder, &worker, &clock);
+            })
+            .map_err(|_| "无法启动在线音频解码".to_string())?;
+        let (channels, sample_rate, duration) = format
+            .recv()
+            .ok()
+            .flatten()
+            .ok_or("在线音频无法解码，请换一首或重试")?;
+        Ok(Self {
+            shared,
+            chunk: Vec::new(),
+            index: 0,
+            silence: 0,
+            phase: 0,
+            channels,
+            sample_rate,
+            duration,
+            position,
+            base: Duration::ZERO,
+            frames: 0,
+        })
+    }
+
+    fn advance_clock(&mut self) {
+        self.frames += 1;
+        let rate = u64::from(self.sample_rate.get());
+        if self.frames.is_multiple_of((rate / 50).max(1)) {
+            *self.position.lock().unwrap() = self.base
+                + Duration::from_secs(self.frames / rate)
+                + Duration::from_nanos(self.frames % rate * 1_000_000_000 / rate);
+        }
+    }
+}
+
+fn decode_stream(
+    mut decoder: impl Source<Item = f32>,
+    shared: &StreamShared,
+    clock: &Mutex<Duration>,
+) {
+    let chunk_len = STREAM_FRAMES * usize::from(decoder.channels().get());
+    let mut generation = 0;
+    loop {
+        let mut state = shared.state.lock().unwrap();
+        loop {
+            if state.closed {
+                return;
+            }
+            if let Some(target) = state.seek.take() {
+                generation = state.generation;
+                drop(state);
+                let result = decoder.try_seek(target);
+                state = shared.state.lock().unwrap();
+                if generation == state.generation && !state.closed {
+                    state.seeking = false;
+                    match result {
+                        Ok(()) => *clock.lock().unwrap() = target,
+                        Err(error) => {
+                            state.seek_error = Some(error.to_string());
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            if !state.finished && state.chunks.len() < STREAM_CHUNKS {
+                break;
+            }
+            state = shared.changed.wait(state).unwrap();
+        }
+        drop(state);
+        let mut chunk = Vec::with_capacity(chunk_len);
+        chunk.extend(decoder.by_ref().take(chunk_len));
+        let ended = chunk.len() < chunk_len;
+        let mut state = shared.state.lock().unwrap();
+        // 解码期间发生过定位时丢弃这一块，避免旧位置的采样混进新位置。
+        if state.generation == generation {
+            if !chunk.is_empty() {
+                state.chunks.push_back(chunk);
+            }
+            state.finished = ended;
+        }
+    }
+}
+
+impl Iterator for OnlineStream {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let sample = self.next_sample()?;
+        self.phase = (self.phase + 1) % usize::from(self.channels.get());
+        Some(sample)
+    }
+}
+
+impl OnlineStream {
+    fn next_sample(&mut self) -> Option<f32> {
+        loop {
+            if let Some(&sample) = self.chunk.get(self.index) {
+                self.index += 1;
+                if self.index.is_multiple_of(usize::from(self.channels.get())) {
+                    self.advance_clock();
+                }
+                return Some(sample);
+            }
+            if self.silence > 0 {
+                self.silence -= 1;
+                return Some(0.0);
+            }
+            let mut state = self.shared.state.lock().unwrap();
+            if let Some(chunk) = state.chunks.pop_front() {
+                if state.chunks.len() == STREAM_CHUNKS / 2 {
+                    self.shared.changed.notify_all();
+                }
+                drop(state);
+                self.chunk = chunk;
+                self.index = 0;
+                continue;
+            }
+            if state.finished && state.seek.is_none() {
+                return None;
+            }
+            drop(state);
+            self.silence = usize::from(self.channels.get()) - 1;
+            return Some(0.0);
+        }
+    }
+}
+
+impl Source for OnlineStream {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.duration
+    }
+
+    // 在混音回调内调用：只登记目标并清空队列，实际定位交给解码线程。
+    fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+        let position = self
+            .duration
+            .map_or(position, |duration| position.min(duration));
+        let mut state = self.shared.state.lock().unwrap();
+        state.generation += 1;
+        state.seek = Some(position);
+        state.seeking = true;
+        state.chunks.clear();
+        state.finished = false;
+        drop(state);
+        self.shared.changed.notify_all();
+        self.chunk.clear();
+        self.index = 0;
+        let channels = usize::from(self.channels.get());
+        self.silence = (channels - self.phase) % channels;
+        self.base = position;
+        self.frames = 0;
+        Ok(())
+    }
+}
+
+impl Drop for OnlineStream {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap().closed = true;
+        self.shared.changed.notify_all();
+    }
+}
+
 pub fn decode(input: AudioInput) -> Result<Box<dyn Source<Item = f32> + Send>, String> {
     match input {
         AudioInput::Bundled(id) => Decoder::try_from(Cursor::new(id.bytes()))
@@ -441,7 +762,7 @@ pub fn decode(input: AudioInput) -> Result<Box<dyn Source<Item = f32> + Send>, S
                     .map(|source| Box::new(source) as Box<dyn Source<Item = f32> + Send>)
                     .map_err(|e| format!("音频格式无法解码：{e}"))
             }),
-        AudioInput::Online(_) => Err("在线曲目需先解析并缓冲".into()),
+        AudioInput::Online(_) | AudioInput::Qishui(_) => Err("在线曲目需先解析并缓冲".into()),
     }
 }
 
@@ -493,10 +814,14 @@ pub(crate) fn recording_load_positions(
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Request, Snapshot, decode};
+    use super::{AudioReader, Command, OnlineStream, Request, Snapshot, decode};
     use crate::library::{AudioInput, demo_tracks};
-    use rodio::Player;
-    use std::{io::Write, time::Duration};
+    use rodio::{Decoder, Player, Source};
+    use std::{
+        io::{Cursor, Write},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     #[test]
     fn pause_holds_the_media_clock_and_paused_seek_moves_it() {
@@ -521,7 +846,7 @@ mod tests {
         assert_eq!(*clock.lock().unwrap(), paused);
         let seek_clock = clock.clone();
         let seek = std::thread::spawn(move || {
-            let result = super::seek_media(&player, Duration::from_secs(7), &seek_clock);
+            let result = super::seek_media(&player, Duration::from_secs(7), Some(&seek_clock));
             (player, result)
         });
         for _ in 0..5000 {
@@ -547,7 +872,7 @@ mod tests {
             duration: Some(Duration::from_secs(16)),
             ..Snapshot::default()
         };
-        snapshot.refresh_media(&player, *clock.lock().unwrap());
+        snapshot.refresh_media(&player, *clock.lock().unwrap(), None);
         assert!((snapshot.position.as_secs_f64() - 7.5).abs() < 0.1);
         assert_eq!(snapshot.duration, Some(Duration::from_secs(16)));
     }
@@ -634,6 +959,169 @@ mod tests {
         let settings = handle.settings.lock().unwrap();
         assert_eq!(settings.volume, 0.99);
         assert_eq!(settings.pending, Some(first));
+    }
+
+    fn growing_wav() -> (Arc<crate::providers::spool::Spool>, &'static [u8]) {
+        let bytes: &'static [u8] = include_bytes!("../assets/morning.wav");
+        let spool = crate::providers::spool::Spool::new(bytes.len() as u64).unwrap();
+        spool.append(&bytes[..64 * 1024]).unwrap();
+        (spool, bytes)
+    }
+
+    #[test]
+    fn online_stream_plays_while_downloading_and_matches_the_whole_file() {
+        let (spool, bytes) = growing_wav();
+        let position = Arc::new(Mutex::new(Duration::ZERO));
+        let stream = OnlineStream::start(AudioReader::new(spool.clone()), position.clone())
+            .expect("开头字节到达即可开始解码");
+        assert_eq!(stream.total_duration(), Some(Duration::from_secs(16)));
+        let writer = spool.clone();
+        let feeder = std::thread::spawn(move || {
+            for part in bytes[64 * 1024..].chunks(32 * 1024) {
+                std::thread::sleep(Duration::from_millis(1));
+                writer.append(part).unwrap();
+            }
+            writer.finish(Ok(()));
+        });
+        let channels = usize::from(stream.channels().get());
+        // 欠载补的是整帧静音；两边都去掉全零帧后应逐样本一致。
+        let audible = |samples: Vec<f32>| -> Vec<f32> {
+            samples
+                .chunks(channels)
+                .filter(|frame| frame.iter().any(|value| *value != 0.0))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let expected = audible(Decoder::try_from(Cursor::new(bytes)).unwrap().collect());
+        let played = audible(stream.collect());
+        feeder.join().unwrap();
+        assert!(!expected.is_empty());
+        assert!(played == expected, "渐进播放的采样应与整曲解码一致");
+        assert!(*position.lock().unwrap() > Duration::from_secs(15));
+    }
+
+    #[test]
+    fn online_stream_underrun_is_silent_and_does_not_advance_the_clock() {
+        let bytes: &'static [u8] = include_bytes!("../assets/morning.wav");
+        let spool = crate::providers::spool::Spool::new(bytes.len() as u64).unwrap();
+        spool.append(&bytes[..4096]).unwrap();
+        let position = Arc::new(Mutex::new(Duration::ZERO));
+        let mut stream =
+            OnlineStream::start(AudioReader::new(spool.clone()), position.clone()).unwrap();
+        // 先取完已到达的少量数据，之后应得到静音而不是结束或阻塞。
+        let silent = stream
+            .by_ref()
+            .take(200_000)
+            .filter(|value| *value == 0.0)
+            .count();
+        assert!(silent > 100_000);
+        let before = *position.lock().unwrap();
+        assert!(before < Duration::from_millis(100));
+        stream.try_seek(Duration::from_secs(10)).unwrap();
+        assert_eq!(*position.lock().unwrap(), before);
+        spool.append(&bytes[4096..]).unwrap();
+        spool.finish(Ok(()));
+        let audible = stream
+            .by_ref()
+            .take(2_000_000)
+            .any(|value| value.abs() > 0.01);
+        assert!(audible, "数据到达并定位后应继续出声");
+        assert!(*position.lock().unwrap() >= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn rejected_online_seek_preserves_clock_and_reports_failure() {
+        let clock = Mutex::new(Duration::from_secs(2));
+        let shared = super::StreamShared {
+            state: Mutex::new(super::StreamState {
+                generation: 1,
+                seek: Some(Duration::from_secs(9)),
+                seeking: true,
+                ..Default::default()
+            }),
+            changed: Default::default(),
+        };
+        super::decode_stream(rodio::source::Empty::new(), &shared, &clock);
+        let state = shared.state.lock().unwrap();
+        assert!(state.seek_error.is_some());
+        assert!(!state.seeking && !state.finished);
+        assert_eq!(*clock.lock().unwrap(), Duration::from_secs(2));
+    }
+
+    // 左声道恒为正、右声道恒为负的立体声 PCM，用于检查声道是否错位。
+    fn stereo_wav(seconds: u32) -> Vec<u8> {
+        let rate = 8000u32;
+        let data = rate * seconds * 4;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        for _ in 0..rate * seconds {
+            bytes.extend_from_slice(&8000i16.to_le_bytes());
+            bytes.extend_from_slice(&(-8000i16).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn seeking_in_the_middle_of_a_frame_keeps_left_and_right_channels() {
+        let bytes = stereo_wav(4);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let spool = crate::providers::spool::Spool::complete(file, bytes.len() as u64);
+        let mut stream = OnlineStream::start(AudioReader::new(spool), Arc::default()).unwrap();
+        let first = std::iter::from_fn(|| stream.next())
+            .find(|value| *value != 0.0)
+            .unwrap();
+        assert!(first > 0.0, "首个有声采样应为左声道");
+        assert_eq!(stream.phase, 1);
+        stream.try_seek(Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.next(), Some(0.0), "先补齐被打断的一帧");
+        let frame: Vec<f32> = std::iter::from_fn(|| stream.next())
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .find(|frame| frame.iter().any(|value| *value != 0.0))
+            .unwrap()
+            .to_vec();
+        assert!(frame[0] > 0.0 && frame[1] < 0.0, "定位后左右声道不应互换");
+    }
+
+    #[test]
+    fn interrupted_download_preserves_media_position_and_reports_retry_instead_of_eof() {
+        let (spool, _) = growing_wav();
+        let position = Arc::new(Mutex::new(Duration::ZERO));
+        let stream =
+            OnlineStream::start(AudioReader::new(spool.clone()), position.clone()).unwrap();
+        let mut snapshot = Snapshot {
+            duration: stream.total_duration(),
+            ..Snapshot::default()
+        };
+        let (player, mut output) = Player::new();
+        player.append(stream);
+        spool.finish(Err(std::io::ErrorKind::Interrupted.into()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !player.empty() && std::time::Instant::now() < deadline {
+            output.by_ref().take(1024).for_each(drop);
+            std::thread::yield_now();
+        }
+        assert!(player.empty(), "下载中断后音源应结束而不是无限静音");
+        let position = *position.lock().unwrap();
+        assert!(position > Duration::ZERO && position < snapshot.duration.unwrap());
+        snapshot.refresh_media(&player, position, Some(&spool));
+        assert_eq!(snapshot.position, position);
+        assert!(snapshot.load_failed);
+        assert!(!snapshot.playing && !snapshot.ended);
+        assert_eq!(snapshot.error.as_deref(), Some("音频下载中断，请重试"));
     }
 
     #[test]

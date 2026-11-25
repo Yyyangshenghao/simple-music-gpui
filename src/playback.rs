@@ -4,7 +4,7 @@ use crate::{
     library::{OnlineSource, Track},
     library_state::LibraryState,
     persistence::Persistence,
-    providers::Providers,
+    providers::{Providers, qishui::QishuiAccount},
     storage::{Archive, Startup},
 };
 use gpui_kit::{App, AppContext, Context, Entity, Global, Task};
@@ -59,6 +59,9 @@ impl AppServices {
 
     pub fn install_storage(startup: Startup, cx: &mut App) {
         let services = Self::ensure(cx);
+        cx.set_global(startup.archive.scene_order.clone());
+        cx.set_global(startup.archive.interface_style);
+        cx.set_global(startup.archive.lyrics_size);
         services.library.update(cx, |library, cx| {
             library.restore(startup.archive.library.clone(), cx);
             library.restore_recent(startup.archive.recent.clone(), cx);
@@ -145,7 +148,23 @@ impl PlaybackState {
     }
 }
 
+const RADIO_LOOKAHEAD: usize = 3;
+const RADIO_HISTORY: usize = 30;
+const MAX_RADIO_BATCH: usize = 100;
+
+struct QishuiRadio {
+    mode: String,
+    epoch: u64,
+    // 即使随后重新选择同一模式，前一次请求也不能修改新队列。
+    start_session: u64,
+    attempted_session: Option<u64>,
+    retry_after: Option<std::time::Instant>,
+    task: Option<Task<()>>,
+}
+
 pub struct PlaybackCore {
+    qishui: Arc<QishuiAccount>,
+    radio: Option<QishuiRadio>,
     audio: AudioHandle,
     state: PlaybackState,
     poll_task: Option<Task<()>>,
@@ -154,6 +173,7 @@ pub struct PlaybackCore {
 impl PlaybackCore {
     fn new(providers: Providers) -> Self {
         Self {
+            qishui: providers.qishui.clone(),
             audio: AudioHandle::new(providers, 0.35),
             state: PlaybackState {
                 queue: Arc::new(Vec::new()),
@@ -167,6 +187,7 @@ impl PlaybackCore {
                 shuffle_order: Arc::new(Vec::new()),
                 restored: false,
             },
+            radio: None,
             poll_task: None,
         }
     }
@@ -176,6 +197,7 @@ impl PlaybackCore {
     }
 
     fn restore(&mut self, archive: &Archive, cx: &mut Context<Self>) {
+        self.radio = None;
         self.state.queue = archive.queue.clone();
         self.state.current = archive.current;
         self.state.volume = archive.volume;
@@ -208,10 +230,180 @@ impl PlaybackCore {
         }
         let input = queue.get(index).ok_or("播放位置已失效")?.input.clone();
         let session = self.audio.load(input)?;
+        self.radio = None;
         self.state.queue = Arc::new(queue);
         self.reset_order(Some(index));
         self.started(index, session, cx);
         Ok(())
+    }
+
+    pub(crate) fn play_qishui_mode(
+        &mut self,
+        mode: String,
+        tracks: Vec<Track>,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.qishui.mode_epoch() != epoch {
+            return Err("汽水账号已变化，请重新选择听歌模式".into());
+        }
+        if tracks.len() > MAX_RADIO_BATCH {
+            return Err("汽水音乐返回的推荐歌曲过多".into());
+        }
+        self.play_list(tracks, 0, cx)?;
+        self.radio = Some(QishuiRadio {
+            mode,
+            epoch,
+            start_session: self.state.session,
+            attempted_session: None,
+            retry_after: None,
+            task: None,
+        });
+        self.refill_radio(cx);
+        Ok(())
+    }
+
+    pub(crate) fn qishui_mode(&self) -> Option<&str> {
+        self.radio
+            .as_ref()
+            .filter(|radio| radio.epoch == self.qishui.mode_epoch())
+            .map(|radio| radio.mode.as_str())
+    }
+
+    /// 返回当前曲目在实际播放顺序中的位置。单曲循环不需要预取。
+    fn radio_cursor(&self) -> Option<usize> {
+        let current = self.state.current?;
+        match self.state.mode {
+            PlaybackMode::Shuffle => self
+                .state
+                .shuffle_order
+                .iter()
+                .position(|index| *index == current),
+            PlaybackMode::RepeatOne => None,
+            _ => Some(current),
+        }
+    }
+
+    fn refill_radio(&mut self, cx: &mut Context<Self>) {
+        let Some(radio) = &self.radio else { return };
+        if radio.epoch != self.qishui.mode_epoch() {
+            self.radio = None;
+            return;
+        }
+        if radio.task.is_some()
+            || radio.attempted_session == Some(self.state.session)
+            || radio
+                .retry_after
+                .is_some_and(|time| time > std::time::Instant::now())
+            || !self.radio_cursor().is_some_and(|cursor| {
+                self.state.queue.len().saturating_sub(cursor + 1) <= RADIO_LOOKAHEAD
+            })
+        {
+            return;
+        }
+        let account = self.qishui.clone();
+        let (mode, epoch, start) = (radio.mode.clone(), radio.epoch, radio.start_session);
+        let request = crate::io_pool::run(move || account.mode_tracks(epoch, &mode, false));
+        let radio = self.radio.as_mut().unwrap();
+        radio.retry_after = None;
+        radio.attempted_session = Some(self.state.session);
+        radio.task = Some(cx.spawn(async move |core, cx| {
+            let response = request.await;
+            core.update(cx, |core, cx| core.receive_radio(start, response, cx))
+                .ok();
+        }));
+    }
+
+    fn receive_radio(
+        &mut self,
+        start: u64,
+        response: Result<Vec<Track>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(radio) = self
+            .radio
+            .as_mut()
+            .filter(|radio| radio.start_session == start)
+        else {
+            return;
+        };
+        if radio.epoch != self.qishui.mode_epoch() {
+            self.radio = None;
+            cx.notify();
+            return;
+        }
+        radio.task = None;
+        let Some(cursor) = self.radio_cursor() else {
+            return;
+        };
+        if self.state.queue.len().saturating_sub(cursor + 1) > RADIO_LOOKAHEAD {
+            return;
+        }
+        // 优先当前历史之外的推荐；游客曲库较小时允许重新推荐已经播完的歌。
+        let order = if self.state.mode == PlaybackMode::Shuffle {
+            self.state.shuffle_order.to_vec()
+        } else {
+            (0..self.state.queue.len()).collect()
+        };
+        let discard = cursor.saturating_sub(RADIO_HISTORY);
+        let mut additions = Vec::new();
+        let mut repeats = Vec::new();
+        for track in response
+            .unwrap_or_default()
+            .into_iter()
+            .take(MAX_RADIO_BATCH)
+        {
+            if order[cursor..]
+                .iter()
+                .any(|index| self.state.queue[*index].same_song(&track))
+            {
+                continue;
+            }
+            let target = if order[discard..cursor]
+                .iter()
+                .any(|index| self.state.queue[*index].same_song(&track))
+            {
+                &mut repeats
+            } else {
+                &mut additions
+            };
+            if !target.iter().any(|old: &Track| old.same_song(&track)) {
+                target.push(track);
+            }
+        }
+        if additions.is_empty() {
+            additions = repeats;
+        }
+        if additions.is_empty() {
+            self.radio.as_mut().unwrap().retry_after =
+                Some(std::time::Instant::now() + Duration::from_secs(30));
+            return;
+        }
+        if let Some(services) = cx.try_global::<AppServices>() {
+            crate::library::sync_liked(services.library.read(cx).tracks(), &mut additions);
+        }
+        // 同步裁剪实体队列和随机索引。保留窗口看到的曲序与当前项，补歌不会重载音频。
+        if discard > 0 {
+            let mut removed = order[..discard].to_vec();
+            removed.sort_unstable();
+            let remap = |index: usize| index - removed.partition_point(|&old| old < index);
+            let queue = Arc::make_mut(&mut self.state.queue);
+            let mut indices = 0..queue.len();
+            queue.retain(|_| removed.binary_search(&indices.next().unwrap()).is_err());
+            self.state.current = Some(remap(order[cursor]));
+            self.state.shuffle_order =
+                Arc::new(order[discard..].iter().copied().map(remap).collect());
+        }
+        self.ensure_order();
+        let queue = Arc::make_mut(&mut self.state.queue);
+        let first = queue.len();
+        queue.extend(additions);
+        Arc::make_mut(&mut self.state.shuffle_order).extend(first..queue.len());
+        // 在尾曲正常结束后才收到下一批时，唤醒既有 EOF 走序；暂停与 Stop 仍保持原状。
+        if self.state.snapshot.ended {
+            self.watch(cx);
+        }
+        cx.notify();
     }
 
     pub fn enqueue(
@@ -226,6 +418,7 @@ impl PlaybackCore {
         if tracks.len() > crate::storage::MAX_TRACKS.saturating_sub(self.state.queue.len()) {
             return Err("队列最多支持 20000 首，请先移除部分歌曲".into());
         }
+        self.radio = None;
         let empty = self.state.queue.is_empty();
         let position = if next {
             self.state
@@ -311,10 +504,12 @@ impl PlaybackCore {
                 index - 1
             };
             let session = self.audio.load(self.state.queue[next].input.clone())?;
+            self.radio = None;
             self.remove_order_index(index);
             Arc::make_mut(&mut self.state.queue).remove(index);
             self.started(if next > index { next - 1 } else { next }, session, cx);
         } else {
+            self.radio = None;
             self.remove_order_index(index);
             Arc::make_mut(&mut self.state.queue).remove(index);
             if let Some(current) = self.state.current.as_mut()
@@ -342,6 +537,7 @@ impl PlaybackCore {
         if from == to {
             return Ok(());
         }
+        self.radio = None;
         self.ensure_order();
         for index in Arc::make_mut(&mut self.state.shuffle_order) {
             *index = moved_index(*index, from, to);
@@ -372,6 +568,7 @@ impl PlaybackCore {
     ) -> Result<(), String> {
         self.require_queue(expected, queue)?;
         let revision = self.audio.stop()?;
+        self.radio = None;
         self.state.queue = Arc::new(Vec::new());
         self.state.shuffle_order = Arc::new(Vec::new());
         self.state.current = None;
@@ -406,6 +603,7 @@ impl PlaybackCore {
             ..Snapshot::default()
         };
         self.watch(cx);
+        self.refill_radio(cx);
         cx.notify();
     }
 
@@ -442,6 +640,7 @@ impl PlaybackCore {
     pub fn stop(&mut self, expected: u64, cx: &mut Context<Self>) -> Result<(), String> {
         self.require_session(expected)?;
         let revision = self.audio.stop()?;
+        self.radio = None;
         let duration = self.state.current_track().and_then(|track| track.duration);
         self.state.session = revision;
         self.state.snapshot = Snapshot {
@@ -560,6 +759,7 @@ impl PlaybackCore {
             if mode == PlaybackMode::Shuffle {
                 self.reset_order(self.state.current);
             }
+            self.refill_radio(cx);
             cx.notify();
         }
     }
@@ -669,6 +869,17 @@ impl PlaybackCore {
         if snapshot.session == self.state.session {
             let changed = snapshot != self.state.snapshot;
             self.state.snapshot = snapshot;
+            // 沿用播放时已有的状态轮询，网络恢复后也能在同一首内再试。暂停或结束后不额外唤醒。
+            if self.state.snapshot.playing
+                && let Some(radio) = &mut self.radio
+                && radio
+                    .retry_after
+                    .is_some_and(|time| std::time::Instant::now() >= time)
+            {
+                radio.retry_after = None;
+                radio.attempted_session = None;
+                self.refill_radio(cx);
+            }
             if self.state.snapshot.ended
                 && let Some(index) = self
                     .state
@@ -694,7 +905,7 @@ impl PlaybackCore {
                 cx.notify();
             }
         }
-        self.state.snapshot.playing
+        self.state.snapshot.playing || self.state.snapshot.seeking
     }
 }
 
@@ -732,6 +943,8 @@ impl PlaybackCore {
                 shuffle_order: Arc::new(Vec::new()),
                 restored: false,
             },
+            qishui: Default::default(),
+            radio: None,
             poll_task: None,
         }
     }
@@ -777,6 +990,8 @@ mod tests {
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
                 },
+                qishui: Default::default(),
+                radio: None,
                 poll_task: None,
             });
             core.update(cx, |core, cx| core.toggle(1, cx)).unwrap();
@@ -810,6 +1025,8 @@ mod tests {
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
                 },
+                qishui: Default::default(),
+                radio: None,
                 poll_task: None,
             });
             core.update(cx, |core, cx| core.toggle(1, cx)).unwrap();
@@ -847,6 +1064,8 @@ mod tests {
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
                 },
+                qishui: Default::default(),
+                radio: None,
                 poll_task: None,
             });
             assert!(core.update(cx, |core, cx| core.refresh(cx)));
@@ -886,6 +1105,8 @@ mod tests {
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
                 },
+                qishui: Default::default(),
+                radio: None,
                 poll_task: None,
             });
             assert!(!core.update(cx, |core, cx| core.refresh(cx)));
@@ -924,6 +1145,8 @@ mod tests {
                         shuffle_order: Arc::new(Vec::new()),
                         restored: false,
                     },
+                    qishui: Default::default(),
+                    radio: None,
                     poll_task: None,
                 });
                 core.update(cx, |core, cx| core.set_mode(mode, cx));
@@ -971,6 +1194,8 @@ mod tests {
                             shuffle_order: Arc::new(Vec::new()),
                             restored: false,
                         },
+                        qishui: Default::default(),
+                        radio: None,
                         poll_task: None,
                     });
                     let should_restart = count == 1 && !failed;
@@ -1011,6 +1236,8 @@ mod tests {
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
                 },
+                qishui: Default::default(),
+                radio: None,
                 poll_task: None,
             });
             core.update(cx, |core, cx| core.skip(1, true, cx)).unwrap();
@@ -1054,6 +1281,8 @@ mod tests {
                     shuffle_order: Arc::new(Vec::new()),
                     restored: false,
                 },
+                qishui: Default::default(),
+                radio: None,
                 poll_task: None,
             });
             core.update(cx, |core, cx| core.restore(&archive, cx));
@@ -1098,8 +1327,132 @@ mod tests {
                 shuffle_order: Arc::new(Vec::new()),
                 restored: false,
             },
+            qishui: Default::default(),
+            radio: None,
             poll_task: None,
         }
+    }
+
+    fn radio_track(id: usize) -> crate::library::Track {
+        let mut track = demo_tracks().remove(0);
+        track.input = crate::library::AudioInput::Qishui(
+            crate::domain::QishuiTrackId::parse(&id.to_string()).unwrap(),
+        );
+        track.title = id.to_string();
+        track
+    }
+
+    #[gpui_kit::test]
+    fn radio_refills_without_a_window_and_preserves_current_shuffle_position(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (audio, loads) = crate::audio::recording_load_positions(Snapshot::default());
+            let core = cx.new(|_| queue_core(audio, Vec::new(), None));
+            core.update(cx, |core, cx| {
+                let epoch = core.qishui.mode_epoch();
+                core.play_qishui_mode(
+                    "fresh".into(),
+                    (1..=40).map(radio_track).collect(),
+                    epoch,
+                    cx,
+                )
+                .unwrap();
+                let start = core.state.session;
+                assert!(core.radio.as_ref().unwrap().task.is_none());
+                core.state.mode = PlaybackMode::Shuffle;
+                core.state.shuffle_order = Arc::new((0..40).rev().collect());
+                core.play_index(1, cx).unwrap();
+                let current_session = core.state.session;
+                assert!(core.radio.as_ref().unwrap().task.is_some());
+                core.receive_radio(
+                    start,
+                    Ok([2, 1, 41, 41, 42].into_iter().map(radio_track).collect()),
+                    cx,
+                );
+                assert_eq!(core.state.session, current_session);
+                assert_eq!(core.state.current_track().unwrap().title, "2");
+                let titles: Vec<_> = core
+                    .state
+                    .shuffle_order
+                    .iter()
+                    .map(|&i| core.state.queue[i].title.clone())
+                    .collect();
+                let mut expected: Vec<_> = (1..=32).rev().map(|n| n.to_string()).collect();
+                expected.extend(["41".into(), "42".into()]);
+                assert_eq!(titles, expected);
+                assert_eq!(loads().len(), 2, "补歌不重新载入当前曲目");
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn radio_batch_after_tail_eof_resumes_the_next_song_once(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let (audio, loads) = crate::audio::recording_load_positions(Snapshot {
+                session: 1,
+                revision: 1,
+                ended: true,
+                ..Snapshot::default()
+            });
+            let core = cx.new(|_| queue_core(audio, vec![radio_track(1)], Some(0)));
+            core.update(cx, |core, cx| {
+                core.radio = Some(super::QishuiRadio {
+                    mode: "default".into(),
+                    epoch: core.qishui.mode_epoch(),
+                    start_session: 1,
+                    attempted_session: Some(1),
+                    retry_after: None,
+                    task: None,
+                });
+                assert!(!core.refresh(cx));
+                core.receive_radio(1, Ok(vec![radio_track(2)]), cx);
+                assert!(core.poll_task.is_some());
+                assert!(core.refresh(cx));
+                assert_eq!(core.state.current_track().unwrap().title, "2");
+                assert_eq!(loads().len(), 1);
+                assert!(core.refresh(cx));
+                assert!(loads().is_empty());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn radio_edits_account_changes_and_failed_refills_leave_playback_intact(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (audio, _loads) = crate::audio::recording_load_positions(Snapshot::default());
+            let core = cx.new(|_| queue_core(audio, Vec::new(), None));
+            core.update(cx, |core, cx| {
+                let epoch = core.qishui.mode_epoch();
+                core.play_qishui_mode("fresh".into(), vec![radio_track(1)], epoch, cx)
+                    .unwrap();
+                let start = core.state.session;
+                core.receive_radio(start, Err("超时".into()), cx);
+                core.refill_radio(cx);
+                assert!(core.radio.as_ref().unwrap().task.is_none());
+                assert_eq!(core.state.current_track().unwrap().title, "1");
+                core.play_qishui_mode("fresh".into(), vec![radio_track(2)], epoch, cx)
+                    .unwrap();
+                let second = core.state.session;
+                core.receive_radio(start, Ok(vec![radio_track(3)]), cx);
+                assert_eq!(core.state.queue.len(), 1);
+                assert!(core.radio.as_ref().unwrap().task.is_some());
+                core.enqueue(vec![radio_track(4)], false, cx).unwrap();
+                core.receive_radio(second, Ok(vec![radio_track(3)]), cx);
+                assert!(core.qishui_mode().is_none());
+                assert_eq!(core.state.queue.len(), 2);
+                core.play_qishui_mode("familiar".into(), vec![radio_track(5)], epoch, cx)
+                    .unwrap();
+                let third = core.state.session;
+                core.qishui.clear();
+                assert!(core.qishui_mode().is_none());
+                core.receive_radio(third, Ok(vec![radio_track(6)]), cx);
+                assert_eq!(core.state.queue.len(), 1);
+                assert!(core.radio.is_none());
+            });
+        });
     }
 
     #[gpui_kit::test]

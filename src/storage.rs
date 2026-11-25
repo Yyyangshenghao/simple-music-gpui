@@ -1,8 +1,9 @@
 //! 独立的 v1 会话存档。只保存曲目身份/元数据，不保存账号或临时媒体地址。
 use crate::{
     domain::{NeteaseSongId, OnlineTrack, QqMediaMid, QqSongId, QqSongMid},
-    library::{AudioInput, DemoTrackId, Track, demo_tracks, normalize_cover_url},
+    library::{AudioInput, DemoTrackId, Track, demo_tracks},
     playback::PlaybackMode,
+    ui::{InterfaceStyle, LyricsSize},
 };
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +21,10 @@ pub(crate) const MAX_TRACKS: usize = 20_000;
 
 #[derive(Clone)]
 pub struct Archive {
+    pub scene_order: crate::qishui_modes::SceneOrder,
+    pub interface_style: InterfaceStyle,
+    /// 歌词字号；旧存档缺少该字段时为标准档。
+    pub lyrics_size: LyricsSize,
     pub library: Arc<Vec<Track>>,
     pub queue: Arc<Vec<Track>>,
     pub current: Option<usize>,
@@ -37,6 +42,9 @@ pub struct Archive {
 impl Default for Archive {
     fn default() -> Self {
         Self {
+            scene_order: Default::default(),
+            interface_style: InterfaceStyle::default(),
+            lyrics_size: LyricsSize::default(),
             library: Arc::new(demo_tracks()),
             queue: Arc::new(Vec::new()),
             current: None,
@@ -49,6 +57,20 @@ impl Default for Archive {
             searches: Arc::new(Vec::new()),
         }
     }
+}
+
+fn scene_ids(value: &Value) -> Arc<Vec<u16>> {
+    let mut seen = std::collections::HashSet::new();
+    Arc::new(
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter(|id| (1..=9999).contains(id) && seen.insert(*id))
+            .map(|id| id as u16)
+            .collect(),
+    )
 }
 
 pub struct Startup {
@@ -387,6 +409,18 @@ fn decode(bytes: &[u8]) -> Result<Archive, DecodeError> {
         };
         let position = Duration::from_millis(playback["position_ms"].as_u64()?);
         Some(Archive {
+            scene_order: crate::qishui_modes::SceneOrder {
+                order: scene_ids(&value["scene_order"]),
+                pinned: scene_ids(&value["scene_pins"]),
+            },
+            interface_style: value["interface_style"]
+                .as_str()
+                .and_then(InterfaceStyle::from_key)
+                .unwrap_or_default(),
+            lyrics_size: value["lyrics_size"]
+                .as_str()
+                .and_then(LyricsSize::from_key)
+                .unwrap_or_default(),
             library,
             queue,
             current,
@@ -446,6 +480,9 @@ fn decode_track(value: &Value) -> Option<Track> {
             }
             AudioInput::File(path)
         }
+        "qishui" => AudioInput::Qishui(crate::domain::QishuiTrackId::parse(
+            source["track_id"].as_str()?,
+        )?),
         "netease" => AudioInput::Online(OnlineTrack::Netease {
             song_id: NeteaseSongId::parse(source["song_id"].as_str()?)?,
         }),
@@ -480,12 +517,7 @@ fn decode_track(value: &Value) -> Option<Track> {
     Some(Track {
         title,
         artist,
-        cover_url: match &input {
-            AudioInput::Online(online) => value["cover_url"]
-                .as_str()
-                .and_then(|raw| normalize_cover_url(raw, online.source())),
-            _ => None,
-        },
+        cover_url: value["cover_url"].as_str().and_then(|raw| input.cover(raw)),
         input,
         duration,
         color,
@@ -504,6 +536,7 @@ fn encode(archive: &Archive) -> Result<Vec<u8>, String> {
             AudioInput::File(path) => {
                 json!({"kind": "file", "path": path.to_str().ok_or("非 UTF-8 路径暂不能保存")?})
             }
+            AudioInput::Qishui(id) => json!({"kind": "qishui", "track_id": id.as_str()}),
             AudioInput::Online(OnlineTrack::Netease { song_id }) => {
                 json!({"kind": "netease", "song_id": song_id.as_str()})
             }
@@ -515,7 +548,7 @@ fn encode(archive: &Archive) -> Result<Vec<u8>, String> {
                 "song_id": song_id.as_ref().map(QqSongId::as_str), "media_mid": media_mid.as_ref().map(QqMediaMid::as_str)}),
         };
         let value = json!({"title": track.title, "artist": track.artist, "input": input,
-            "cover_url": track.online_source().and_then(|source| track.cover_url.as_deref().and_then(|raw| normalize_cover_url(raw, source))),
+            "cover_url": track.cover_url.as_deref().and_then(|raw| track.input.cover(raw)),
             // 不足 1 毫秒的时长按未知保存，避免写出解码会拒绝的 0。
             "duration_ms": track.duration.map(|value| u64::try_from(value.as_millis())).transpose().map_err(|_| "曲目时长超出存档范围")?.filter(|millis| *millis > 0),
             "color": track.color, "liked": track.liked});
@@ -525,6 +558,10 @@ fn encode(archive: &Archive) -> Result<Vec<u8>, String> {
         Ok(value)
     };
     let value = json!({"format": FORMAT, "version": VERSION,
+        "scene_order": &*archive.scene_order.order,
+        "scene_pins": &*archive.scene_order.pinned,
+        "interface_style": archive.interface_style.key(),
+        "lyrics_size": archive.lyrics_size.key(),
         "library": archive.library.iter().map(track).collect::<Result<Vec<_>, _>>()?,
         // 最近播放只是附属记录：存不下的条目直接跳过，不让它拖住整份存档。
         "recent": archive.recent.iter().filter_map(|item| track(item).ok()).collect::<Vec<_>>(),
@@ -581,6 +618,9 @@ mod tests {
             liked: false,
         });
         Archive {
+            scene_order: Default::default(),
+            interface_style: InterfaceStyle::Classic,
+            lyrics_size: LyricsSize::Large,
             queue: Arc::new(vec![
                 library[4].clone(),
                 library[5].clone(),
@@ -597,6 +637,80 @@ mod tests {
             recent: Arc::new(Vec::new()),
             searches: Arc::new(vec!["周杰伦".into(), "晴天".into()]),
         }
+    }
+
+    #[test]
+    fn qishui_queue_restores_its_own_id_and_public_cover_only() {
+        let mut archive = fixture();
+        let mut track = archive.queue[0].clone();
+        track.input =
+            AudioInput::Qishui(crate::domain::QishuiTrackId::parse("7676337516358617115").unwrap());
+        track.cover_url = Some("https://p3-luna.douyinpic.com/img/cover.jpg?temporary=1".into());
+        archive.queue = Arc::new(vec![track.clone(), track.clone()]);
+        archive.current = Some(1);
+        archive.shuffle_order = Arc::new(vec![0, 1]);
+        let bytes = encode(&archive).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("temporary"));
+        let restored = decode(&bytes).unwrap();
+        assert_eq!(restored.queue.len(), 2);
+        assert!(track.same_song(&restored.queue[1]));
+        assert_eq!(restored.queue[0].source_label(), "汽水音乐");
+        assert_eq!(
+            restored.queue[0].cover_url.as_deref(),
+            Some("https://p3-luna.douyinpic.com/img/cover.jpg")
+        );
+    }
+
+    #[test]
+    fn interface_style_roundtrips_and_legacy_or_unknown_values_use_classic() {
+        let mut archive = fixture();
+        archive.interface_style = InterfaceStyle::LiquidGlass;
+        let bytes = encode(&archive).unwrap();
+        assert_eq!(
+            decode(&bytes).unwrap().interface_style,
+            archive.interface_style
+        );
+
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value.as_object_mut().unwrap().remove("interface_style");
+        let legacy = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(legacy.interface_style, InterfaceStyle::Classic);
+        value["interface_style"] = json!("future_style");
+        let unknown = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(unknown.interface_style, InterfaceStyle::Classic);
+        assert_eq!(unknown.current, archive.current);
+    }
+
+    #[test]
+    fn scene_order_roundtrips_and_old_archives_use_catalog_order() {
+        let mut archive = fixture();
+        archive.scene_order.order = Arc::new(vec![32, 25]);
+        archive.scene_order.pinned = Arc::new(vec![25]);
+        let bytes = encode(&archive).unwrap();
+        assert!(decode(&bytes).unwrap().scene_order == archive.scene_order);
+        let mut legacy: Value = serde_json::from_slice(&bytes).unwrap();
+        legacy.as_object_mut().unwrap().remove("scene_order");
+        legacy.as_object_mut().unwrap().remove("scene_pins");
+        assert!(
+            decode(&serde_json::to_vec(&legacy).unwrap())
+                .unwrap()
+                .scene_order
+                == Default::default()
+        );
+    }
+
+    #[test]
+    fn lyrics_size_roundtrips_and_legacy_or_unknown_values_use_standard() {
+        let archive = fixture();
+        let bytes = encode(&archive).unwrap();
+        assert_eq!(decode(&bytes).unwrap().lyrics_size, LyricsSize::Large);
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value.as_object_mut().unwrap().remove("lyrics_size");
+        let legacy = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(legacy.lyrics_size, LyricsSize::Standard);
+        value["lyrics_size"] = json!("enormous");
+        let unknown = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(unknown.lyrics_size, LyricsSize::Standard);
     }
 
     #[test]

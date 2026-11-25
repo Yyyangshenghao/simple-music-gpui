@@ -3,6 +3,7 @@ use crate::{
     library_state::LibraryState,
     playback::{AppServices, PlaybackCore},
     storage::{Archive, DiskStore, Startup},
+    ui::{InterfaceStyle, LyricsSize},
 };
 use gpui_kit::{App, Context, Entity, Subscription, Task};
 use std::{sync::Arc, time::Duration};
@@ -32,6 +33,9 @@ impl Persistence {
         let subscriptions = vec![
             cx.observe(&playback, |this, _, cx| this.changed(cx)),
             cx.observe(&library, |this, _, cx| this.changed(cx)),
+            cx.observe_global::<InterfaceStyle>(|this, cx| this.changed(cx)),
+            cx.observe_global::<crate::qishui_modes::SceneOrder>(|this, cx| this.changed(cx)),
+            cx.observe_global::<LyricsSize>(|this, cx| this.changed(cx)),
             cx.on_app_quit(|this, cx| {
                 let archive = this.capture(cx);
                 // 应用内退出刚提交过同一检查点时不再写第二次，避免备份轮换成与主存档相同的内容。
@@ -55,6 +59,9 @@ impl Persistence {
             }),
         ];
         let observed = Archive {
+            scene_order: crate::qishui_modes::SceneOrder::current(cx),
+            interface_style: InterfaceStyle::current(cx),
+            lyrics_size: LyricsSize::current(cx),
             library: library.read(cx).tracks().clone(),
             queue: playback.read(cx).state().queue.clone(),
             current: playback.read(cx).state().current,
@@ -87,6 +94,9 @@ impl Persistence {
     fn capture(&self, cx: &App) -> Archive {
         let state = self.playback.read(cx).state();
         Archive {
+            scene_order: crate::qishui_modes::SceneOrder::current(cx),
+            interface_style: InterfaceStyle::current(cx),
+            lyrics_size: LyricsSize::current(cx),
             library: self.library.read(cx).tracks().clone(),
             queue: state.queue.clone(),
             current: state.current,
@@ -222,7 +232,10 @@ impl Persistence {
 }
 
 fn same_checkpoint(a: &Archive, b: &Archive) -> bool {
-    Arc::ptr_eq(&a.library, &b.library)
+    a.scene_order == b.scene_order
+        && a.interface_style == b.interface_style
+        && a.lyrics_size == b.lyrics_size
+        && Arc::ptr_eq(&a.library, &b.library)
         && Arc::ptr_eq(&a.recent, &b.recent)
         && Arc::ptr_eq(&a.searches, &b.searches)
         && Arc::ptr_eq(&a.queue, &b.queue)
