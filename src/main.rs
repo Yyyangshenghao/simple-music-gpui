@@ -652,8 +652,8 @@ struct MusicDemo {
     search: Entity<InputState>,
     progress: Entity<SliderState>,
     volume: Entity<SliderState>,
-    dragging: bool,
     drag_session: Option<u64>,
+    progress_seek: Option<ProgressSeek>,
     importing: bool,
     import_cancel: Option<Arc<AtomicBool>>,
     message: Option<String>,
@@ -661,6 +661,12 @@ struct MusicDemo {
     perf: Option<Rc<RefCell<perf::Monitor>>>,
     perf_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct ProgressSeek {
+    session: u64,
+    revision: u64,
+    position: Duration,
 }
 
 impl Drop for MusicDemo {
@@ -791,11 +797,10 @@ impl MusicDemo {
                 window,
                 |this, _, event: &SliderEvent, window, cx| match event {
                     SliderEvent::Change(_) => {
-                        this.dragging = true;
                         this.drag_session.get_or_insert(this.playback_state.session);
+                        cx.notify();
                     }
                     SliderEvent::Release(value) => {
-                        this.dragging = false;
                         let expected = this.drag_session.take();
                         if expected != Some(this.playback_state.session)
                             || this.playback_state.snapshot.session != this.playback_state.session
@@ -803,18 +808,28 @@ impl MusicDemo {
                             this.receive_playback(window, cx);
                             return;
                         }
-                        if let Some(position) = this
+                        let Some(position) = this
                             .playback_state
                             .snapshot
                             .duration
                             .and_then(|duration| position_at_percent(duration, value.end()))
-                        {
-                            let expected = this.playback_state.session;
-                            let result = this
-                                .playback
-                                .update(cx, |core, cx| core.seek(expected, position, cx));
-                            this.acknowledge(result, window, cx);
+                        else {
+                            this.receive_playback(window, cx);
+                            return;
+                        };
+                        let session = this.playback_state.session;
+                        let result = this
+                            .playback
+                            .update(cx, |core, cx| core.seek(session, position, cx));
+                        if result.is_ok() {
+                            let state = this.playback.read(cx).state();
+                            this.progress_seek = (!state.restored).then_some(ProgressSeek {
+                                session,
+                                revision: state.pending,
+                                position,
+                            });
                         }
+                        this.acknowledge(result, window, cx);
                     }
                 },
             ),
@@ -948,8 +963,8 @@ impl MusicDemo {
             search,
             progress,
             volume,
-            dragging: false,
             drag_session: None,
+            progress_seek: None,
             importing: false,
             import_cancel: None,
             message: None,
@@ -1023,6 +1038,15 @@ impl MusicDemo {
             self.cancel_queue_drag(window, cx);
             self.queue_landing = None;
         }
+        if self.progress_seek.as_ref().is_some_and(|seek| {
+            // 在线解码器接到指令后仍可能在等数据，此时回执里的位置还是旧的。
+            seek.session != state.session
+                || (state.snapshot.session == seek.session
+                    && state.snapshot.revision >= seek.revision
+                    && !state.snapshot.seeking)
+        }) {
+            self.progress_seek = None;
+        }
         self.playback_state = state;
         if changed_song || changed_queue || changed_current {
             self.track_list.current_row = self.find_current_row(0);
@@ -1036,25 +1060,17 @@ impl MusicDemo {
             return;
         }
         self.playback_needs_sync = false;
-        if !self.dragging
-            || self
-                .drag_session
-                .is_some_and(|session| session != self.playback_state.session)
-        {
-            let value = if self.playback_state.loading() {
-                0.0
-            } else {
-                self.playback_state
-                    .snapshot
-                    .duration
-                    .filter(|duration| !duration.is_zero())
-                    .map_or(0.0, |duration| {
-                        (self.playback_state.snapshot.position.as_secs_f64()
-                            / duration.as_secs_f64()
-                            * 100.0)
-                            .clamp(0.0, 100.0) as f32
-                    })
-            };
+        if self.drag_session != Some(self.playback_state.session) {
+            let position = self.playback_position(cx);
+            let value = self
+                .playback_state
+                .snapshot
+                .duration
+                .filter(|duration| !duration.is_zero())
+                .map_or(0.0, |duration| {
+                    (position.as_secs_f64() / duration.as_secs_f64() * 100.0).clamp(0.0, 100.0)
+                        as f32
+                });
             self.progress
                 .update(cx, |slider, cx| slider.set_value(value, window, cx));
         }
@@ -1066,6 +1082,25 @@ impl MusicDemo {
         self.request_lyrics(window, cx);
         self.sync_lyrics();
         cx.notify();
+    }
+
+    fn playback_position(&self, cx: &App) -> Duration {
+        let state = &self.playback_state;
+        if state.loading() {
+            return Duration::ZERO;
+        }
+        if self.drag_session == Some(state.session) {
+            return state
+                .snapshot
+                .duration
+                .and_then(|duration| {
+                    position_at_percent(duration, self.progress.read(cx).value().end())
+                })
+                .unwrap_or(state.snapshot.position);
+        }
+        self.progress_seek
+            .as_ref()
+            .map_or(state.snapshot.position, |seek| seek.position)
     }
 
     fn selected_source(&self) -> Option<OnlineSource> {

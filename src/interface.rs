@@ -5097,23 +5097,6 @@ impl MusicDemo {
         self.with_shortcuts(root, cx).into_any_element()
     }
 
-    fn playback_position(&self, cx: &App) -> Duration {
-        if self.playback_state.loading() {
-            return Duration::ZERO;
-        }
-        if self.dragging && self.drag_session == Some(self.playback_state.session) {
-            return self
-                .playback_state
-                .snapshot
-                .duration
-                .and_then(|duration| {
-                    position_at_percent(duration, self.progress.read(cx).value().end())
-                })
-                .unwrap_or(self.playback_state.snapshot.position);
-        }
-        self.playback_state.snapshot.position
-    }
-
     // 左右对称，主播放按钮对齐进度条中线。
     fn transport_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
@@ -5208,7 +5191,7 @@ impl MusicDemo {
     fn progress_line(&self, p: &ui::Palette, cx: &mut Context<Self>) -> AnyElement {
         let p = *p;
         let loading = self.playback_state.loading();
-        let scrubbing = self.dragging && self.drag_session == Some(self.playback_state.session);
+        let scrubbing = self.drag_session == Some(self.playback_state.session);
         let hover_key = ("progress-time", 0);
         let hovered = self.home_hover == Some(hover_key);
         let time = |id: &'static str, text: String, lit: bool| {

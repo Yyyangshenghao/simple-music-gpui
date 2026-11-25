@@ -467,6 +467,11 @@ impl AudioHandle {
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_for_test(&self, snapshot: Snapshot) {
+        *self.snapshot.lock().unwrap() = snapshot;
+    }
 }
 
 fn seek_media(

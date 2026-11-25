@@ -966,6 +966,129 @@ mod tests {
     use std::sync::Arc;
 
     #[gpui_kit::test]
+    fn progress_stays_at_the_latest_drag_target_until_seek_finishes(cx: &mut TestAppContext) {
+        use crate::MusicDemo;
+        use gpui_kit::{WindowOptions, point, test::TestWindowExt};
+        use std::time::Duration;
+
+        let initial = Snapshot {
+            revision: 1,
+            session: 1,
+            position: Duration::from_secs(10),
+            duration: Some(Duration::from_secs(100)),
+            ..Snapshot::default()
+        };
+        let (audio, _receiver) = recording_handle(initial.clone());
+        let (handle, view, playback) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let playback = cx.new(|cx| {
+                let mut core = PlaybackCore::for_test(audio.clone(), demo_tracks(), Some(0), 1);
+                core.refresh(cx);
+                core
+            });
+            AppServices::ensure(cx);
+            cx.global_mut::<AppServices>().playback = playback.clone();
+            let (handle, view) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| MusicDemo::new(window, cx))
+                })
+                .unwrap();
+            (handle, view, playback)
+        });
+        let check_progress = |cx: &mut TestAppContext, seconds: u64| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                assert_eq!(view.playback_position(cx), Duration::from_secs(seconds));
+                assert_eq!(view.progress.read(cx).value().end(), seconds as f32);
+            });
+        };
+        let publish = |cx: &mut TestAppContext, snapshot| {
+            audio.set_snapshot_for_test(snapshot);
+            cx.update(|cx| playback.update(cx, |core, cx| core.refresh(cx)));
+        };
+        let click_progress = |cx: &mut TestAppContext, fraction: f32| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let mut progress = window.within("progress-line");
+                let size = progress.find("slider-bar-container").bounds().size;
+                progress.click_at(
+                    "slider-bar-container",
+                    point(size.width * fraction, size.height * 0.5),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+        let revision = |cx: &mut TestAppContext| cx.update(|cx| playback.read(cx).state.pending);
+
+        check_progress(cx, 10);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let track = window
+                .within("progress-line")
+                .find("slider-bar-container")
+                .bounds();
+            window.drag(track.center(), point(track.right(), track.center().y), cx);
+        })
+        .unwrap();
+        check_progress(cx, 100);
+        let first_revision = revision(cx);
+        assert!(first_revision > initial.revision);
+        publish(
+            cx,
+            Snapshot {
+                revision: first_revision,
+                seeking: true,
+                ..initial.clone()
+            },
+        );
+        check_progress(cx, 100);
+
+        click_progress(cx, 0.5);
+        check_progress(cx, 50);
+        let second_revision = revision(cx);
+        assert!(second_revision > first_revision);
+        publish(
+            cx,
+            Snapshot {
+                revision: first_revision,
+                position: Duration::from_secs(100),
+                ..initial.clone()
+            },
+        );
+        check_progress(cx, 50);
+        publish(
+            cx,
+            Snapshot {
+                revision: second_revision,
+                position: Duration::from_secs(51),
+                ..initial.clone()
+            },
+        );
+        check_progress(cx, 51);
+
+        click_progress(cx, 0.25);
+        check_progress(cx, 25);
+        let third_revision = revision(cx);
+        assert!(third_revision > second_revision);
+        publish(
+            cx,
+            Snapshot {
+                revision: third_revision,
+                position: Duration::from_secs(51),
+                error: Some("无法定位到该位置".into()),
+                ..initial
+            },
+        );
+        check_progress(cx, 51);
+
+        click_progress(cx, 0.75);
+        check_progress(cx, 75);
+        cx.update(|cx| playback.update(cx, |core, cx| core.stop(1, cx)).unwrap());
+        check_progress(cx, 0);
+    }
+
+    #[gpui_kit::test]
     fn pause_after_a_control_error_does_not_reload_the_song(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let snapshot = Snapshot {
