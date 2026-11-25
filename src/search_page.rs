@@ -1,12 +1,13 @@
 //! 搜索页：同一关键词在各平台独立搜索、分别保留结果；未搜索时展示最近搜索与平台热搜。
-//! 结果只在本次运行内保留，不写入存档；只有提交过的关键词作为“最近搜索”写入存档，可逐条或全部清除。
+//! 结果和滚动位置随窗口保留；提交过的关键词作为“最近搜索”写入存档，可逐条或全部清除。
 use super::interface::{
-    CONTENT_MAX, GRID_GAP, HEADER_GAP, PAGE_BOTTOM, PAGE_TOP, SECTION_GAP, SECTION_HEAD_GAP,
-    card_columns, card_height, card_skeleton, empty_state, notice, page_title, section_header,
-    track_skeleton,
+    CONTENT_MAX, HEADER_GAP, PAGE_BOTTOM, PAGE_TOP, SECTION_GAP, SECTION_HEAD_GAP, empty_state,
+    notice, section_header, track_skeleton,
 };
 use super::*;
 use crate::providers::{CARD_MAX_PAGES, CardPage, SEARCH_QUERY_MAX_CHARS, SearchCard, SearchKind};
+use crate::segment_strip::{SegmentItem, segmented_choice};
+use crate::view_components::card_columns;
 use std::array;
 
 /// 搜索页空状态显示的最近搜索条数；存档保留更多，便于去重后仍有内容。
@@ -50,7 +51,7 @@ impl<T> Default for Results<T> {
 
 impl<T> Results<T> {
     fn needs(&self, query: &str, epoch: u64) -> bool {
-        !query.is_empty() && !self.loading && (self.query != query || self.epoch != epoch)
+        !query.is_empty() && (self.query != query || self.epoch != epoch)
     }
 
     fn begin(&mut self, query: &str, epoch: u64) -> u64 {
@@ -202,11 +203,10 @@ pub(crate) struct SearchPage {
     results: [Results<Track>; 2],
     /// 歌单、专辑、歌手三类卡片结果，按平台与分类分别保留。
     cards: [[Results<SearchCard>; 3]; 2],
-    /// 卡片网格的滚动位置；换分类或重搜时回到顶部。
-    cards_scroll: UniformListScrollHandle,
+    /// 歌曲列表和卡片网格按平台、分类分别保留位置。
+    scroll: [[UniformListScrollHandle; 4]; 2],
     hot: [Hot; 2],
-    /// 上一帧是否渲染在搜索页；用于在离开的那一帧交还搜索框焦点。
-    rendered_search: bool,
+    visited: bool,
 }
 
 fn search_failure(
@@ -244,10 +244,18 @@ impl SearchPage {
             query: String::new(),
             results: array::from_fn(|_| Results::default()),
             cards: array::from_fn(|_| array::from_fn(|_| Results::default())),
-            cards_scroll: UniformListScrollHandle::new(),
+            scroll: array::from_fn(|_| array::from_fn(|_| UniformListScrollHandle::new())),
             hot: array::from_fn(|_| Hot::default()),
-            rendered_search: false,
+            visited: false,
         }
+    }
+
+    pub(crate) fn scroll(
+        &self,
+        source: OnlineSource,
+        kind: SearchKind,
+    ) -> &UniformListScrollHandle {
+        &self.scroll[source.index()][kind.index()]
     }
 
     /// 当前平台分栏的结果。
@@ -295,6 +303,8 @@ impl SearchPage {
     /// 开始一次单曲搜索，返回本次的序号。
     fn begin(&mut self, source: OnlineSource, epoch: u64) -> u64 {
         let query = self.query.clone();
+        self.scroll(source, SearchKind::Songs)
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
         self.results[source.index()].begin(&query, epoch)
     }
 
@@ -312,25 +322,40 @@ impl SearchPage {
     fn begin_cards(&mut self, source: OnlineSource, kind: SearchKind, epoch: u64) -> Option<u64> {
         let query = self.query.clone();
         let sequence = self.card_results_mut(source, kind)?.begin(&query, epoch);
-        self.cards_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.scroll(source, kind)
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
         Some(sequence)
     }
 }
 
 impl MusicDemo {
-    /// 进入搜索页并聚焦页内搜索框；默认显示最近选中平台的分栏。
-    pub(crate) fn open_search_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 顶栏回到搜索页，保留上次选中的平台和分类。
+    pub(crate) fn open_search_page(
+        &mut self,
+        focus_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_lyrics(cx);
-        if self.page != Page::Search {
+        let entering = self.page != Page::Search;
+        if entering {
             self.push_history();
-            self.search_page.source = self.library_source;
+            if !self.search_page.visited {
+                self.search_page.source = self.library_source;
+                self.search_page.visited = true;
+            }
             self.select_filter(Filter::Search, cx);
         }
-        self.search.update(cx, |input, cx| input.focus(window, cx));
+        if focus_input || (entering && self.search_page.query.is_empty()) {
+            self.search.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     /// 搜索框按 Enter：在当前平台分栏重新搜索；空关键词回到热搜。
     pub(crate) fn submit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Search {
+            return;
+        }
         let query = self.search.read(cx).value().trim().to_string();
         if !query.is_empty() {
             self.library
@@ -362,9 +387,7 @@ impl MusicDemo {
             return;
         }
         self.search_page.kind = kind;
-        self.search_page
-            .cards_scroll
-            .scroll_to_item(0, ScrollStrategy::Top);
+        self.track_menu = None;
         self.rebuild_track_list();
         cx.notify();
     }
@@ -532,22 +555,11 @@ impl MusicDemo {
         if self.lyrics_open {
             return;
         }
-        let was_search = std::mem::replace(
-            &mut self.search_page.rendered_search,
-            self.page == Page::Search,
-        );
         if self.page != Page::Search {
-            if !self.search.read(cx).focus_handle(cx).is_focused(window) {
-                return;
-            }
-            if was_search {
-                // 刚离开搜索页时把焦点交还主视图，再次点击工具栏搜索框才会重新进入搜索页。
+            if self.search.read(cx).focus_handle(cx).is_focused(window) {
                 window.focus(&self.focus, cx);
-                return;
             }
-            // 搜索框在其他页获得焦点（点击或 Tab）：与 Focus 事件同一入口，重复调用无副作用。
-            self.open_search_page(window, cx);
-            self.search_page.rendered_search = true;
+            return;
         }
         let source = self.search_page.source;
         if self.search_page.needs_hot(source) {
@@ -644,66 +656,77 @@ impl MusicDemo {
         };
         let has_items = !query.is_empty() && !loading && error.is_none() && count > 0;
         let has_tracks = has_items && kind == SearchKind::Songs;
-        // 页头只放关键词、数量与平台；搜索中与失败由正文表达，不写进副标题。
-        let title = if query.is_empty() {
-            page_title("搜索", None, &p)
-        } else {
-            page_title(
-                format!("“{query}”"),
-                Some(if has_items {
-                    format!("{count} {} · {}", kind.unit(), source.label())
-                } else {
-                    source.label().to_string()
-                }),
-                &p,
-            )
-        };
-        // 输入框在工具栏尾部；页内只保留标题与结果操作，避免两个搜索框争夺焦点。
-        let header = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .flex_wrap()
-            .items_end()
-            .justify_between()
-            .gap(px(12.0))
-            .child(title)
-            .when(!query.is_empty(), |row| {
-                row.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap(px(8.0))
-                        .when(has_tracks, |actions| {
-                            actions
-                                .child(
-                                    ui::push_button("play-all", "播放全部", true, cx)
-                                        .icon(Icon::new(IconName::Play).size(px(13.0)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(index) =
-                                                this.visible_tracks(cx).first().copied()
-                                            {
-                                                this.play_track(index, window, cx);
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    ui::push_button("enqueue-all", "加入队列", false, cx)
-                                        .icon(Icon::new(IconName::Plus).size(px(13.0)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let tracks = this.displayed_tracks().to_vec();
-                                            let result = this.playback.update(cx, |core, cx| {
-                                                core.enqueue(tracks, false, cx)
-                                            });
-                                            this.acknowledge(result, window, cx);
-                                        })),
-                                )
-                        })
-                        .child(
-                            ui::push_button("clear-search", "清除搜索", false, cx).on_click(
-                                cx.listener(|this, _, window, cx| this.clear_search(window, cx)),
-                            ),
-                        ),
+        let draft = self.search.read(cx).value();
+        let field = ui::field_frame(
+            div().flex_1().min_w_0(),
+            Input::new(&self.search)
+                .id("search")
+                .aria_label("搜索音乐")
+                .h(px(38.0))
+                .w_full()
+                .border_color(p.separator)
+                .text_size(px(14.0))
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .size(px(16.0))
+                        .text_color(p.secondary),
                 )
-            });
+                .when(!draft.is_empty() || !query.is_empty(), |input| {
+                    input.suffix(
+                        ui::icon_button("clear-search", "icons/x.svg", 14.0, 26.0, false, cx)
+                            .accessibility_label("清除搜索")
+                            .tooltip("清除搜索")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_search(window, cx);
+                            })),
+                    )
+                }),
+            10.0,
+            &p,
+        );
+        let search_bar = h_flex()
+            .w_full()
+            .max_w(px(640.0))
+            .flex_shrink_0()
+            .gap(px(8.0))
+            .child(field)
+            .child(
+                ui::push_button("submit-search", "搜索", true, cx)
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .disabled(draft.trim().is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_search(window, cx))),
+            );
+        let result_header = (!query.is_empty()).then(|| {
+            let summary = match (draft.trim() != query, has_items) {
+                (true, true) => Some(format!("“{query}” · {count} {}", kind.unit())),
+                (true, false) => Some(format!("“{query}”")),
+                (false, true) => Some(format!("{count} {}", kind.unit())),
+                (false, false) => None,
+            };
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(self.kind_tabs(cx))
+                .child(div().flex_1())
+                .when_some(summary, |row, summary| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(180.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.secondary)
+                            .child(summary),
+                    )
+                })
+                .when(has_tracks, |row| {
+                    row.child(self.play_all_button("播放全部", false, cx))
+                        .child(self.enqueue_all_button(false, cx))
+                })
+        });
         let message = self
             .message
             .clone()
@@ -746,18 +769,7 @@ impl MusicDemo {
                 .w_full()
                 .gap(px(4.0))
                 .child(self.column_header(false, cx))
-                .child(
-                    uniform_list(
-                        "tracks",
-                        count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                            range.map(|row| this.track_row(row, cx)).collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&self.tracks_scroll)
-                    .flex_1()
-                    .h_full(),
-                )
+                .child(self.song_rows(count, self.search_page.scroll(source, kind), cx))
                 .children(self.locate_button(self.current_row(cx), cx))
                 .into_any_element()
         };
@@ -774,8 +786,8 @@ impl MusicDemo {
                     .h_full()
                     .pt(px(PAGE_TOP))
                     .gap(px(HEADER_GAP))
-                    .child(header)
-                    .when(!query.is_empty(), |view| view.child(self.kind_tabs(cx)))
+                    .child(search_bar)
+                    .children(result_header)
                     .when_some(message, |view, message| view.child(notice(message, &p)))
                     .child(body),
             )
@@ -784,33 +796,17 @@ impl MusicDemo {
 
     /// 结果分类分段：歌曲、歌单、专辑、歌手。
     fn kind_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        const TAB_WIDTH: f32 = 52.0;
-        let p = ui::palette(cx);
-        let current = self.search_page.kind;
-        h_flex()
-            .flex_shrink_0()
-            .child(ui::segmented(
-                "search-kind-indicator",
-                Some(current.index()),
-                TAB_WIDTH,
-                SearchKind::ALL
-                    .into_iter()
-                    .map(|kind| {
-                        ui::segment(
-                            ("search-kind", kind.index()),
-                            kind.label(),
-                            kind == current,
-                            TAB_WIDTH,
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select_search_kind(kind, cx)),
-                        )
-                    })
-                    .collect(),
-                &p,
-            ))
-            .into_any_element()
+        segmented_choice(
+            "search-kind-indicator",
+            Some(self.search_page.kind.index()),
+            52.0,
+            SearchKind::ALL
+                .map(|kind| SegmentItem::text(("search-kind", kind.index()), kind.label())),
+            cx.listener(|this, index: &usize, _, cx| {
+                this.select_search_kind(SearchKind::ALL[*index], cx);
+            }),
+            cx,
+        )
     }
 
     /// 歌单、专辑、歌手的封面卡网格；点卡片进入对应来源的详情。
@@ -827,15 +823,12 @@ impl MusicDemo {
             return div().into_any_element();
         };
         if results.loading {
-            return h_flex()
-                .flex_wrap()
-                .gap(px(GRID_GAP))
-                .children(
-                    (0..columns * 2).map(|index| {
-                        card_skeleton(("search-card-skeleton", index), tile_width, &p)
-                    }),
-                )
-                .into_any_element();
+            return view_components::cover_grid_skeleton(
+                "search-card-skeleton",
+                2,
+                (columns, tile_width),
+                &p,
+            );
         }
         if results.error.is_some() {
             return search_failure(&self.search_page.query, &p, cx, move |this, window, cx| {
@@ -864,7 +857,7 @@ impl MusicDemo {
                 columns,
                 tile_width,
                 |this, source, kind| this.search_page.card_results(source, kind),
-                &self.search_page.cards_scroll,
+                self.search_page.scroll(source, kind),
                 cx,
             ))
             .children(self.more_footer(
@@ -891,45 +884,28 @@ impl MusicDemo {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = items(self, source, kind).map_or(0, |results| results.items.len());
-        uniform_list(
+        view_components::cover_grid(
             id,
-            count.div_ceil(columns),
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|row| {
-                        let cards = items(this, source, kind)
-                            .map(|results| {
-                                results
-                                    .items
-                                    .iter()
-                                    .skip(row * columns)
-                                    .take(columns)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        h_flex()
-                            .h(px(card_height(tile_width) + GRID_GAP))
-                            .gap(px(GRID_GAP))
-                            .items_start()
-                            .children(cards.into_iter().enumerate().map(|(offset, card)| {
-                                this.search_card(
-                                    source,
-                                    kind,
-                                    row * columns + offset,
-                                    card,
-                                    tile_width,
-                                    cx,
-                                )
-                            }))
+            count,
+            (columns, tile_width),
+            scroll,
+            move |this, indices, cx| {
+                let cards = items(this, source, kind).map_or_else(Vec::new, |results| {
+                    indices
+                        .filter_map(|index| {
+                            results.items.get(index).cloned().map(|card| (index, card))
+                        })
+                        .collect()
+                });
+                cards
+                    .into_iter()
+                    .map(|(index, card)| {
+                        this.search_card(source, kind, index, card, tile_width, cx)
                     })
-                    .collect::<Vec<_>>()
-            }),
+                    .collect()
+            },
+            cx,
         )
-        .track_scroll(scroll)
-        .flex_1()
-        .h_full()
-        .into_any_element()
     }
 
     /// 网格底部：有下一页时“加载更多”，翻页失败时说明并重试，到达上限时说明。
@@ -994,37 +970,20 @@ impl MusicDemo {
 
     /// 歌手详情的分区：热门歌曲 / 专辑。
     pub(crate) fn artist_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        const TAB_WIDTH: f32 = 72.0;
         let artist = self.artist.as_ref()?;
-        let p = ui::palette(cx);
-        Some(
-            h_flex()
-                .flex_shrink_0()
-                .child(ui::segmented(
-                    "artist-tab-indicator",
-                    Some(usize::from(artist.albums_tab)),
-                    TAB_WIDTH,
-                    [(false, "热门歌曲"), (true, "专辑")]
-                        .into_iter()
-                        .map(|(albums, label)| {
-                            ui::segment(
-                                ("artist-tab", usize::from(albums)),
-                                label,
-                                artist.albums_tab == albums,
-                                TAB_WIDTH,
-                                cx,
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.select_artist_tab(albums, cx)
-                                }),
-                            )
-                        })
-                        .collect(),
-                    &p,
-                ))
-                .into_any_element(),
-        )
+        Some(segmented_choice(
+            "artist-tab-indicator",
+            Some(usize::from(artist.albums_tab)),
+            72.0,
+            ["热门歌曲", "专辑"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| SegmentItem::text(("artist-tab", index), label)),
+            cx.listener(|this, index: &usize, _, cx| {
+                this.select_artist_tab(*index == 1, cx);
+            }),
+            cx,
+        ))
     }
 
     /// 歌手的专辑网格；点专辑进入专辑详情，后退回到这里。
@@ -1036,15 +995,12 @@ impl MusicDemo {
         let (columns, tile_width) = card_columns(inner);
         let results = &artist.albums;
         if results.loading || (!artist.started && results.items.is_empty()) {
-            return h_flex()
-                .flex_wrap()
-                .gap(px(GRID_GAP))
-                .children(
-                    (0..columns * 2).map(|index| {
-                        card_skeleton(("artist-album-skeleton", index), tile_width, &p)
-                    }),
-                )
-                .into_any_element();
+            return view_components::cover_grid_skeleton(
+                "artist-album-skeleton",
+                2,
+                (columns, tile_width),
+                &p,
+            );
         }
         if let Some(error) = &results.error {
             return empty_state(
@@ -1356,7 +1312,10 @@ mod tests {
     use crate::providers::{CardPage, SearchCard, SearchKind};
     use crate::{MusicDemo, Page};
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+    use gpui_kit::{
+        AppContext, Bounds, Focusable, ScrollStrategy, TestAppContext, WindowBounds, WindowOptions,
+        px, size,
+    };
 
     #[test]
     fn results_are_kept_per_source_and_stale_replies_are_dropped() {
@@ -1371,6 +1330,7 @@ mod tests {
         let old = page.begin(netease, 0);
         let new = page.begin(netease, 0);
         assert!(!page.needs_search(netease, 0), "加载中不重复发起");
+        assert!(page.needs_search(netease, 1), "账号变化后可以替换旧请求");
         page.finish(netease, old, true, Ok(demo_tracks()));
         assert!(page.tracks().is_empty(), "旧序号回执不覆盖新请求");
         page.finish(netease, new, true, Ok(demo_tracks()[..1].to_vec()));
@@ -1500,10 +1460,14 @@ mod tests {
             .unwrap()
         });
         let (netease, qq) = (OnlineSource::Netease, OnlineSource::Qq);
+        let tracks: Vec<_> = (0..10).flat_map(|_| demo_tracks()).collect();
+        let count = tracks.len();
+        let mut sequence = 0;
+        let mut offset = px(0.0);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            // 最小宽度下两段导航、工具栏搜索框与平台、账号控件都可点到；点搜索框即进入搜索页。
-            window.click("search", cx);
+            assert!(window.try_find("search").is_none());
+            window.click("search-tab", cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -1527,19 +1491,27 @@ mod tests {
             assert!(window.try_find("play-all").is_none());
             window.find("clear-search");
             view.update(cx, |view, _| {
-                let sequence = view.search_page.results[0].sequence;
+                sequence = view.search_page.results[0].sequence;
                 let epoch = view.providers.epoch(netease);
-                view.finish_search(netease, sequence, epoch, Ok(demo_tracks()));
+                view.finish_search(netease, sequence, epoch, Ok(tracks));
             });
             window.render_frame(cx);
-            let count = demo_tracks().len();
             assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
-            // 结果操作并入页头，最小宽度下与“清除搜索”同一行。
             assert!(window.try_find(("search-skeleton", 0usize)).is_none());
-            assert_eq!(
-                window.find("play-all").bounds().center().y,
-                window.find("clear-search").bounds().center().y
-            );
+            assert!(window.find("play-all").visible());
+            let scroll = view.read(cx).search_page.scroll(netease, SearchKind::Songs);
+            scroll.scroll_to_item_strict(8, ScrollStrategy::Top);
+            window.render_frame(cx);
+            offset = view
+                .read(cx)
+                .search_page
+                .scroll(netease, SearchKind::Songs)
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y;
+            assert!(offset < px(0.0));
 
             // 切到专辑分类：按同一关键词补搜卡片，单曲结果保留；结果卡片可进入专辑详情。
             window.click(("search-kind", SearchKind::Albums.index()), cx);
@@ -1577,24 +1549,40 @@ mod tests {
             assert!(view.read(cx).search_page.results[1].loading);
             assert_eq!(view.read(cx).search_page.results[0].items.len(), count);
 
-            // 离开再回来，结果仍在；平台分栏沿用最近选择。
+            // 保留未提交的编辑，同时继续浏览已提交的关键词结果。
+            view.update(cx, |view, cx| {
+                view.search
+                    .update(cx, |input, cx| input.set_value("晴天 live", window, cx));
+            });
             window.click("library", cx);
             assert!(view.read(cx).page == Page::Library);
             window.render_frame(cx);
-            window.click("search", cx);
+            assert!(window.try_find("search").is_none());
+            window.click("search-tab", cx);
             window.render_frame(cx);
         })
         .unwrap();
         cx.update_window(handle, |_, window, cx| {
-            assert!(
-                view.read(cx).page == Page::Search,
-                "离开后再次点击搜索框仍能进入"
-            );
+            assert!(view.read(cx).page == Page::Search, "通过导航返回结果");
             assert!(view.read(cx).search_page.source == qq);
             window.render_frame(cx);
             window.click("netease", cx);
             window.render_frame(cx);
-            assert_eq!(view.read(cx).visible_tracks(cx).len(), demo_tracks().len());
+            assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
+            assert_eq!(window.find("search").value(), Some("晴天 live"));
+            let page = &view.read(cx).search_page;
+            assert_eq!(page.query, "晴天");
+            assert_eq!(page.results[0].sequence, sequence, "回到结果后不重新请求");
+            assert_eq!(
+                page.scroll(netease, SearchKind::Songs)
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y,
+                offset,
+                "从其他页面和平台回来后仍在原位置"
+            );
             window.click("back", cx);
             assert!(view.read(cx).page == Page::Library);
             // 提交过的关键词记入最近搜索。
@@ -1610,6 +1598,13 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             assert!(view.read(cx).page == Page::Search, "⌘F 进入搜索页");
             window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
             window.click("clear-search", cx);
             window.render_frame(cx);
             assert!(window.try_find(("recent-search", 0usize)).is_some());
@@ -1630,7 +1625,7 @@ mod tests {
             window.click("clear-search", cx);
             assert!(view.read(cx).search_page.query.is_empty());
             assert_eq!(window.find("search").value(), Some(""));
-            // 点最近搜索重新搜索；清除后空状态只剩热搜。
+            // 点最近搜索可恢复查询；清除搜索不会清除历史。
             window.render_frame(cx);
             window.click(("recent-search", 1usize), cx);
             assert_eq!(view.read(cx).search_page.query, "晴天");

@@ -3,7 +3,7 @@
 //! 数值为 DESIGN.md 的初始建议，未经真实窗口校准；组件只引用这里的语义变量。
 use crate::control::Control;
 use crate::motion::{self, MotionExt, Swap};
-use gpui_kit::component::{Icon, Theme, ThemeMode, h_flex};
+use gpui_kit::component::{Icon, Theme, ThemeMode};
 use gpui_kit::{prelude::*, *};
 use std::borrow::Cow;
 
@@ -920,66 +920,6 @@ pub fn segment_indicator(
         .slide_to(id, left, |indicator, left| indicator.left(px(2.0 + left)))
 }
 
-/// 内容区分段控件的一段；选中由 `segmented` 的滑动指示器表达，已选项的悬停蒙层减半。
-pub fn segment(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    selected: bool,
-    width: f32,
-    cx: &App,
-) -> Control {
-    let p = palette(cx);
-    Control::new(id, cx)
-        .when(selected, |item| {
-            item.surface(p.hover.opacity(0.5), p.pressed)
-        })
-        .foreground(if selected { p.text } else { p.secondary })
-        .hover_foreground(p.text)
-        .w(px(width))
-        .h(px(SEGMENT_HEIGHT))
-        .rounded(px(6.0))
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .child(label),
-        )
-        .accessibility_label(label)
-        .toggled(selected)
-}
-
-pub const SEGMENT_HEIGHT: f32 = 26.0;
-
-/// 内容区统一的分段容器：填充底、圆角 8，各段等宽紧排，指示器滑到选中项。
-/// 工具栏导航另用玻璃容器，那是功能层与内容层的区别。
-pub fn segmented(
-    indicator: &'static str,
-    selected: Option<usize>,
-    width: f32,
-    items: Vec<Control>,
-    p: &Palette,
-) -> Div {
-    h_flex()
-        .relative()
-        .flex_shrink_0()
-        .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(p.fill)
-        .child(segment_indicator(
-            indicator,
-            selected.unwrap_or(0) as f32 * width,
-            width,
-            px(6.0),
-            selected.is_some(),
-            p,
-        ))
-        .children(items)
-}
-
 /// 玻璃功能层：半透明底、顶部高光、细边与柔和悬浮阴影。GPUI 不能模糊窗口内的内容，
 /// 这里是“Liquid Glass 风格近似”，实色降级时底色不透明、只保留边界与阴影。
 pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {
@@ -1064,6 +1004,70 @@ pub fn popover<E: Styled>(element: E, p: &Palette) -> E {
                 .blur_radius(px(28.0))
                 .spread_radius(px(-6.0)),
         ])
+}
+
+pub(crate) fn volume_slider(
+    state: &Entity<gpui_kit::component::slider::SliderState>,
+    highlighted: bool,
+    palette: &Palette,
+) -> impl IntoElement {
+    VolumeSlider {
+        state: state.clone(),
+        highlighted,
+        palette: *palette,
+    }
+}
+
+#[derive(IntoElement)]
+struct VolumeSlider {
+    state: Entity<gpui_kit::component::slider::SliderState>,
+    highlighted: bool,
+    palette: Palette,
+}
+
+impl RenderOnce for VolumeSlider {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::base::slider::{Slider, SliderIndicator, SliderTrack};
+
+        let state = &self.state;
+        let percentage = state.read(cx).value().end() / 100.0;
+        let ticks = motion::volume_ticks(percentage, window, cx);
+        let active = if self.highlighted {
+            self.palette.accent
+        } else {
+            self.palette.text
+        };
+        let filled = (ticks.head * motion::VOLUME_TICK_COUNT as f32)
+            .round()
+            .max(1.0) as usize;
+
+        Slider::new(state)
+            .accessibility_label("音量")
+            .w_full()
+            .h(px(28.0))
+            .child(
+                SliderTrack::new(state).w_full().h(px(28.0)).child(
+                    SliderIndicator::new(state)
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .h(px(28.0))
+                        .gap(px(1.5))
+                        .children(ticks.lifts.into_iter().enumerate().map(|(index, lift)| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(4.5 + 8.5 * lift))
+                                .rounded_full()
+                                .bg(if percentage > 0.0 && index < filled {
+                                    active
+                                } else {
+                                    self.palette.slider_track
+                                })
+                        })),
+                ),
+            )
+    }
 }
 
 // 复用 GPUI 的滑块状态、拖动与可访问语义：常态 4px 细轨，悬停平滑加粗到 6px 并显出滑点，

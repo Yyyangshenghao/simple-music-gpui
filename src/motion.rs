@@ -224,6 +224,86 @@ fn queue_ease(t: f32) -> f32 {
     cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
 }
 
+pub(crate) const VOLUME_TICK_COUNT: usize = 32;
+
+pub(crate) struct VolumeTicks {
+    pub(crate) head: f32,
+    pub(crate) lifts: [f32; VOLUME_TICK_COUNT],
+}
+
+#[derive(Clone, Copy)]
+struct VolumeTravel {
+    at: Instant,
+    head: f32,
+    speed: f32,
+}
+
+/// 音量立即生效。刻度的填充边缘短促跟随，隆起幅度随移动速度变化。
+pub(crate) fn volume_ticks(target: f32, window: &mut Window, cx: &mut App) -> VolumeTicks {
+    let animate = window.is_visible() && !cx.reduce_motion();
+    let head = spring(
+        "volume-tick-head",
+        target,
+        Spring::new(Duration::from_millis(204))
+            .with_epsilon(0.001)
+            .with_travel(animate),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+    let now = cx.background_executor().now();
+    let travel = window.use_keyed_state("volume-tick-travel", cx, |_, _| VolumeTravel {
+        at: now,
+        head,
+        speed: 0.0,
+    });
+    let previous = *travel.read(cx);
+    let elapsed = now.saturating_duration_since(previous.at).as_secs_f32();
+    let mut speed = previous.speed;
+    if !animate {
+        speed = 0.0;
+    } else if elapsed > 0.0 && (head != previous.head || speed != 0.0) {
+        let velocity = (head - previous.head) / elapsed;
+        speed = lerp(speed, velocity, 1.0 - (-elapsed * 20.0).exp());
+        if speed.abs() < 0.08 {
+            speed = 0.0;
+        }
+    }
+    if speed != previous.speed || head != previous.head {
+        travel.update(cx, |slot, _| {
+            *slot = VolumeTravel {
+                at: now,
+                head,
+                speed,
+            };
+        });
+    }
+    if speed == 0.0 {
+        return VolumeTicks {
+            head,
+            lifts: [0.0; VOLUME_TICK_COUNT],
+        };
+    }
+    window.request_animation_frame();
+    let strength = (speed.abs() / 3.2).min(1.0);
+    let amplitude = strength * strength * (3.0 - 2.0 * strength);
+    let edge = head * (VOLUME_TICK_COUNT - 1) as f32;
+    let reach = lerp(2.0, 7.0, amplitude);
+    VolumeTicks {
+        head,
+        lifts: std::array::from_fn(|index| {
+            let distance = index as f32 - edge;
+            let radius = if distance * speed < 0.0 {
+                reach * 1.6
+            } else {
+                reach * 0.7
+            };
+            let angle = (distance.abs() / radius).min(1.0) * PI / 2.0;
+            amplitude * angle.cos().powi(2)
+        }),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct QueueDragPose {
     pub(crate) origin: Point<Pixels>,

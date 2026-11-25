@@ -1,7 +1,7 @@
-//! Window-local pointer tracking for the navigation and library selection lens.
-use crate::{control::Control, motion, ui};
-use gpui_kit::{prelude::*, *};
-use std::{cell::Cell, rc::Rc, time::Instant};
+//! 内容区横向分段控件，以及顶栏导航共用的指针跟踪与透镜绘制。
+use crate::{control::Control, motion, motion::MotionExt, ui};
+use gpui_kit::{component::h_flex, prelude::*, *};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
 const PADDING: f32 = 2.0;
 /// 透镜模式的轨道内边距，对应原版 `.subTabs { padding: 3px }`。
@@ -10,6 +10,171 @@ pub(crate) const LENS_GAP: f32 = 4.0;
 /// 浮起后透镜内容的放大倍数（原版 `LENS_MAGNIFY`）。
 const LENS_MAGNIFY: f32 = 1.08;
 const DRAG_THRESHOLD: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SegmentIcon {
+    Glyph(&'static str),
+    Brand(&'static str),
+}
+
+pub(crate) struct SegmentItem {
+    pub id: ElementId,
+    pub label: SharedString,
+    pub icon: Option<SegmentIcon>,
+    pub tooltip: Option<SharedString>,
+    pub disabled: bool,
+    pub muted: bool,
+    pub pending: bool,
+}
+
+impl SegmentItem {
+    pub(crate) fn text(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            tooltip: None,
+            disabled: false,
+            muted: false,
+            pending: false,
+        }
+    }
+}
+
+/// 共用资料库的分段外观。调用处只提供选项、宽度、当前值和选择动作。
+pub(crate) fn segmented_choice(
+    id: &'static str,
+    selected: Option<usize>,
+    width: f32,
+    items: impl IntoIterator<Item = SegmentItem>,
+    select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let palette = ui::palette(cx);
+    let items: Vec<_> = items.into_iter().collect();
+    if items.is_empty() {
+        return div().into_any_element();
+    }
+    let has_icons = items.iter().any(|item| item.icon.is_some());
+    let stacks_labels = palette.liquid
+        && items
+            .iter()
+            .any(|item| item.icon.is_some() && !item.label.is_empty());
+    let height = if stacks_labels {
+        47.0
+    } else if has_icons {
+        30.0
+    } else {
+        28.0
+    };
+    let track = h_flex().flex_shrink_0().bg(palette.fill).when_else(
+        palette.liquid,
+        |track| {
+            track
+                .p(px(LENS_PADDING))
+                .gap(px(LENS_GAP))
+                .rounded_full()
+                .border_1()
+                .border_color(palette.separator)
+        },
+        |track| track.p(px(PADDING)).rounded(px(8.0)),
+    );
+    let buttons = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let active = selected == Some(index);
+            let name = if item.label.is_empty() {
+                item.tooltip.clone().unwrap_or_default()
+            } else {
+                item.label.clone()
+            };
+            Control::new(item.id.clone(), cx)
+                .w(px(width))
+                .h(px(height))
+                .p_0()
+                .flex_shrink_0()
+                .rounded(px(if palette.liquid { height / 2.0 } else { 6.0 }))
+                .accessibility_label(name)
+                .when_some(item.tooltip.clone(), |button, tip| button.tooltip(tip))
+                .disabled(item.disabled)
+                .toggled(active)
+                .when_else(
+                    palette.liquid,
+                    |button| button.surface(transparent_black(), transparent_black()),
+                    |button| {
+                        button
+                            .when(active, |button| {
+                                button.surface(palette.hover.opacity(0.5), palette.pressed)
+                            })
+                            .foreground(if active {
+                                palette.text
+                            } else {
+                                palette.secondary
+                            })
+                            .hover_foreground(palette.text)
+                            .text_size(px(13.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .when(!item.label.is_empty(), |button| {
+                                button.label(item.label.clone())
+                            })
+                            .when_some(item.icon, |button, icon| {
+                                let glyph = match icon {
+                                    SegmentIcon::Glyph(path) => {
+                                        ui::glyph(path, 14.0).into_any_element()
+                                    }
+                                    SegmentIcon::Brand(path) => {
+                                        img(path).size(px(18.0)).rounded_full().into_any_element()
+                                    }
+                                };
+                                button.leading(
+                                    div()
+                                        .opacity(if item.muted { 0.35 } else { 1.0 })
+                                        .child(glyph),
+                                )
+                            })
+                    },
+                )
+                .when(item.pending, |button| {
+                    button.child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .right(px(6.0))
+                            .size(px(4.0))
+                            .rounded_full()
+                            .bg(palette.secondary)
+                            .pulse("segment-pending"),
+                    )
+                })
+        })
+        .collect();
+    // 禁用项同样拦住拖动和方向键，避免绕开按钮的禁用态。
+    let enabled: Vec<_> = items.iter().map(|item| !item.disabled).collect();
+    SegmentStrip {
+        id,
+        track,
+        width,
+        selected,
+        palette,
+        buttons,
+        lens: palette.liquid.then_some(LensContent::new(
+            items,
+            height,
+            if stacks_labels { 11.0 } else { 13.0 },
+        )),
+        select: move |index: &usize, window: &mut Window, cx: &mut App| {
+            if enabled.get(*index) == Some(&true) {
+                select(index, window, cx);
+            }
+        },
+    }
+    .into_any_element()
+}
 
 #[derive(Clone, Copy)]
 struct Grip {
@@ -47,19 +212,27 @@ pub(crate) struct SegmentStrip<F: Fn(&usize, &mut Window, &mut App) + 'static> {
     pub selected: Option<usize>,
     pub palette: ui::Palette,
     pub buttons: Vec<Control>,
-    /// 流体玻璃下的透镜内容：给出时选中指示器是一片透明玻璃透镜，内部重绘放大的标签；
-    /// 为空时流体玻璃下是实心强调色胶囊（原版顶栏 `.segPill`）。
+    /// 流体玻璃下按透镜轮廓重绘标签；普通外观由按钮绘制标签。
     pub lens: Option<LensContent>,
     pub select: F,
 }
 
 /// 透镜内重绘的标签：与真实按钮同布局，统一用强调色，供放大与边缘色散使用。
 pub(crate) struct LensContent {
-    pub items: Vec<(&'static str, &'static str)>,
+    items: Vec<SegmentItem>,
     /// 单个标签的高度（不含轨道内边距）。
-    pub height: f32,
-    pub font: f32,
-    pub icon: f32,
+    height: f32,
+    font: f32,
+}
+
+impl LensContent {
+    pub(crate) fn new(items: Vec<SegmentItem>, height: f32, font: f32) -> Self {
+        Self {
+            items,
+            height,
+            font,
+        }
+    }
 }
 
 impl<F: Fn(&usize, &mut Window, &mut App) + 'static> RenderOnce for SegmentStrip<F> {
@@ -91,8 +264,7 @@ impl<F: Fn(&usize, &mut Window, &mut App) + 'static> RenderOnce for SegmentStrip
             });
         let grip = state.read(cx).grip;
         let drag = grip.and_then(|grip| grip.drag);
-        let glass = palette.liquid;
-        let lens_mode = glass && content.is_some();
+        let lens_mode = palette.liquid && content.is_some();
         let pad = if lens_mode { LENS_PADDING } else { PADDING };
         let stride = width + if lens_mode { LENS_GAP } else { 0.0 };
         let target = drag.unwrap_or(selected.unwrap_or(0) as f32 * stride);
@@ -118,7 +290,6 @@ impl<F: Fn(&usize, &mut Window, &mut App) + 'static> RenderOnce for SegmentStrip
         );
         let visible = selected.is_some() || drag.is_some();
         let indicator = (visible && !lens_mode).then(|| {
-            let radius = px(if glass { 999.0 } else { 8.0 });
             div()
                 .id((id, 0u32))
                 .test_support()
@@ -127,20 +298,11 @@ impl<F: Fn(&usize, &mut Window, &mut App) + 'static> RenderOnce for SegmentStrip
                 .top(px(lens.inset))
                 .bottom(px(lens.inset))
                 .w(px(lens.width))
-                .rounded(radius)
-                // 流体玻璃顶栏：实心强调色胶囊与浅投影（原版 `.segPill`）。
-                .when(glass, |pill| {
-                    pill.bg(palette.accent).shadow(vec![
-                        BoxShadow::new(px(0.0), px(1.0), rgba(0x0000001f).into())
-                            .blur_radius(px(4.0)),
-                    ])
-                })
-                .when(!glass, |pill| {
-                    pill.bg(if palette.dark {
-                        rgba(0xffffff24).into()
-                    } else {
-                        palette.content
-                    })
+                .rounded(px(8.0))
+                .bg(if palette.dark {
+                    rgba(0xffffff24).into()
+                } else {
+                    palette.content
                 })
         });
         let hover = state.read(cx).hover;
@@ -158,11 +320,22 @@ impl<F: Fn(&usize, &mut Window, &mut App) + 'static> RenderOnce for SegmentStrip
                     .h(px(content.height + 2.0 * (pad - lens.inset)))
             });
         let lens_layer = content.filter(|_| lens_mode).map(|content| {
+            let brand_icons = content
+                .items
+                .iter()
+                .map(|item| match item.icon {
+                    Some(SegmentIcon::Brand(path)) => window
+                        .use_asset::<ImgResourceLoader>(&Resource::Embedded(path.into()), cx)
+                        .and_then(Result::ok),
+                    _ => None,
+                })
+                .collect();
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
                     LensPaint {
                         content,
+                        brand_icons,
                         track: bounds,
                         lens: visible.then_some(lens),
                         width,
@@ -380,6 +553,7 @@ fn segment_position(
 
 struct LensPaint {
     content: LensContent,
+    brand_icons: Vec<Option<Arc<RenderImage>>>,
     track: Bounds<Pixels>,
     lens: Option<motion::NavigationLens>,
     width: f32,
@@ -389,52 +563,86 @@ struct LensPaint {
     palette: ui::Palette,
 }
 
+enum PaintedIcon {
+    Glyph(SharedString),
+    Brand(Arc<RenderImage>),
+}
+
 struct TabLabel {
     center: Point<Pixels>,
-    icon: SharedString,
+    icon: Option<PaintedIcon>,
     color: Hsla,
-    icon_opacity: f32,
-    line: ShapedLine,
+    line: Option<ShapedLine>,
     line_height: Pixels,
     icon_size: Pixels,
+    muted: bool,
 }
 
 impl TabLabel {
     fn paint(&self, clip: Bounds<Pixels>, bend: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let center = self.center + bend;
-        let gap = self.line_height / 7.0;
-        let icon = Bounds::new(
-            center
-                - point(
-                    self.icon_size / 2.0,
-                    (self.icon_size + self.line_height + gap) / 2.0,
-                ),
-            size(self.icon_size, self.icon_size),
-        );
-        let origin = center
-            + point(
-                -self.line.width() / 2.0,
-                (self.icon_size + gap - self.line_height) / 2.0,
+        let icon = self.icon.as_ref().map(|icon| {
+            let top = if self.line.is_some() {
+                (self.icon_size + self.line_height + px(2.0)) / 2.0
+            } else {
+                self.icon_size / 2.0
+            };
+            let bounds = Bounds::new(
+                center - point(self.icon_size / 2.0, top),
+                size(self.icon_size, self.icon_size),
             );
-        let text = Bounds::new(origin, size(self.line.width(), self.line_height));
-        if !clip.intersects(&icon) && !clip.intersects(&text) {
+            (icon, bounds)
+        });
+        let text = self.line.as_ref().map(|line| {
+            let y = if icon.is_some() {
+                (self.icon_size + px(2.0) - self.line_height) / 2.0
+            } else {
+                -self.line_height / 2.0
+            };
+            let origin = center + point(-line.width() / 2.0, y);
+            (
+                line,
+                Bounds::new(origin, size(line.width(), self.line_height)),
+            )
+        });
+        let icon = icon.filter(|(_, bounds)| clip.intersects(bounds));
+        let text = text.filter(|(_, bounds)| clip.intersects(bounds));
+        if icon.is_none() && text.is_none() {
             return;
         }
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            if clip.intersects(&icon) {
-                let _ = window.paint_svg(
-                    icon,
-                    self.icon.clone(),
+            match icon {
+                Some((PaintedIcon::Glyph(path), bounds)) => {
+                    let _ = window.paint_svg(
+                        bounds,
+                        path.clone(),
+                        None,
+                        TransformationMatrix::unit(),
+                        self.color.opacity(if self.muted { 0.35 } else { 1.0 }),
+                        cx,
+                    );
+                }
+                Some((PaintedIcon::Brand(image), bounds)) => {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        (self.icon_size / 2.0).into(),
+                        image.clone(),
+                        0,
+                        self.muted,
+                    );
+                }
+                None => {}
+            }
+            if let Some((line, bounds)) = text {
+                let _ = line.paint(
+                    bounds.origin,
+                    self.line_height,
+                    TextAlign::Left,
                     None,
-                    TransformationMatrix::unit(),
-                    self.color.opacity(self.icon_opacity),
+                    window,
                     cx,
                 );
-            }
-            if clip.intersects(&text) {
-                let _ =
-                    self.line
-                        .paint(origin, self.line_height, TextAlign::Left, None, window, cx);
             }
         });
     }
@@ -449,7 +657,7 @@ impl LensPaint {
             .items
             .iter()
             .enumerate()
-            .map(|(index, (icon, label))| {
+            .map(|(index, item)| {
                 let color = if refraction.is_some() {
                     self.palette.accent
                 } else if self.hover == Some(index) {
@@ -464,25 +672,39 @@ impl LensPaint {
                     );
                 let center =
                     refraction.map_or(center, |(origin, _)| origin + (center - origin) * zoom);
-                let line = window.text_system().shape_line(
-                    (*label).into(),
-                    px(self.content.font * zoom),
-                    &[TextRun {
-                        len: label.len(),
-                        color,
-                        font: font.clone(),
-                        ..Default::default()
-                    }],
-                    None,
-                );
+                let icon = match item.icon {
+                    Some(SegmentIcon::Glyph(path)) => Some(PaintedIcon::Glyph(path.into())),
+                    Some(SegmentIcon::Brand(_)) => {
+                        self.brand_icons[index].clone().map(PaintedIcon::Brand)
+                    }
+                    None => None,
+                };
+                let color = if item.disabled {
+                    color.opacity(0.45)
+                } else {
+                    color
+                };
+                let line = (!item.label.is_empty()).then(|| {
+                    window.text_system().shape_line(
+                        item.label.clone(),
+                        px(self.content.font * zoom),
+                        &[TextRun {
+                            len: item.label.len(),
+                            color,
+                            font: font.clone(),
+                            ..Default::default()
+                        }],
+                        None,
+                    )
+                });
                 TabLabel {
                     center,
-                    icon: (*icon).into(),
+                    icon,
                     color,
                     line,
-                    icon_opacity: if refraction.is_some() { 1.0 } else { 0.85 },
-                    line_height: px(14.0 * zoom),
-                    icon_size: px(self.content.icon * zoom),
+                    line_height: px((self.content.font + 3.0) * zoom),
+                    icon_size: px(20.0 * zoom),
+                    muted: item.muted,
                 }
             })
             .collect()
@@ -520,7 +742,8 @@ impl LensPaint {
         // 远离透镜的标签整块绘制一次，只有与透镜可能相交的标签走分带裁切。
         let flow_margin = px(5.0);
         plain.retain(|label| {
-            let half_width = label.line.width().max(label.icon_size) / 2.0;
+            let text_width = label.line.as_ref().map_or(px(0.0), ShapedLine::width);
+            let half_width = text_width.max(label.icon_size) / 2.0;
             let overlaps = label.center.x + half_width >= shape.bounds.left() - flow_margin
                 && label.center.x - half_width <= shape.bounds.right() + flow_margin;
             if !overlaps {

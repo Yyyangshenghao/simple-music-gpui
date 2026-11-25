@@ -1,9 +1,10 @@
 //! 资料库中的汽水只读歌单。每次打开或切换分类都有独立任务，结果只属于发起时的账号。
-use crate::interface::{GRID_GAP, card_columns, notice};
+use crate::interface::notice;
 use crate::providers::qishui::{
     PlaylistDetailCursor, PlaylistDetailPage, PlaylistItem, PlaylistPage,
 };
 use crate::qishui_modes::{qishui_action, record_grooves};
+use crate::view_components::{GRID_GAP, card_columns, grid_row};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -450,7 +451,6 @@ impl MusicDemo {
         };
         let collected = self.filter == Filter::Collected;
         let (columns, tile_width) = card_columns(inner);
-        let row_height = tile_height(tile_width) + GRID_GAP;
         let Some(shelf) = self
             .qishui_shelf
             .as_ref()
@@ -477,31 +477,28 @@ impl MusicDemo {
                     let shelf = this.qishui_shelf.as_ref().expect("validated shelf");
                     range
                         .map(|row| {
-                            h_flex()
-                                .h(px(row_height))
-                                .items_start()
-                                .gap(px(GRID_GAP))
-                                .children(
-                                    shelf
-                                        .items
-                                        .iter()
-                                        .enumerate()
-                                        .skip(row * columns)
-                                        .take(columns)
-                                        .map(|(index, item)| {
-                                            this.qishui_playlist_card(
-                                                item,
-                                                shelf
-                                                    .track_covers
-                                                    .get(&item.id)
-                                                    .and_then(Option::as_deref),
-                                                index,
-                                                epoch,
-                                                tile_width,
-                                                cx,
-                                            )
-                                        }),
-                                )
+                            grid_row(
+                                tile_height(tile_width),
+                                shelf
+                                    .items
+                                    .iter()
+                                    .enumerate()
+                                    .skip(row * columns)
+                                    .take(columns)
+                                    .map(|(index, item)| {
+                                        this.qishui_playlist_card(
+                                            item,
+                                            shelf
+                                                .track_covers
+                                                .get(&item.id)
+                                                .and_then(Option::as_deref),
+                                            index,
+                                            epoch,
+                                            tile_width,
+                                            cx,
+                                        )
+                                    }),
+                            )
                         })
                         .collect()
                 }),

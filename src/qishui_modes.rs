@@ -1,4 +1,5 @@
 //! 探索页展示汽水偏好与场景。浏览只请求模式列表，点选才替换当前队列。
+use crate::segment_strip::{SegmentIcon, SegmentItem, segmented_choice};
 use crate::*;
 use providers::qishui::{self, ListeningMode};
 use std::collections::HashSet;
@@ -638,37 +639,34 @@ impl MusicDemo {
             .iter()
             .enumerate()
             .partition(|(_, mode)| preset(&mode.id).is_some());
-        let preference_selection = presets
-            .iter()
-            .position(|(_, mode)| active.as_ref() == Some(&mode.id));
-        let preference_buttons = presets
-            .into_iter()
-            .filter_map(|(index, mode)| {
-                let (label, tooltip, icon) = preset(&mode.id)?;
-                let id = mode.id.clone();
-                let selected = active.as_ref() == Some(&id);
-                let busy = page
-                    .loading
-                    .as_ref()
-                    .is_some_and(|(pending, _)| pending == &id);
-                Some(
-                    ui::segment(
-                        ("qishui-mode", index),
-                        label,
-                        selected,
-                        PREFERENCE_WIDTH,
-                        cx,
-                    )
-                    .icon(ui::icon(icon).size(px(14.0)))
-                    .accessibility_label(format!("推荐偏好：{label}"))
-                    .tooltip(tooltip)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_qishui_mode(id.clone(), true, window, cx)
-                    })),
-                )
-            })
-            .collect::<Vec<_>>();
+        let preferences = (!presets.is_empty()).then(|| {
+            let selection = presets
+                .iter()
+                .position(|(_, mode)| active.as_ref() == Some(&mode.id));
+            let ids: Vec<_> = presets.iter().map(|(_, mode)| mode.id.clone()).collect();
+            let buttons = presets.iter().map(|(index, mode)| {
+                let (label, tooltip, icon) = preset(&mode.id).expect("preset mode");
+                SegmentItem {
+                    icon: Some(SegmentIcon::Glyph(icon)),
+                    tooltip: Some(tooltip.into()),
+                    disabled: page
+                        .loading
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == &mode.id),
+                    ..SegmentItem::text(("qishui-mode", *index), label)
+                }
+            });
+            segmented_choice(
+                "qishui-preference-selection",
+                selection,
+                PREFERENCE_WIDTH,
+                buttons,
+                cx.listener(move |this, index: &usize, window, cx| {
+                    this.start_qishui_mode(ids[*index].clone(), true, window, cx);
+                }),
+                cx,
+            )
+        });
         let header = v_flex()
             .w_full()
             .flex_shrink_0()
@@ -729,7 +727,7 @@ impl MusicDemo {
                                                 .child(status),
                                         )
                                     })
-                                    .when(!preference_buttons.is_empty(), |title| {
+                                    .when_some(preferences, |title, preferences| {
                                         title.child(
                                             h_flex()
                                                 .items_center()
@@ -740,13 +738,7 @@ impl MusicDemo {
                                                         .text_color(hero_secondary)
                                                         .child("推荐偏好"),
                                                 )
-                                                .child(ui::segmented(
-                                                    "qishui-preference-selection",
-                                                    preference_selection,
-                                                    PREFERENCE_WIDTH,
-                                                    preference_buttons,
-                                                    &p,
-                                                )),
+                                                .child(preferences),
                                         )
                                     }),
                             )

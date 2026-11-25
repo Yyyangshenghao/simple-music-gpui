@@ -26,6 +26,7 @@ mod system_media;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod transport;
 mod ui;
+mod view_components;
 
 use control::Control;
 use domain::position_at_percent;
@@ -687,11 +688,7 @@ impl Drop for MusicDemo {
 
 impl MusicDemo {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("搜索音乐")
-                .clean_on_escape()
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("歌曲、歌单、专辑或歌手"));
         let playlist_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴当前平台的完整歌单链接或数字 ID")
         });
@@ -761,9 +758,7 @@ impl MusicDemo {
                 &search,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    // 工具栏搜索框：获得焦点即进入搜索页，按 Enter 提交。
                     InputEvent::Change => cx.notify(),
-                    InputEvent::Focus => this.open_search_page(window, cx),
                     InputEvent::PressEnter { .. } => this.submit_search(window, cx),
                     _ => {}
                 },
@@ -1620,59 +1615,50 @@ impl MusicDemo {
             return interface::section_status("暂时没有歌单，可返回为你推荐重新加载", None, &p)
                 .into_any_element();
         }
-        let (columns, width) = interface::card_columns(inner);
-        uniform_list(
+        let (columns, width) = view_components::card_columns(inner);
+        view_components::cover_grid(
             "discovery-playlists",
-            count.div_ceil(columns),
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            count,
+            (columns, width),
+            &self.playlists_scroll,
+            move |this, indices, cx| {
                 let items = this.discovery_items.as_deref().unwrap_or_default();
-                range
-                    .map(|row| {
-                        let mut cards = Vec::new();
-                        let start = (row * columns).min(items.len());
-                        let end = (start + columns).min(items.len());
-                        for (offset, playlist) in items[start..end].iter().enumerate() {
-                            let index = start + offset;
-                            let subtitle = match (
-                                playlist.count.filter(|count| *count > 0),
-                                playlist.creator.is_empty(),
-                            ) {
-                                (Some(count), true) => format!("{count} 首"),
-                                (Some(count), false) => {
-                                    format!("{} · {count} 首", playlist.creator)
-                                }
-                                (None, _) => playlist.creator.clone(),
-                            };
-                            cards.push(
-                                this.cover_card(
-                                    ("discovery-playlist", index),
-                                    playlist.cover_url.as_deref(),
-                                    playlist.title.clone().into(),
-                                    subtitle,
-                                    width,
-                                    cx,
-                                )
-                                .on_click(cx.listener({
-                                    let playlist = playlist.clone();
-                                    move |this, _, window, cx| {
-                                        this.open_discovery_playlist(playlist.clone(), window, cx)
-                                    }
-                                })),
-                            );
+                let mut cards = Vec::new();
+                for index in indices {
+                    let Some(playlist) = items.get(index) else {
+                        break;
+                    };
+                    let subtitle = match (
+                        playlist.count.filter(|count| *count > 0),
+                        playlist.creator.is_empty(),
+                    ) {
+                        (Some(count), true) => format!("{count} 首"),
+                        (Some(count), false) => {
+                            format!("{} · {count} 首", playlist.creator)
                         }
-                        h_flex()
-                            .h(px(interface::card_height(width) + interface::GRID_GAP))
-                            .gap(px(interface::GRID_GAP))
-                            .items_start()
-                            .children(cards)
-                    })
-                    .collect::<Vec<_>>()
-            }),
+                        (None, _) => playlist.creator.clone(),
+                    };
+                    cards.push(
+                        this.cover_card(
+                            ("discovery-playlist", index),
+                            playlist.cover_url.as_deref(),
+                            playlist.title.clone().into(),
+                            subtitle,
+                            width,
+                            cx,
+                        )
+                        .on_click(cx.listener({
+                            let playlist = playlist.clone();
+                            move |this, _, window, cx| {
+                                this.open_discovery_playlist(playlist.clone(), window, cx)
+                            }
+                        })),
+                    );
+                }
+                cards
+            },
+            cx,
         )
-        .track_scroll(&self.playlists_scroll)
-        .flex_1()
-        .h_full()
-        .into_any_element()
     }
 
     fn load_playlist(&mut self, more: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2972,25 +2958,27 @@ impl MusicDemo {
         let switchable = !matches!(phase, QrPhase::Loading | QrPhase::Done(_));
         let methods = match target {
             QrTarget::Qq(current) => {
-                let segment = |id: &'static str, method: QqMethod, cx: &mut Context<Self>| {
-                    ui::segment(id, method.scanner(), method == current, 104.0, cx).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            // 取码中与登录成功后的停留期不换码。
-                            if method != current && switchable {
-                                this.start_qr(QrTarget::Qq(method), window, cx);
-                            }
-                        }),
-                    )
-                };
-                Some(ui::segmented(
+                use segment_strip::{SegmentItem, segmented_choice};
+
+                let choices = [
+                    ("qr-method-qq", QqMethod::Qq),
+                    ("qr-method-wechat", QqMethod::Wechat),
+                ];
+                Some(segmented_choice(
                     "qr-method",
-                    Some(if current == QqMethod::Qq { 0 } else { 1 }),
+                    Some(usize::from(current == QqMethod::Wechat)),
                     104.0,
-                    vec![
-                        segment("qr-method-qq", QqMethod::Qq, cx),
-                        segment("qr-method-wechat", QqMethod::Wechat, cx),
-                    ],
-                    &p,
+                    choices.map(|(id, method)| SegmentItem {
+                        disabled: !switchable,
+                        ..SegmentItem::text(id, method.scanner())
+                    }),
+                    cx.listener(move |this, index: &usize, window, cx| {
+                        let method = choices[*index].1;
+                        if method != current {
+                            this.start_qr(QrTarget::Qq(method), window, cx);
+                        }
+                    }),
+                    cx,
                 ))
             }
             _ => None,
@@ -3230,15 +3218,12 @@ impl MusicDemo {
         let p = ui::palette(cx);
         let progress = motion::menu_presence("cookie-dialog", true, window, cx).unwrap_or(1.0);
         let source = self.cookie_source;
-        let segment = |id: &'static str, item: OnlineSource, cx: &mut Context<Self>| {
-            ui::segment(id, item.label(), item == source, 110.0, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.cookie_source = item;
-                    this.cookie_error = None;
-                    cx.notify();
-                },
-            ))
-        };
+        use segment_strip::{SegmentItem, segmented_choice};
+
+        let choices = [
+            ("cookie-netease", OnlineSource::Netease),
+            ("cookie-qq", OnlineSource::Qq),
+        ];
         let card = dialog_card("cookie-dialog", &p)
             .child(dialog_header(
                 ui::glyph("icons/key-round.svg", 16.0)
@@ -3254,15 +3239,17 @@ impl MusicDemo {
                     })),
                 &p,
             ))
-            .child(ui::segmented(
+            .child(segmented_choice(
                 "cookie-source",
                 Some(source.index()),
                 110.0,
-                vec![
-                    segment("cookie-netease", OnlineSource::Netease, cx),
-                    segment("cookie-qq", OnlineSource::Qq, cx),
-                ],
-                &p,
+                choices.map(|(id, item)| SegmentItem::text(id, item.label())),
+                cx.listener(move |this, index: &usize, _, cx| {
+                    this.cookie_source = choices[*index].1;
+                    this.cookie_error = None;
+                    cx.notify();
+                }),
+                cx,
             ))
             .child(
                 v_flex()
@@ -4643,41 +4630,15 @@ impl MusicDemo {
             .collect();
         found.sort_by_key(|candidate| candidate.sort_key());
 
-        // 分段轨道里的来源筛选：整条轨道一层浅底，只有选中项浮起白色半透明胶囊，单行不折行。
-        let chip = |id: ElementId, label: Option<String>, selected: bool, cx: &App| {
-            Control::new(id, cx)
-                .surface(p.hover, p.pressed)
-                .when(selected, |chip| chip.bg(p.selection))
-                .foreground(if selected { p.text } else { p.secondary })
-                .hover_foreground(p.text)
-                .flex_shrink_0()
-                .flex_grow(1.0)
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(14.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .when_some(label, |chip, label| chip.label(label))
-                .toggled(selected)
-        };
-        let mut chips = vec![
-            chip(
-                "lyric-filter-all".into(),
-                Some(format!("全部 {total}")),
-                picker.filter.is_none(),
-                cx,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.lyrics_picker.filter = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }))
-            .into_any_element(),
-        ];
+        use segment_strip::{SegmentIcon, SegmentItem, segmented_choice};
+
+        let mut filters = vec![SegmentItem::text(
+            "lyric-filter-all",
+            format!("全部 {total}"),
+        )];
+        let mut sources = vec![None];
         for (index, (source, result)) in picker.sources.iter().enumerate() {
-            let source = *source;
-            let selected = picker.filter == Some(source);
-            // 平台项只放官方图标：结果数、搜索中与失败原因放在提示和读屏标签里。
+            sources.push(Some(*source));
             let tooltip = match result {
                 SourceResult::Loading => format!("{} · 正在搜索", source.label()),
                 SourceResult::Ready(found) => {
@@ -4685,29 +4646,32 @@ impl MusicDemo {
                 }
                 SourceResult::Failed(error) => format!("{} · 搜索失败：{error}", source.label()),
             };
-            let failed = matches!(result, SourceResult::Failed(_));
-            let chip = chip(("lyric-filter", index).into(), None, selected, cx)
-                .leading(
-                    div()
-                        .flex_shrink_0()
-                        .when(failed, |mark| mark.opacity(0.35))
-                        .child(lyric_source_mark(source, 18.0, &p)),
-                )
-                .accessibility_label(tooltip.clone())
-                .tooltip(tooltip)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.lyrics_picker.filter = Some(source);
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }));
-            // 搜索中的来源轻微呼吸，与结果数、失败一眼区分，且不改变标签宽度。
-            chips.push(if matches!(result, SourceResult::Loading) {
-                chip.pulse(("lyric-filter-loading", index))
-                    .into_any_element()
-            } else {
-                chip.into_any_element()
+            filters.push(SegmentItem {
+                icon: Some(lyric_source_logo(*source).map_or(
+                    SegmentIcon::Glyph("icons/mic-vocal.svg"),
+                    SegmentIcon::Brand,
+                )),
+                tooltip: Some(tooltip.into()),
+                muted: matches!(result, SourceResult::Failed(_)),
+                pending: matches!(result, SourceResult::Loading),
+                ..SegmentItem::text(("lyric-filter", index), "")
             });
         }
+        let selected = sources.iter().position(|source| *source == picker.filter);
+        let filters = ui::with_palette(Some(p), || {
+            segmented_choice(
+                "lyric-filters",
+                selected,
+                64.0,
+                filters,
+                cx.listener(move |this, index: &usize, window, cx| {
+                    this.lyrics_picker.filter = sources[*index];
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+                cx,
+            )
+        });
 
         let origin = self.lyrics.origin.as_ref();
         let auto_subtitle = match origin {
@@ -4896,18 +4860,7 @@ impl MusicDemo {
             self.lyrics_popover_tone(cx),
         )
         .child(header)
-        .child(
-            h_flex()
-                .id("lyric-filters")
-                .w_full()
-                .flex_shrink_0()
-                .p(px(3.0))
-                .gap(px(2.0))
-                .rounded(px(17.0))
-                .bg(p.fill)
-                .overflow_x_scroll()
-                .children(chips),
-        )
+        .child(filters)
         .child(
             v_flex()
                 .id("lyric-versions")
@@ -5718,6 +5671,8 @@ fn open_main_window(cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(16.0), px(14.0))),
         }),
+        // 由工具栏的留白区发起窗口拖动，让 AppKit 把导航上的拖动交给应用。
+        app_owns_titlebar_drag: true,
         // 听歌时常在别的应用里看歌词：窗口不在前台也按显示器刷新率出动画帧，
         // 否则切句跟随被限到 30 帧会明显卡顿。帧只在动画进行时请求，空闲时不增加开销。
         inactive_frame_interval: None,
@@ -5905,19 +5860,23 @@ fn lyric_row_height(size: ui::LyricsSize, translation: bool, romanization: bool)
         * (76.0 + if translation { 50.0 } else { 0.0 } + if romanization { 22.0 } else { 0.0 })
 }
 
+fn lyric_source_logo(source: lyrics::LyricSource) -> Option<&'static str> {
+    match source {
+        lyrics::LyricSource::Netease => Some(interface::source_logo(OnlineSource::Netease)),
+        lyrics::LyricSource::Qq => Some(interface::source_logo(OnlineSource::Qq)),
+        lyrics::LyricSource::Kugou => Some("branding/kugou.png"),
+        lyrics::LyricSource::Qishui => Some("branding/qishui.png"),
+        lyrics::LyricSource::Local => None,
+    }
+}
+
 /// 歌词来源的官方标识：网易云与 QQ 为矢量圆标，酷狗与汽水为官方 App 图标（方图裁成圆形）。
 /// 40pt 前导格里只占一半，与有封面的行同样大小。
 fn lyric_source_mark(source: lyrics::LyricSource, edge: f32, p: &ui::Palette) -> AnyElement {
-    let path = match source {
-        lyrics::LyricSource::Netease => interface::source_logo(OnlineSource::Netease),
-        lyrics::LyricSource::Qq => interface::source_logo(OnlineSource::Qq),
-        lyrics::LyricSource::Kugou => "branding/kugou.png",
-        lyrics::LyricSource::Qishui => "branding/qishui.png",
-        lyrics::LyricSource::Local => {
-            return ui::glyph("icons/mic-vocal.svg", edge * 0.4)
-                .text_color(p.secondary)
-                .into_any_element();
-        }
+    let Some(path) = lyric_source_logo(source) else {
+        return ui::glyph("icons/mic-vocal.svg", edge * 0.4)
+            .text_color(p.secondary)
+            .into_any_element();
     };
     let size = if edge > 20.0 { edge * 0.5 } else { edge };
     img(path)
@@ -6080,7 +6039,7 @@ mod ui_tests {
                 let tile = window.find(("recommend", 0usize)).bounds().size;
                 assert_eq!(
                     tile.height,
-                    px(crate::interface::card_height(f32::from(tile.width)))
+                    px(crate::view_components::card_height(f32::from(tile.width)))
                 );
                 let columns: usize = if dimensions.0 > 1000.0 { 7 } else { 4 };
                 assert!(window.try_find(("recommend", columns * 2 - 1)).is_some());
@@ -6917,6 +6876,9 @@ mod ui_tests {
         cx.update_window(handle, |_, window, cx| {
             super::ui::InterfaceStyle::LiquidGlass.select(window, cx);
             window.render_frame(cx);
+            let drag_area = window.find("window-drag-area").bounds();
+            assert!(window.find("search-tab").bounds().right() <= drag_area.left());
+            assert!(drag_area.size.width > px(0.0));
             let from = window.find("explore").bounds().center();
             let to = window.find("library").bounds().center();
             let mid = gpui_kit::point(from.x + (to.x - from.x) * 0.62, from.y + px(36.0));
@@ -6997,6 +6959,65 @@ mod ui_tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!((window.find(indicator).bounds().center().x - to).abs() < px(1.0));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn content_segments_follow_the_same_style_and_keep_their_selection(cx: &mut TestAppContext) {
+        use super::ui::InterfaceStyle;
+
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            cx.set_reduce_motion(true);
+            window.render_frame(cx);
+            window.click("library", cx);
+            window.render_frame(cx);
+            window.click("collected", cx);
+            window.render_frame(cx);
+            window.click("collection-albums", cx);
+            window.render_frame(cx);
+
+            let library = ("library-tab-indicator", 0u32);
+            let collection = ("collection-tab-indicator", 0u32);
+            let options = [
+                (library, "playlists", "collected"),
+                (collection, "collection-playlists", "collection-albums"),
+            ];
+            for (_, previous, selection) in options {
+                assert_eq!(
+                    window.find(previous).bounds().right(),
+                    window.find(selection).bounds().left()
+                );
+            }
+            let top_height = window.find("library").bounds().size.height;
+            InterfaceStyle::LiquidGlass.select(window, cx);
+            window.render_frame(cx);
+            for (indicator, previous, selection) in options {
+                let lens = window.find(indicator).bounds();
+                let target = window.find(selection).bounds();
+                assert!(target.left() > window.find(previous).bounds().right());
+                assert!((lens.center().x - target.center().x).abs() <= px(1.0));
+            }
+            assert_eq!(window.find("library").bounds().size.height, top_height);
+            assert!(view.read(cx).filter == Filter::Collected);
+            assert!(view.read(cx).library_albums);
+
+            InterfaceStyle::Minimal.select(window, cx);
+            window.render_frame(cx);
+            for (_, previous, selection) in options {
+                assert_eq!(
+                    window.find(previous).bounds().right(),
+                    window.find(selection).bounds().left()
+                );
+            }
+            assert!(view.read(cx).library_albums);
         })
         .unwrap();
     }
@@ -7096,7 +7117,7 @@ mod ui_tests {
             assert_eq!(mask.origin.x, window.find("main").bounds().origin.x);
             assert!(mask.origin.x > window.find("deck").bounds().right());
             assert_eq!(mask.size.width, px(0.0));
-            assert!(window.find("search").visible());
+            assert!(window.find("search-tab").visible());
         })
         .unwrap();
 
@@ -7110,7 +7131,7 @@ mod ui_tests {
             assert!(mask.size.width > px(0.0) && mask.right() < lyrics.right());
             window.press("shift-tab", cx);
             assert!(view.read(cx).focus.is_focused(window));
-            window.click("search", cx);
+            window.click("search-tab", cx);
             assert!(view.read(cx).lyrics_open);
         })
         .unwrap();
@@ -7121,7 +7142,7 @@ mod ui_tests {
             window.render_frame(cx);
             let mask = window.find("lyrics-reveal-mask").bounds();
             assert_eq!(mask, window.find("lyrics-view").bounds());
-            assert!(window.try_find("search").is_none());
+            assert!(window.try_find("search-tab").is_none());
             window.click("lyrics-settings", cx);
             assert!(view.read(cx).lyrics_settings_open);
             // 设置浮层打开时点外部（包括收起按钮）只关闭浮层，再点才收起歌词。
@@ -7141,7 +7162,7 @@ mod ui_tests {
             let lyrics = window.find("lyrics-view").bounds();
             assert_eq!(mask.origin, lyrics.origin);
             assert!(mask.size.width > px(0.0) && mask.right() < lyrics.right());
-            assert!(window.find("search").visible());
+            assert!(window.find("search-tab").visible());
             window.click("cover-lyrics", cx);
             assert!(view.read(cx).lyrics_open);
             assert_eq!(window.find("lyrics-reveal-mask").bounds(), mask);
@@ -7162,7 +7183,7 @@ mod ui_tests {
             window.render_frame(cx);
             assert!(window.try_find("lyrics-reveal-mask").is_none());
             assert!(!view.read(cx).lyrics_settings_open);
-            assert!(window.find("search").visible());
+            assert!(window.find("search-tab").visible());
         })
         .unwrap();
     }
@@ -7231,7 +7252,7 @@ mod ui_tests {
             let play = window.find("play-pause").bounds();
             assert!(!view.read(cx).lyrics_open);
             assert!(window.find("explore-scroll").visible());
-            assert!(window.find("search").visible());
+            assert!(window.find("search-tab").visible());
             let scroll = &view.read(cx).home_feed.scroll;
             scroll.set_offset(gpui_kit::point(px(0.0), px(-40.0)));
             window.render_frame(cx);
@@ -7251,7 +7272,7 @@ mod ui_tests {
             assert_eq!(window.find("deck").bounds(), deck);
             assert_eq!(window.find("cover-lyrics").bounds(), cover);
             assert_eq!(window.find("play-pause").bounds(), play);
-            assert!(window.try_find("search").is_none());
+            assert!(window.try_find("search-tab").is_none());
             assert!(window.try_find("account").is_none());
             assert!(window.try_find("explore-scroll").is_none());
             let main = window.find("main").bounds();
@@ -7304,7 +7325,7 @@ mod ui_tests {
             assert!(!view.read(cx).lyrics_open);
             assert!(window.find("queue-body").visible());
             assert!(window.find("explore-scroll").visible());
-            assert!(window.find("search").visible());
+            assert!(window.find("search-tab").visible());
             assert_eq!(view.read(cx).home_feed.scroll.offset(), scrolled);
             assert_eq!(
                 view.read(cx)
@@ -7439,6 +7460,28 @@ mod ui_tests {
             assert_eq!(view.read(cx).playback_state.volume, 0.0);
             window.click("mute", cx);
             assert_eq!(view.read(cx).playback_state.volume, 0.35);
+            let mut volume = window.within("volume-zone");
+            let track = volume.find("slider-bar-container").bounds();
+            assert_eq!(track.size.height, px(28.0));
+            volume.click_at(
+                "slider-bar-container",
+                gpui_kit::point(track.size.width * 0.5, track.size.height * 0.5),
+                cx,
+            );
+            assert_eq!(view.read(cx).volume.read(cx).value().end(), 50.0);
+            window.drag(
+                track.center(),
+                gpui_kit::point(track.left() + track.size.width * 0.8, track.top() - px(8.0)),
+                cx,
+            );
+            assert_eq!(view.read(cx).volume.read(cx).value().end(), 80.0);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(view.read(cx).playback_state.volume, 0.8);
+            window.click("mute", cx);
+            window.click("mute", cx);
+            assert_eq!(view.read(cx).playback_state.volume, 0.8);
             // 破坏性动作要二次确认：第一下只进入确认，取消后队列不变。
             window.click("clear-queue", cx);
             assert_eq!(view.read(cx).playback_state.queue.len(), 2);
@@ -8004,6 +8047,9 @@ mod ui_tests {
             for index in 0..3usize {
                 window.find(("lyric-version", index));
             }
+            super::ui::InterfaceStyle::LiquidGlass.select(window, cx);
+            window.render_frame(cx);
+            window.find(("lyric-filters", 0u32));
             // 失败的来源可单独查看原因，此时没有可选版本。
             window.click(("lyric-filter", 0usize), cx);
             window.render_frame(cx);

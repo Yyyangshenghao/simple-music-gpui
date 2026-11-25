@@ -295,7 +295,9 @@ impl MusicDemo {
             || self.user_playlists_open
             || self.discovery_items.is_some()
             || (self.page == Page::Explore && self.home)
-            || (self.page == Page::Search && self.search_page.query.is_empty()))
+            || (self.page == Page::Search
+                && (self.search_page.query.is_empty()
+                    || self.search_page.kind != crate::providers::SearchKind::Songs)))
     }
 
     /// 当前页面列表里正在播放的那一行。
@@ -313,8 +315,13 @@ impl MusicDemo {
             return;
         };
         if let Some(row) = self.current_row(cx) {
-            self.tracks_scroll
-                .scroll_to_item(row, ScrollStrategy::Center);
+            let scroll = if self.page == Page::Search {
+                self.search_page
+                    .scroll(self.search_page.source, self.search_page.kind)
+            } else {
+                &self.tracks_scroll
+            };
+            scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
         self.queue_scroll
             .scroll_to_item(current, ScrollStrategy::Center);
@@ -350,19 +357,16 @@ impl MusicDemo {
         )
     }
 
-    /// 页面内容换了（换页、换歌单、新的搜索）就回到列表顶部，共用的滚动句柄不带着旧位置。
+    /// 普通曲目列表换页或换歌单时回到顶部；搜索使用独立的滚动句柄。
     pub(crate) fn sync_list_scroll(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (self.page as u8, self.filter as u8, self.home).hash(&mut hasher);
-        (self.search_page.source == OnlineSource::Netease).hash(&mut hasher);
-        self.search_page.kind.index().hash(&mut hasher);
         self.playlist
             .as_ref()
             .map(|page| page.title.as_str())
             .hash(&mut hasher);
         self.discovery_title.hash(&mut hasher);
-        self.search_page.query.hash(&mut hasher);
         let identity = hasher.finish();
         if std::mem::replace(&mut self.list_identity, identity) != identity {
             self.tracks_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -451,6 +455,8 @@ mod tests {
 
             // 输入框聚焦时空格只是文字。
             let session = view.read(cx).playback_state.session;
+            window.click("search-tab", cx);
+            window.render_frame(cx);
             window.click("search", cx);
             window.press("space", cx);
             view.update(cx, |view, cx| view.receive_playback(window, cx));
@@ -698,6 +704,8 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             with_queue(&view, window, cx);
             window.render_frame(cx);
+            window.click("search-tab", cx);
+            window.render_frame(cx);
             window.click("search", cx);
             window.render_frame(cx);
             window.click("cover-lyrics", cx);
@@ -728,6 +736,8 @@ mod tests {
         let (handle, view) = open(cx);
         cx.update_window(handle, |_, window, cx| {
             with_queue(&view, window, cx);
+            window.render_frame(cx);
+            window.click("search-tab", cx);
             window.render_frame(cx);
             window.click("search", cx);
             window.render_frame(cx);

@@ -4,6 +4,7 @@
 //! 静止后不请求帧；业务操作仍交给既有协调方法，动画值不参与播放、账号或持久化判断。
 use crate::artwork::ArtworkSize;
 use crate::ui::InterfaceStyle;
+use crate::view_components::{GRID_GAP, card_columns, card_height, card_skeleton};
 use crate::*;
 use gpui_kit::component::WindowExt as _;
 
@@ -31,8 +32,6 @@ pub(crate) const HEADER_GAP: f32 = 16.0;
 pub(crate) const SECTION_GAP: f32 = 32.0;
 /// 分区标题到内容。
 pub(crate) const SECTION_HEAD_GAP: f32 = 12.0;
-/// 网格与并排卡片的间距。
-pub(crate) const GRID_GAP: f32 = 16.0;
 /// 边长 44 以下的封面、菜单项。
 /// 歌词工具列：距歌词区左缘的距离、玻璃条内边距，以及浮层的左边界（工具列右侧再留 10）。
 pub(crate) const LYRICS_RAIL_INSET: f32 = 14.0;
@@ -47,11 +46,6 @@ pub(crate) const RADIUS_SM: f32 = 8.0;
 pub(crate) const RADIUS_MD: f32 = 12.0;
 /// 精选卡与引导卡。
 pub(crate) const RADIUS_LG: f32 = 16.0;
-
-/// 封面卡的最小宽度；列数由它与网格间距决定。
-const CARD_MIN: f32 = 144.0;
-/// 封面下的文字区：8 间距、两行标题 34、2 间距、一行说明 16。
-const CARD_TEXT: f32 = 60.0;
 
 #[derive(Default)]
 pub(crate) struct HomeFeed {
@@ -417,53 +411,6 @@ fn bare_card(id: impl Into<ElementId>, cx: &App) -> Button {
         .custom(ButtonCustomVariant::new(cx))
         .group("card")
         .p_0()
-}
-
-/// 按宽度计算一行封面卡的列数与卡宽：2～7 列，卡宽平分剩余宽度并取整。
-/// 不取整时各卡宽之和可能因浮点误差略超一行，最后一张会被换到下一行。
-pub(crate) fn card_columns(inner: f32) -> (usize, f32) {
-    let columns = ((inner + GRID_GAP) / (CARD_MIN + GRID_GAP))
-        .floor()
-        .clamp(2.0, 7.0) as usize;
-    let width = ((inner - GRID_GAP * (columns - 1) as f32) / columns as f32).floor();
-    (columns, width)
-}
-
-/// 封面卡高度：正方形封面加固定的文字区，标题不足两行也保留两行，整行等高。
-pub(crate) fn card_height(width: f32) -> f32 {
-    width + CARD_TEXT
-}
-
-/// 封面卡骨架：与真实卡片等尺寸，只在读取期间呼吸；不可聚焦、不可点击。
-pub(crate) fn card_skeleton(id: (&'static str, usize), width: f32, p: &ui::Palette) -> AnyElement {
-    v_flex()
-        .id(id)
-        .test_support()
-        .w(px(width))
-        .h(px(card_height(width)))
-        .flex_shrink_0()
-        .child(div().size(px(width)).rounded(px(RADIUS_MD)).bg(p.fill))
-        .child(
-            div()
-                .mt(px(12.0))
-                .w(relative(0.8))
-                .h(px(12.0))
-                .rounded(px(4.0))
-                .bg(p.fill),
-        )
-        .child(
-            div()
-                .mt(px(8.0))
-                .w(relative(0.4))
-                .h(px(12.0))
-                .rounded(px(4.0))
-                .bg(p.fill),
-        )
-        .pulse(ElementId::NamedInteger(
-            format!("{}-pulse", id.0).into(),
-            id.1 as u64,
-        ))
-        .into_any_element()
 }
 
 /// 曲目行骨架：与曲目行等高，列位置一致。
@@ -869,7 +816,7 @@ impl MusicDemo {
         if self.page == Page::Search {
             if self.search_page.source != source {
                 self.search_page.source = source;
-                self.library_source = source;
+                self.track_menu = None;
                 self.rebuild_track_list();
                 cx.notify();
             }
@@ -1287,57 +1234,62 @@ impl MusicDemo {
             )
     }
 
-    /// 顶部玻璃分段导航：只区分“为你推荐”和“资料库”两个一级区域，指示器滑到当前区域；
-    /// 搜索由工具栏尾部的搜索框进入，处于搜索页时两段都不选中。
+    /// 顶部玻璃分段导航：指示器在推荐、资料库和搜索之间滑动。
     fn nav_bar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        use crate::segment_strip::{
+            LENS_GAP, LENS_PADDING, LensContent, SegmentItem, SegmentStrip,
+        };
+
+        const ITEM_HEIGHT: f32 = 28.0;
+        const LABEL_SIZE: f32 = 13.0;
         let p = ui::palette(cx);
-        // 最小窗口宽度下收窄分段，避免与搜索框、平台和账号控件挤出工具栏。
+        // 最小窗口宽度下收窄分段，给平台与账号控件留出空间。
         let item_width = if compact { 72.0 } else { 84.0 };
-        let items: [(&'static str, &'static str, Page); 2] = [
+        let items = [
             ("explore", "为你推荐", Page::Explore),
             ("library", "资料库", Page::Library),
+            ("search-tab", "搜索", Page::Search),
         ];
         let selected = items.iter().position(|(_, _, page)| *page == self.page);
         let mut buttons = Vec::new();
-        for (index, (id, label, _)) in items.into_iter().enumerate() {
+        for (index, (id, label, page)) in items.into_iter().enumerate() {
             let active = selected == Some(index);
             buttons.push(
                 Control::new(id, cx)
-                    .when(active && !p.liquid, |item| {
-                        item.surface(p.hover.opacity(0.5), p.pressed)
-                    })
-                    // 流体玻璃顶栏照原版：选中项是实心强调色胶囊，文字反色。
-                    .foreground(match (active, p.liquid) {
-                        (true, true) => p.on_accent,
-                        (true, false) => p.text,
-                        _ => p.secondary,
-                    })
-                    .hover_foreground(if active && p.liquid {
-                        p.on_accent
-                    } else {
-                        p.text
-                    })
                     .w(px(item_width))
-                    .h(px(28.0))
-                    .rounded(px(if p.liquid { 14.0 } else { 8.0 }))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .child(label),
+                    .h(px(ITEM_HEIGHT))
+                    .rounded(px(if p.liquid { ITEM_HEIGHT / 2.0 } else { 8.0 }))
+                    .when_else(
+                        p.liquid,
+                        |item| item.surface(transparent_black(), transparent_black()),
+                        |item| {
+                            item.when(active, |item| item.surface(p.hover.opacity(0.5), p.pressed))
+                                .foreground(if active { p.text } else { p.secondary })
+                                .hover_foreground(p.text)
+                                .text_size(px(LABEL_SIZE))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .label(label)
+                        },
                     )
                     .accessibility_label(label)
+                    .when(page == Page::Search, |button| {
+                        button.tooltip(shortcuts::hint("搜索", "F"))
+                    })
                     .toggled(active),
             );
         }
-        crate::segment_strip::SegmentStrip {
+        SegmentStrip {
             id: "nav-indicator",
             track: ui::glass(
-                h_flex().p(px(2.0)).flex_shrink_0(),
+                h_flex().flex_shrink_0().when_else(
+                    p.liquid,
+                    |track| track.p(px(LENS_PADDING)).gap(px(LENS_GAP)),
+                    |track| track.p(px(2.0)),
+                ),
                 &p,
                 if p.liquid { 999.0 } else { 10.0 },
             ),
@@ -1345,18 +1297,30 @@ impl MusicDemo {
             selected,
             palette: p,
             buttons,
-            lens: None,
-            select: cx.listener(move |this, index: &usize, _, cx| match items[*index].2 {
-                Page::Explore => this.open_explore(cx),
-                _ => this.open_library(cx),
+            lens: p.liquid.then(|| {
+                LensContent::new(
+                    items
+                        .into_iter()
+                        .map(|(id, label, _)| SegmentItem::text(id, label))
+                        .collect(),
+                    ITEM_HEIGHT,
+                    LABEL_SIZE,
+                )
             }),
+            select: cx.listener(
+                move |this, index: &usize, window, cx| match items[*index].2 {
+                    Page::Explore => this.open_explore(cx),
+                    Page::Library => this.open_library(cx),
+                    Page::Search => this.open_search_page(false, window, cx),
+                },
+            ),
         }
         .into_any_element()
     }
 
     /// 资料库内的二级分段；收藏内部再区分歌单与专辑。
     fn library_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
+        use crate::segment_strip::{SegmentIcon, SegmentItem, segmented_choice};
         let items: [(&'static str, &'static str, &'static str, Filter); 4] = [
             (
                 "playlists",
@@ -1387,72 +1351,19 @@ impl MusicDemo {
         let selected = items
             .iter()
             .position(|(_, _, _, filter)| origin == Some(*filter));
-        let select =
-            cx.listener(move |this, index: &usize, _, cx| this.open_section(items[*index].3, cx));
-        if p.liquid {
-            use crate::segment_strip::{LENS_GAP, LENS_PADDING, LensContent, SegmentStrip};
-
-            const TAB_WIDTH: f32 = 64.0;
-            const TAB_HEIGHT: f32 = 47.0;
-            return SegmentStrip {
-                id: "library-tab-indicator",
-                track: h_flex()
-                    .flex_shrink_0()
-                    .p(px(LENS_PADDING))
-                    .gap(px(LENS_GAP))
-                    .rounded_full()
-                    .bg(p.fill)
-                    .border_1()
-                    .border_color(p.separator),
-                selected,
-                width: TAB_WIDTH,
-                palette: p,
-                buttons: items
-                    .into_iter()
-                    .map(|(id, label, _, filter)| {
-                        Control::new(id, cx)
-                            .surface(gpui_kit::transparent_black(), gpui_kit::transparent_black())
-                            .w(px(TAB_WIDTH))
-                            .h(px(TAB_HEIGHT))
-                            .rounded_full()
-                            .accessibility_label(label)
-                            .toggled(origin == Some(filter))
-                    })
-                    .collect(),
-                lens: Some(LensContent {
-                    items: items
-                        .iter()
-                        .map(|(_, label, icon, _)| (*icon, *label))
-                        .collect(),
-                    height: TAB_HEIGHT,
-                    font: 11.0,
-                    icon: 20.0,
-                }),
-                select,
-            }
-            .into_any_element();
-        }
-        const TAB_WIDTH: f32 = 76.0;
-        crate::segment_strip::SegmentStrip {
-            id: "library-tab-indicator",
-            track: h_flex()
-                .flex_shrink_0()
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(p.fill),
+        segmented_choice(
+            "library-tab-indicator",
             selected,
-            width: TAB_WIDTH,
-            palette: p,
-            buttons: items
-                .into_iter()
-                .map(|(id, label, _, filter)| {
-                    ui::segment(id, label, origin == Some(filter), TAB_WIDTH, cx)
-                })
-                .collect(),
-            lens: None,
-            select,
-        }
-        .into_any_element()
+            64.0,
+            items.map(|(id, label, icon, _)| SegmentItem {
+                icon: Some(SegmentIcon::Glyph(icon)),
+                ..SegmentItem::text(id, label)
+            }),
+            cx.listener(move |this, index: &usize, _, cx| {
+                this.open_section(items[*index].3, cx);
+            }),
+            cx,
+        )
     }
 
     /// 平台分段控件：只在探索、搜索与歌单/收藏页出现；窄窗保留汽水文字，另外两项收为平台标识。
@@ -1622,8 +1533,25 @@ impl MusicDemo {
                     ),
             )
             .child(self.nav_bar(compact, cx))
-            .child(div().flex_1())
-            .child(self.toolbar_search(compact, cx))
+            .child(
+                div()
+                    .id("window-drag-area")
+                    .test_support()
+                    .flex_1()
+                    .h_full()
+                    .when(cfg!(target_os = "macos"), |region| {
+                        region.on_mouse_down(MouseButton::Left, |event, window, _| {
+                            if window.is_fullscreen() {
+                                return;
+                            }
+                            match event.click_count {
+                                1 => window.start_window_move(),
+                                2 => window.titlebar_double_click(),
+                                _ => {}
+                            }
+                        })
+                    }),
+            )
             // 最近播放与本地音乐不分平台：保留分段的占位宽度，工具栏右侧不跳动。
             .child(self.source_picker(compact, cx).unwrap_or_else(|| {
                 div()
@@ -1741,37 +1669,6 @@ impl MusicDemo {
                     })),
             )
         });
-    }
-
-    /// 工具栏尾部的搜索框：获得焦点即进入搜索页（空状态为最近搜索与热搜），Enter 提交，
-    /// Esc 清空。搜索是目的明确的操作，不与推荐、资料库并列成一级分段。
-    fn toolbar_search(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let p = ui::palette(cx);
-        let active = self.page == Page::Search;
-        ui::field_frame(
-            div()
-                .w(px(if compact { 168.0 } else { 232.0 }))
-                .flex_shrink_0(),
-            Input::new(&self.search)
-                .id("search")
-                .h(px(30.0))
-                .border_color(if active { p.accent } else { p.separator })
-                .text_size(px(13.0))
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .size(px(14.0))
-                        .text_color(if active { p.text } else { p.secondary }),
-                )
-                .cleanable(true),
-            8.0,
-            &p,
-        )
-        .id("toolbar-search-field")
-        .tooltip(|window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(shortcuts::hint("搜索音乐", "F"))
-                .build(window, cx)
-        })
-        .into_any_element()
     }
 
     pub(crate) fn source_badge(&self, source: OnlineSource, cx: &App) -> AnyElement {
@@ -2771,68 +2668,39 @@ impl MusicDemo {
                     })),
             )
             .when_some(menu, |control, progress| {
-                control.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .top(px(30.0))
-                            .right_0()
-                            .child(motion::menu_frame(
-                                ui::popover(
-                                    v_flex()
-                                        .id("library-sort-menu")
-                                        .occlude()
-                                        .min_w(px(140.0))
-                                        .p(px(4.0))
-                                        .gap(px(2.0)),
-                                    &p,
-                                )
-                                .children(
-                                    [TrackSort::Added, TrackSort::Title, TrackSort::Artist]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(index, sort)| {
-                                            let selected = self.track_sort == sort;
-                                            Control::new(("library-sort-option", index), cx)
-                                                .w_full()
-                                                .h(px(26.0))
-                                                .justify_start()
-                                                .px(px(8.0))
-                                                .rounded(px(6.0))
-                                                .child(
-                                                    h_flex()
-                                                        .gap(px(6.0))
-                                                        .child(div().w(px(14.0)).when(
-                                                            selected,
-                                                            |mark| {
-                                                                mark.child(
-                                                                    Icon::new(IconName::Check)
-                                                                        .size(px(13.0)),
-                                                                )
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(13.0))
-                                                                .child(sort.label()),
-                                                        ),
-                                                )
-                                                .toggled(selected)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.track_sort != sort {
-                                                        this.track_sort = sort;
-                                                        this.rebuild_track_list();
-                                                    }
-                                                    this.library_sort_open = false;
-                                                    cx.notify();
-                                                }))
-                                        }),
-                                ),
-                                progress,
-                            )),
-                    )
-                    .with_priority(2),
-                )
+                control.child(view_components::anchored_menu(
+                    view_components::menu_panel("library-sort-menu", &p)
+                        .min_w(px(140.0))
+                        .children(
+                            [TrackSort::Added, TrackSort::Title, TrackSort::Artist]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, sort)| {
+                                    let selected = self.track_sort == sort;
+                                    view_components::menu_item(
+                                        ("library-sort-option", index),
+                                        sort.label(),
+                                        cx,
+                                    )
+                                    .leading(div().w(px(14.0)).when(selected, |mark| {
+                                        mark.child(Icon::new(IconName::Check).size(px(13.0)))
+                                    }))
+                                    .toggled(selected)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.track_sort != sort {
+                                                this.track_sort = sort;
+                                                this.rebuild_track_list();
+                                            }
+                                            this.library_sort_open = false;
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                        ),
+                    30.0,
+                    progress,
+                ))
             })
             .into_any_element()
     }
@@ -2873,78 +2741,56 @@ impl MusicDemo {
                     })),
             )
             .when_some(menu, |control, progress| {
-                control.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .top(px(30.0))
-                            .right_0()
-                            .child(motion::menu_frame(
-                                ui::popover(
-                                    v_flex()
-                                        .id("library-add-menu")
-                                        .occlude()
-                                        .min_w(px(140.0))
-                                        .p(px(4.0))
-                                        .gap(px(2.0)),
-                                    &p,
-                                )
-                                .children(
-                                    [(true, "添加文件夹…"), (false, "添加文件…")]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(index, (folders, label))| {
-                                            Control::new(("library-add-option", index), cx)
-                                                .w_full()
-                                                .h(px(26.0))
-                                                .justify_start()
-                                                .px(px(8.0))
-                                                .rounded(px(RADIUS_XS))
-                                                .child(div().text_size(px(13.0)).child(label))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.library_add_open = false;
-                                                        this.import_kind(folders, window, cx);
-                                                    },
-                                                ))
-                                        }),
-                                ),
-                                progress,
-                            )),
-                    )
-                    .with_priority(2),
-                )
+                control.child(view_components::anchored_menu(
+                    view_components::menu_panel("library-add-menu", &p)
+                        .min_w(px(140.0))
+                        .children(
+                            [(true, "添加文件夹…"), (false, "添加文件…")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (folders, label))| {
+                                    view_components::menu_item(
+                                        ("library-add-option", index),
+                                        label,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.library_add_open = false;
+                                            this.import_kind(folders, window, cx);
+                                        },
+                                    ))
+                                }),
+                        ),
+                    30.0,
+                    progress,
+                ))
             })
             .into_any_element()
     }
 
     fn collection_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        const TAB_WIDTH: f32 = 52.0;
-        let p = ui::palette(cx);
-        h_flex()
-            .child(ui::segmented(
-                "collection-tab-indicator",
-                Some(usize::from(self.library_albums)),
-                TAB_WIDTH,
-                [
-                    (false, "collection-playlists", "歌单"),
-                    (true, "collection-albums", "专辑"),
-                ]
-                .into_iter()
-                .map(|(albums, id, label)| {
-                    ui::segment(id, label, self.library_albums == albums, TAB_WIDTH, cx).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.library_albums = albums;
-                            this.playlists_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                            this.ensure_library_shelf(cx);
-                            cx.notify();
-                        }),
-                    )
-                })
-                .collect(),
-                &p,
-            ))
-            .into_any_element()
+        use crate::segment_strip::{SegmentItem, segmented_choice};
+
+        segmented_choice(
+            "collection-tab-indicator",
+            Some(usize::from(self.library_albums)),
+            52.0,
+            [
+                SegmentItem::text("collection-playlists", "歌单"),
+                SegmentItem::text("collection-albums", "专辑"),
+            ],
+            cx.listener(|this, index: &usize, _, cx| {
+                let albums = *index == 1;
+                if this.library_albums != albums {
+                    this.library_albums = albums;
+                    this.playlists_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.ensure_library_shelf(cx);
+                    cx.notify();
+                }
+            }),
+            cx,
+        )
     }
 
     fn ensure_library_albums(&mut self, cx: &mut Context<Self>) {
@@ -3208,14 +3054,12 @@ impl MusicDemo {
         });
         let Some(matched) = matched.filter(|matched| matched.total > 0) else {
             if shelf.is_some_and(|shelf| shelf.loading) {
-                return h_flex()
-                    .flex_wrap()
-                    .gap(px(GRID_GAP))
-                    .children(
-                        (0..columns * 2)
-                            .map(|index| card_skeleton(("album-skeleton", index), tile_width, &p)),
-                    )
-                    .into_any_element();
+                return view_components::cover_grid_skeleton(
+                    "album-skeleton",
+                    2,
+                    (columns, tile_width),
+                    &p,
+                );
             }
             return match shelf.and_then(|shelf| shelf.error.clone()) {
                 Some(error) => empty_state(
@@ -3242,82 +3086,71 @@ impl MusicDemo {
         let body = if matched.is_empty() {
             self.library_no_match("专辑", cx)
         } else {
-            uniform_list(
+            view_components::cover_grid(
                 "library-album-grid",
-                matched.len().div_ceil(columns),
-                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .map(|row| {
-                            let mut cards = Vec::new();
-                            if let Some(shelf) = this.album_shelf.as_ref().filter(|shelf| {
-                                shelf.source == this.library_source
-                                    && shelf.epoch == this.providers.epoch(this.library_source)
-                            }) {
-                                for index in
-                                    matched.iter().copied().skip(row * columns).take(columns)
-                                {
-                                    let Some(album) = shelf.albums.get(index) else {
-                                        continue;
-                                    };
-                                    let source = shelf.source;
-                                    let id = album.id.clone();
-                                    let (title, artist, cover, count) = (
-                                        album.title.clone(),
-                                        album.artist.clone(),
-                                        album.cover_url.clone(),
-                                        album.count,
-                                    );
-                                    cards.push(
-                                        this.cover_card(
-                                            ("library-album", index),
-                                            album.cover_url.as_deref(),
-                                            album.title.clone().into(),
-                                            album.count.map_or_else(
-                                                || album.artist.clone(),
-                                                |count| {
-                                                    if album.artist.is_empty() {
-                                                        format!("{count} 首")
-                                                    } else {
-                                                        format!("{} · {count} 首", album.artist)
-                                                    }
-                                                },
-                                            ),
-                                            tile_width,
+                matched.len(),
+                (columns, tile_width),
+                &self.playlists_scroll,
+                move |this, indices, cx| {
+                    let mut cards = Vec::new();
+                    if let Some(shelf) = this.album_shelf.as_ref().filter(|shelf| {
+                        shelf.source == this.library_source
+                            && shelf.epoch == this.providers.epoch(this.library_source)
+                    }) {
+                        for index in indices.filter_map(|slot| matched.get(slot).copied()) {
+                            let Some(album) = shelf.albums.get(index) else {
+                                continue;
+                            };
+                            let source = shelf.source;
+                            let id = album.id.clone();
+                            let (title, artist, cover, count) = (
+                                album.title.clone(),
+                                album.artist.clone(),
+                                album.cover_url.clone(),
+                                album.count,
+                            );
+                            cards.push(
+                                this.cover_card(
+                                    ("library-album", index),
+                                    album.cover_url.as_deref(),
+                                    album.title.clone().into(),
+                                    album.count.map_or_else(
+                                        || album.artist.clone(),
+                                        |count| {
+                                            if album.artist.is_empty() {
+                                                format!("{count} 首")
+                                            } else {
+                                                format!("{} · {count} 首", album.artist)
+                                            }
+                                        },
+                                    ),
+                                    tile_width,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_library_album(
+                                            source,
+                                            id.clone(),
+                                            CollectionPreview {
+                                                kind: "专辑",
+                                                title: title.clone(),
+                                                creator: artist.clone(),
+                                                cover_url: cover.clone(),
+                                                count,
+                                            },
+                                            window,
                                             cx,
                                         )
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.open_library_album(
-                                                    source,
-                                                    id.clone(),
-                                                    CollectionPreview {
-                                                        kind: "专辑",
-                                                        title: title.clone(),
-                                                        creator: artist.clone(),
-                                                        cover_url: cover.clone(),
-                                                        count,
-                                                    },
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
-                                    );
-                                }
-                            }
-                            h_flex()
-                                .h(px(card_height(tile_width) + GRID_GAP))
-                                .gap(px(GRID_GAP))
-                                .items_start()
-                                .children(cards)
-                        })
-                        .collect::<Vec<_>>()
-                }),
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                    cards
+                },
+                cx,
             )
-            .track_scroll(&self.playlists_scroll)
-            .flex_1()
-            .h_full()
-            .into_any_element()
         };
         v_flex()
             .flex_1()
@@ -3542,14 +3375,7 @@ impl MusicDemo {
             self.library_no_match("歌单", cx)
         } else if items.is_empty() && loading {
             // 读取骨架：仅在读取期间呼吸，结束即停止；减少动态时为静态。
-            h_flex()
-                .flex_wrap()
-                .gap(px(GRID_GAP))
-                .children(
-                    (0..columns * 2)
-                        .map(|index| card_skeleton(("library-skeleton", index), tile_width, &p)),
-                )
-                .into_any_element()
+            view_components::cover_grid_skeleton("library-skeleton", 2, (columns, tile_width), &p)
         } else if items.is_empty() {
             match shelf.and_then(|shelf| shelf.error.clone()) {
                 Some(error) => empty_state(
@@ -3585,77 +3411,67 @@ impl MusicDemo {
                 .into_any_element(),
             }
         } else {
-            let rows = items.len().div_ceil(columns);
-            uniform_list(
+            view_components::cover_grid(
                 "library-shelf-grid",
-                rows,
-                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                items.len(),
+                (columns, tile_width),
+                &self.playlists_scroll,
+                move |this, indices, cx| {
                     let source = this.library_source;
-                    range
-                        .map(|row| {
-                            let mut cards = Vec::new();
-                            for index in items.iter().skip(row * columns).take(columns) {
-                                let Some(item) = this
-                                    .library_shelf
-                                    .as_ref()
-                                    .and_then(|shelf| shelf.playlists.get(*index))
-                                else {
-                                    continue;
-                                };
-                                let id = item.id.clone();
-                                let cover = item.cover_url.clone();
-                                let title = item.title.clone();
-                                let (creator, count) = (item.creator.clone(), item.count);
-                                let (preview_title, preview_cover) = (title.clone(), cover.clone());
-                                let subtitle = match (item.count, item.subscribed) {
-                                    (Some(count), true) if !item.creator.is_empty() => {
-                                        format!("{} · {count} 首", item.creator)
-                                    }
-                                    (Some(count), _) => format!("{count} 首"),
-                                    (None, true) => item.creator.clone(),
-                                    (None, false) => String::new(),
-                                };
-                                cards.push(
-                                    this.cover_card(
-                                        ("library-playlist", *index),
-                                        cover.as_deref(),
-                                        title.into(),
-                                        subtitle,
-                                        tile_width,
+                    let mut cards = Vec::new();
+                    for index in indices.filter_map(|slot| items.get(slot)) {
+                        let Some(item) = this
+                            .library_shelf
+                            .as_ref()
+                            .and_then(|shelf| shelf.playlists.get(*index))
+                        else {
+                            continue;
+                        };
+                        let id = item.id.clone();
+                        let cover = item.cover_url.clone();
+                        let title = item.title.clone();
+                        let (creator, count) = (item.creator.clone(), item.count);
+                        let (preview_title, preview_cover) = (title.clone(), cover.clone());
+                        let subtitle = match (item.count, item.subscribed) {
+                            (Some(count), true) if !item.creator.is_empty() => {
+                                format!("{} · {count} 首", item.creator)
+                            }
+                            (Some(count), _) => format!("{count} 首"),
+                            (None, true) => item.creator.clone(),
+                            (None, false) => String::new(),
+                        };
+                        cards.push(
+                            this.cover_card(
+                                ("library-playlist", *index),
+                                cover.as_deref(),
+                                title.into(),
+                                subtitle,
+                                tile_width,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_library_playlist(
+                                        source,
+                                        id.clone(),
+                                        CollectionPreview {
+                                            kind: "歌单",
+                                            title: preview_title.clone(),
+                                            creator: creator.clone(),
+                                            cover_url: preview_cover.clone(),
+                                            count,
+                                        },
+                                        window,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.open_library_playlist(
-                                                source,
-                                                id.clone(),
-                                                CollectionPreview {
-                                                    kind: "歌单",
-                                                    title: preview_title.clone(),
-                                                    creator: creator.clone(),
-                                                    cover_url: preview_cover.clone(),
-                                                    count,
-                                                },
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    )),
-                                );
-                            }
-                            h_flex()
-                                .h(px(card_height(tile_width) + GRID_GAP))
-                                .gap(px(GRID_GAP))
-                                .items_start()
-                                .children(cards)
-                        })
-                        .collect::<Vec<_>>()
-                }),
+                                },
+                            )),
+                        );
+                    }
+                    cards
+                },
+                cx,
             )
-            .track_scroll(&self.playlists_scroll)
-            .flex_1()
-            .h_full()
-            .into_any_element()
         };
         v_flex()
             .flex_1()
@@ -3827,17 +3643,6 @@ impl MusicDemo {
                     .into_any_element(),
             )
         } else {
-            let enqueue = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
-                let tracks = this
-                    .visible_tracks(cx)
-                    .iter()
-                    .map(|index| this.displayed_tracks()[*index].clone())
-                    .collect();
-                let result = this
-                    .playback
-                    .update(cx, |core, cx| core.enqueue(tracks, false, cx));
-                this.acknowledge(result, window, cx);
-            });
             Some(
                 h_flex()
                     .w_full()
@@ -3848,39 +3653,9 @@ impl MusicDemo {
                         h_flex()
                             .gap(px(8.0))
                             .when(count > 0, |row| row.child(meta(summary).mr(px(4.0))))
-                            .child(
-                                ui::push_button("play-all", "播放全部", true, cx)
-                                    .icon(Icon::new(IconName::Play).size(px(13.0)))
-                                    .disabled(count == 0)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(index) =
-                                            this.visible_tracks(cx).first().copied()
-                                        {
-                                            this.play_track(index, window, cx);
-                                        }
-                                    })),
-                            )
+                            .child(self.play_all_button("播放全部", true, cx))
                             // 窄窗只留图标，名称由提示与可访问名称承担。
-                            .child(if inner < 720.0 {
-                                ui::icon_button(
-                                    "enqueue-all",
-                                    "icons/list-plus.svg",
-                                    15.0,
-                                    30.0,
-                                    false,
-                                    cx,
-                                )
-                                .bg(p.fill)
-                                .accessibility_label("加入队列")
-                                .tooltip("加入队列")
-                                .disabled(count == 0)
-                                .on_click(enqueue)
-                            } else {
-                                ui::push_button("enqueue-all", "加入队列", false, cx)
-                                    .icon(Icon::new(IconName::Plus).size(px(13.0)))
-                                    .disabled(count == 0)
-                                    .on_click(enqueue)
-                            }),
+                            .child(self.enqueue_all_button(inner < 720.0, cx)),
                     )
                     .child(
                         h_flex()
@@ -3922,18 +3697,7 @@ impl MusicDemo {
                 .min_h_0()
                 .w_full()
                 .child(self.column_header(false, cx))
-                .child(
-                    uniform_list(
-                        "tracks",
-                        count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                            range.map(|row| this.track_row(row, cx)).collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&self.tracks_scroll)
-                    .flex_1()
-                    .h_full(),
-                )
+                .child(self.song_rows(count, &self.tracks_scroll, cx))
                 .children(self.locate_button(self.current_row(cx), cx))
                 .into_any_element()
         };
@@ -4116,41 +3880,16 @@ impl MusicDemo {
             h_flex()
                 .gap(px(8.0))
                 .flex_wrap()
-                .child(
-                    ui::push_button(
-                        "play-all",
-                        if self.playlist_incomplete() && count > 0 {
-                            "播放已加载的歌曲"
-                        } else {
-                            "播放全部"
-                        },
-                        true,
-                        cx,
-                    )
-                    .icon(Icon::new(IconName::Play).size(px(13.0)))
-                    .disabled(count == 0)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(index) = this.visible_tracks(cx).first().copied() {
-                            this.play_track(index, window, cx);
-                        }
-                    })),
-                )
-                .child(
-                    ui::push_button("enqueue-all", "加入队列", false, cx)
-                        .icon(Icon::new(IconName::Plus).size(px(13.0)))
-                        .disabled(count == 0)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let tracks = this
-                                .visible_tracks(cx)
-                                .iter()
-                                .map(|index| this.displayed_tracks()[*index].clone())
-                                .collect();
-                            let result = this
-                                .playback
-                                .update(cx, |core, cx| core.enqueue(tracks, false, cx));
-                            this.acknowledge(result, window, cx);
-                        })),
-                )
+                .child(self.play_all_button(
+                    if self.playlist_incomplete() && count > 0 {
+                        "播放已加载的歌曲"
+                    } else {
+                        "播放全部"
+                    },
+                    true,
+                    cx,
+                ))
+                .child(self.enqueue_all_button(false, cx))
                 .when(self.playlist_loading && count > 0, |view| {
                     view.child(
                         ui::push_button("cancel-playlist", "停止加载", false, cx).on_click(
@@ -4378,17 +4117,8 @@ impl MusicDemo {
                 };
                 empty_state(icon, headline, hint, None, &p).into_any_element()
             } else {
-                uniform_list(
-                    "tracks",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|row| this.track_row(row, cx)).collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.tracks_scroll)
-                .flex_1()
-                .h_full()
-                .into_any_element()
+                self.song_rows(count, &self.tracks_scroll, cx)
+                    .into_any_element()
             };
             let locate = self.locate_button(self.current_row(cx), cx);
             v_flex()
@@ -4503,31 +4233,22 @@ impl MusicDemo {
                     .left(px(left))
                     .top(px(top))
                     .child(motion::menu_frame(
-                        ui::popover(
-                            v_flex()
-                                .id("track-menu")
-                                .test_support()
-                                .occlude()
-                                .w(px(WIDTH))
-                                .p(px(4.0))
-                                .gap(px(2.0)),
-                            &p,
-                        )
-                        .children(items.into_iter().enumerate().map(
-                            |(index, (action, label))| {
-                                Control::new(("track-menu-item", index), cx)
-                                    .w_full()
-                                    .h(px(26.0))
-                                    .justify_start()
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_XS))
-                                    .child(div().text_size(px(13.0)).child(label))
-                                    .accessibility_label(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_track_menu(action, window, cx);
-                                    }))
-                            },
-                        )),
+                        view_components::menu_panel("track-menu", &p)
+                            .w(px(WIDTH))
+                            .children(items.into_iter().enumerate().map(
+                                |(index, (action, label))| {
+                                    view_components::menu_item(
+                                        ("track-menu-item", index),
+                                        label,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.run_track_menu(action, window, cx);
+                                        },
+                                    ))
+                                },
+                            )),
                         progress,
                     )),
             )
@@ -4712,6 +4433,7 @@ impl MusicDemo {
         const SIDE_COLUMN: f32 = 40.0;
         let utility = h_flex()
             .id("volume-zone")
+            .test_support()
             .w_full()
             .gap(px(8.0))
             .on_hover(self.hover_listener(volume_key, cx))
@@ -4748,14 +4470,10 @@ impl MusicDemo {
                         })),
                     ),
             )
-            .child(div().flex_1().min_w_0().child(ui::slider(
+            .child(div().flex_1().min_w_0().child(ui::volume_slider(
                 &self.volume,
-                false,
-                false,
-                "音量",
-                "volume",
+                volume_hovered,
                 &p,
-                cx,
             )))
             .child(
                 div()
@@ -5073,7 +4791,7 @@ impl MusicDemo {
             })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.open_search_page(window, cx);
+                this.open_search_page(true, window, cx);
             }))
             .bg(p.content)
             .children(self.ambient_backdrop(cx))
@@ -5643,8 +5361,6 @@ impl MusicDemo {
 
 #[cfg(test)]
 mod tests {
-    use super::{CARD_MIN, CONTENT_MAX, GRID_GAP, card_columns, card_height};
-
     #[test]
     fn partial_pages_preserve_existing_cards_and_complete_refresh_invalidates_filter() {
         let card = |title: &str| super::providers::UserPlaylist {
@@ -5681,24 +5397,5 @@ mod tests {
         shelf.apply_pages(vec![card("新歌单")], false, None);
         assert!(matches(&shelf).is_empty());
         assert!(!shelf.limited && shelf.error.is_none());
-    }
-
-    #[test]
-    fn card_grid_fills_both_reference_widths_and_stays_within_bounds() {
-        // 960 与 1536 窗口下的内容宽度。
-        assert_eq!(card_columns(640.0), (4, 148.0));
-        // 卡宽取整，一行总宽不超过内容宽，余量不足一列。
-        assert_eq!(card_columns(1156.0), (7, 151.0));
-        for inner in [333.0_f32, 640.0, 777.5, 1156.0, 1240.0] {
-            let (columns, width) = card_columns(inner);
-            let row = width * columns as f32 + GRID_GAP * (columns - 1) as f32;
-            assert!(row <= inner && inner - row < columns as f32);
-        }
-        // 极窄与极宽都不越过 2～7 列，卡宽始终铺满一行。
-        assert_eq!(card_columns(200.0).0, 2);
-        let (columns, width) = card_columns(CONTENT_MAX);
-        assert_eq!(columns, 7);
-        assert!(width >= CARD_MIN);
-        assert_eq!(card_height(148.0), 208.0);
     }
 }
