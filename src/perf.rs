@@ -238,8 +238,13 @@ fn lines(snapshot: &Snapshot) -> [String; 4] {
 }
 
 /// 浮层与帧末标记；标记须作为根节点最后一个子元素，使其 paint 晚于界面主体。
-pub fn overlay(monitor: &Rc<RefCell<Monitor>>) -> [AnyElement; 2] {
+pub fn overlay(monitor: &Rc<RefCell<Monitor>>, palette: &crate::ui::Palette) -> [AnyElement; 2] {
     let [summary, frames, stalls, hint] = lines(monitor.borrow().snapshot());
+    let secondary = if palette.frosted {
+        palette.secondary
+    } else {
+        rgb(0xa0a0a6).into()
+    };
     let panel = v_flex()
         .absolute()
         .top(px(56.0))
@@ -249,17 +254,19 @@ pub fn overlay(monitor: &Rc<RefCell<Monitor>>) -> [AnyElement; 2] {
         .py(px(8.0))
         .rounded(px(8.0))
         .border_1()
-        // 诊断浮层固定深色，不随界面外观切换，便于对比截图。
         .border_color(rgb(0x303033))
         .bg(rgba(0x0c0c0ce6))
         .font_family("Menlo")
         .text_size(px(11.0))
         .text_color(rgb(0xebebeb))
-        .child(div().text_color(rgb(0xa0a0a6)).child(build_label()))
+        .when(palette.frosted, |panel| {
+            crate::ui::popover(panel, palette).text_color(palette.text)
+        })
+        .child(div().text_color(secondary).child(build_label()))
         .child(summary)
         .child(frames)
         .child(stalls)
-        .child(div().text_color(rgb(0xa0a0a6)).child(hint))
+        .child(div().text_color(secondary).child(hint))
         .into_any_element();
     let monitor = monitor.clone();
     let marker = canvas(

@@ -5661,7 +5661,7 @@ impl Render for MusicDemo {
                 .size_full()
                 .relative()
                 .child(shell)
-                .children(perf::overlay(&perf))
+                .children(perf::overlay(&perf, &ui::palette(cx)))
                 .into_any_element(),
             None => shell,
         }
@@ -5961,6 +5961,11 @@ mod ui_tests {
             window.render_frame(cx);
             assert_eq!(window.find(("source-card", 1usize)).bounds(), platform);
             assert!(view.read(cx).filter == super::Filter::Qq);
+            window.click("frosted_glass", cx);
+            assert_eq!(InterfaceStyle::current(cx), InterfaceStyle::FrostedGlass);
+            window.render_frame(cx);
+            assert_eq!(window.find(("source-card", 1usize)).bounds(), platform);
+            assert!(view.read(cx).filter == super::Filter::Qq);
             let after = view.read(cx).playback.read(cx).state();
             assert_eq!(after.session, before.session);
             assert_eq!(after.current, before.current);
@@ -5980,7 +5985,7 @@ mod ui_tests {
 
         let saved = std::fs::read(data.path().join("state.json")).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(saved["interface_style"], "minimal");
+        assert_eq!(saved["interface_style"], "frosted_glass");
         assert_eq!(saved["playback"]["queue"].as_array().unwrap().len(), 3);
     }
 

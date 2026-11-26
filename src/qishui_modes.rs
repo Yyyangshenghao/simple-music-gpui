@@ -34,7 +34,7 @@ pub(super) fn qishui_action(
     ui::push_button(id, label, true, cx)
         .h(px(34.0))
         .rounded_full()
-        .when(!p.contrast, |button| {
+        .when(!p.contrast && !p.frosted, |button| {
             let ink = rgb(QISHUI_INK).into();
             button
                 .bg(rgb(QISHUI_LIME))
@@ -251,10 +251,22 @@ impl ModeLook {
         };
         let base = if p.solid {
             p.fill
+        } else if p.frosted {
+            if selected {
+                p.glass.blend(p.selection)
+            } else {
+                p.glass
+            }
         } else {
             motion::lerp_color(p.content, ink, if selected { 0.16 } else { 0.08 })
         };
-        let edge = if selected { p.accent } else { p.separator };
+        let edge = if selected {
+            p.accent
+        } else if p.frosted {
+            p.glass_edge
+        } else {
+            p.separator
+        };
         Self {
             icon,
             ink,
@@ -617,6 +629,8 @@ impl MusicDemo {
             .or_else(|| active.as_deref().map(|id| mode_label(id).to_owned()));
         let (hero_base, hero_edge, hero_ink, hero_secondary) = if p.solid {
             (p.fill, p.separator, p.text, p.secondary)
+        } else if p.frosted {
+            (p.glass, p.glass_edge, p.text, p.secondary)
         } else if p.dark {
             (
                 rgb(0x1b2119).into(),
@@ -681,13 +695,16 @@ impl MusicDemo {
                     .border_1()
                     .border_color(hero_edge)
                     .bg(hero_base)
-                    .when(!p.solid, |hero| {
+                    .when(p.frosted, |hero| ui::glass(hero, &p, 20.0))
+                    .when(!p.solid && !p.frosted, |hero| {
                         hero.bg(linear_gradient(
                             106.0,
                             linear_color_stop(hero_base, 0.18),
                             linear_color_stop(hero_end, 1.0),
                         ))
-                        .child(record_grooves(280.0, -78.0, -22.0, groove_ink))
+                    })
+                    .when(!p.solid, |hero| {
+                        hero.child(record_grooves(280.0, -78.0, -22.0, groove_ink))
                     })
                     .child(
                         h_flex()

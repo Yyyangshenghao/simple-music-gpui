@@ -1444,6 +1444,8 @@ impl MusicDemo {
             )
         } else if minimal {
             (6.0, p.fill, p.separator)
+        } else if p.frosted {
+            (8.0, p.glass, p.glass_edge)
         } else {
             (8.0, p.content.blend(p.popover), p.glass_edge)
         };
@@ -1803,6 +1805,9 @@ impl MusicDemo {
         window.open_dialog(cx, |dialog, _, cx| {
             let selected = InterfaceStyle::current(cx);
             let p = ui::palette(cx);
+            let dialog = dialog.when(p.frosted, |dialog| {
+                dialog.bg(p.popover).border_color(p.glass_edge)
+            });
             dialog.title("设置").w(px(416.0)).centered().child(
                 v_flex()
                     .w_full()
@@ -1820,6 +1825,7 @@ impl MusicDemo {
                             InterfaceStyle::LiquidGlass => {
                                 ("流体玻璃", "播放键和导航选中项使用透明细边")
                             }
+                            InterfaceStyle::FrostedGlass => ("毛玻璃", "柔雾背景与层叠半透表面"),
                             InterfaceStyle::Minimal => ("极简", "清晰的实色表面，收起封面氛围背景"),
                         };
                         let active = selected == style;
@@ -4833,12 +4839,15 @@ impl MusicDemo {
             } else {
                 DECK_RADIUS
             }))
-            .when(!p.liquid, |card| {
+            .when(!p.liquid && !p.frosted, |card| {
                 card.bg(surface).shadow(vec![
                     BoxShadow::new(px(0.0), px(8.0), p.shadow.opacity(0.6))
                         .blur_radius(px(28.0))
                         .spread_radius(px(-12.0)),
                 ])
+            })
+            .when(p.frosted, |card| {
+                ui::glass(card, &p, DECK_RADIUS).bg(surface)
             })
             // 照原版播放岛 `PlayerGlass`：--glass-bg-card 到 --glass-bg-base 的 135° 渐变，
             // 顶部 1px 内高光与两层投影；左侧叠一层封面主色晕染。
@@ -5023,7 +5032,7 @@ impl MusicDemo {
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.open_search_page(true, window, cx);
             }))
-            .bg(p.content)
+            .when(!p.native_window_blur(), |root| root.bg(p.content))
             .children(self.ambient_backdrop(cx))
             // 歌词背景铺满整窗，听歌台叠在其上，左右成为同一幅画面。
             .when(lyrics_reveal > 0.0, |root| {
@@ -5203,7 +5212,7 @@ impl MusicDemo {
     }
 
     /// “更多”菜单；点外部或 Esc 关闭。
-    /// 氛围背景：当前曲目的模糊封面铺在整窗最底层，再盖一层内容底色，上浅下深。
+    /// 氛围背景：当前曲目的模糊封面铺满窗口。毛玻璃淡入封面色，其他风格使用渐变遮罩。
     /// 页面因此带上这首歌的色调，听歌台的玻璃也有东西可透；文字仍落在接近底色的表面上。
     /// 与歌词页共用同一张模糊图，不另外解码；减少透明度、增强对比度或没有封面时不铺。
     fn ambient_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -5236,17 +5245,24 @@ impl MusicDemo {
                     div()
                         .absolute()
                         .inset(px(-ui::AMBIENT_OVERSCAN))
-                        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        .child(
+                            img(image)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .when(p.frosted, |image| image.opacity(0.10)),
+                        )
                         .panel_in(ElementId::Name(format!("ambient-{url}").into())),
                 )
-                .when(dim > 0.0, |layer| {
+                .when(!p.frosted && dim > 0.0, |layer| {
                     layer.child(div().absolute().inset_0().bg(black.opacity(dim)))
                 })
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(p.content.opacity(top), 0.0),
-                    linear_color_stop(p.content.opacity(bottom), 1.0),
-                )))
+                .when(!p.frosted, |layer| {
+                    layer.child(div().absolute().inset_0().bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(p.content.opacity(top), 0.0),
+                        linear_color_stop(p.content.opacity(bottom), 1.0),
+                    )))
+                })
                 .into_any_element(),
         )
     }
@@ -5514,14 +5530,9 @@ impl MusicDemo {
                     .pr(px(gutter))
                     .pb(px(20.0))
                     .items_center()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(880.0))
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.lyrics_panel(cx)),
-                    ),
+                    .child(v_flex().w_full().max_w(px(880.0)).flex_1().min_h_0().child(
+                        ui::with_palette(lp.frosted.then_some(lp), || self.lyrics_panel(cx)),
+                    )),
             )
             .children(fades)
             .child(rail)

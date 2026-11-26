@@ -664,14 +664,13 @@ mod tests {
     #[test]
     fn interface_style_roundtrips_and_legacy_or_unknown_values_use_classic() {
         let mut archive = fixture();
-        archive.interface_style = InterfaceStyle::LiquidGlass;
-        let bytes = encode(&archive).unwrap();
-        assert_eq!(
-            decode(&bytes).unwrap().interface_style,
-            archive.interface_style
-        );
+        for style in InterfaceStyle::ALL {
+            archive.interface_style = style;
+            let bytes = encode(&archive).unwrap();
+            assert_eq!(decode(&bytes).unwrap().interface_style, style);
+        }
 
-        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut value: Value = serde_json::from_slice(&encode(&archive).unwrap()).unwrap();
         value.as_object_mut().unwrap().remove("interface_style");
         let legacy = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(legacy.interface_style, InterfaceStyle::Classic);

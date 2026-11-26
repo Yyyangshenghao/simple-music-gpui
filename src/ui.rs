@@ -153,6 +153,7 @@ pub struct Palette {
     pub solid: bool,
     pub contrast: bool,
     pub liquid: bool,
+    pub frosted: bool,
     /// 听歌台卡片底：浮在内容画布上的玻璃卡片，实色降级时不透明。
     pub deck: Hsla,
     /// 内容表面：列表、歌词与表单使用的稳定底色。
@@ -200,6 +201,7 @@ impl Palette {
                 solid,
                 contrast,
                 liquid: false,
+                frosted: false,
                 deck: c(if solid { 0x2a2a2dff } else { 0x2c2c318c }),
                 content: c(0x1c1c1eff),
                 fill: c(if solid { 0x2c2c2eff } else { 0xffffff12 }),
@@ -233,6 +235,7 @@ impl Palette {
                 solid,
                 contrast,
                 liquid: false,
+                frosted: false,
                 deck: c(if solid { 0xf0f0f3ff } else { 0xf4f4f7a6 }),
                 content: c(0xffffffff),
                 fill: c(if solid { 0xf2f2f5ff } else { 0x0000000d }),
@@ -273,6 +276,7 @@ pub(crate) enum InterfaceStyle {
     #[default]
     Classic,
     LiquidGlass,
+    FrostedGlass,
     Minimal,
 }
 
@@ -336,7 +340,12 @@ impl LyricsSize {
 }
 
 impl InterfaceStyle {
-    pub(crate) const ALL: [Self; 3] = [Self::Classic, Self::LiquidGlass, Self::Minimal];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Classic,
+        Self::LiquidGlass,
+        Self::FrostedGlass,
+        Self::Minimal,
+    ];
 
     pub(crate) fn current(cx: &App) -> Self {
         cx.try_global::<Self>().copied().unwrap_or_default()
@@ -346,6 +355,7 @@ impl InterfaceStyle {
         match self {
             Self::Classic => "classic",
             Self::LiquidGlass => "liquid_glass",
+            Self::FrostedGlass => "frosted_glass",
             Self::Minimal => "minimal",
         }
     }
@@ -356,6 +366,27 @@ impl InterfaceStyle {
 
     fn palette(self, dark: bool, solid: bool, contrast: bool) -> Palette {
         let mut p = Palette::new(dark, solid || self == Self::Minimal, contrast);
+        if self == Self::FrostedGlass && !p.solid {
+            p.frosted = true;
+            p.content = c(if dark { 0x171e28ff } else { 0xe9eff5ff });
+            p.deck = c(if dark { 0x202a38b8 } else { 0xf9fcffe0 });
+            p.glass = c(if dark { 0x303e51ae } else { 0xf8fbffb8 });
+            p.glass_edge = c(if dark { 0xc5dcff36 } else { 0x49638129 });
+            p.glass_highlight = c(if dark { 0xe2efff42 } else { 0xfffffff5 });
+            p.popover = c(if dark { 0x222d3bf5 } else { 0xf7fafff5 });
+            p.fill = c(if dark { 0xcce0ff15 } else { 0x44648a14 });
+            p.shadow = c(if dark { 0x05091085 } else { 0x253d602e });
+            p.separator = c(if dark { 0xccdfff29 } else { 0x344f712c });
+            p.text = c(if dark { 0xf3f7ffff } else { 0x172434ff });
+            p.secondary = c(if dark { 0xdce7f6ff } else { 0x314256ff });
+            p.tertiary = c(if dark { 0x96a8beff } else { 0x63778eff });
+            p.hover = c(if dark { 0xd4e5ff1c } else { 0x3b61851a });
+            p.pressed = c(if dark { 0xd4e5ff30 } else { 0x3b61852c });
+            p.selection = c(if dark { 0xb9d6ff36 } else { 0x3c648e2b });
+            p.slider_track = c(if dark { 0xcce0ff59 } else { 0x283f6060 });
+            p.slider_fill = p.text;
+            p.scrim = c(if dark { 0x101924a6 } else { 0x26384e80 });
+        }
         if self == Self::LiquidGlass && !p.solid {
             p.liquid = true;
             // 数值照搬原版 Simple Music `src/styles/tokens.css` 的深浅两套 token（--sm-* 与 --glass-*）。
@@ -408,6 +439,12 @@ impl InterfaceStyle {
             sync_appearance(window, cx);
             cx.refresh_windows();
         }
+    }
+}
+
+impl Palette {
+    pub(crate) fn native_window_blur(self) -> bool {
+        cfg!(target_os = "macos") && self.frosted
     }
 }
 
@@ -521,7 +558,7 @@ fn system_preferences() -> Preferences {
 }
 
 /// 按窗口外观与辅助偏好更新全局语义色、组件主题及减少动态。
-/// 窗口整面由应用自绘（内容画布与浮动听歌台），不再请求系统窗口模糊。
+/// 毛玻璃在 macOS 使用窗口背后的系统模糊，其余外观由应用自绘。
 pub fn sync_appearance(window: &mut Window, cx: &mut App) {
     let preferences = Preferences::read();
     let dark = match std::env::var("SIMPLE_MUSIC_APPEARANCE").as_deref() {
@@ -538,7 +575,11 @@ pub fn sync_appearance(window: &mut Window, cx: &mut App) {
         preferences.increase_contrast,
     );
     cx.set_reduce_motion(preferences.reduce_motion);
-    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+    window.set_background_appearance(if next.native_window_blur() {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
     if cx.try_global::<Appearance>().map(|current| current.0) == Some(next) {
         return;
     }
@@ -566,7 +607,12 @@ fn apply_component_theme(p: &Palette, cx: &mut App) {
     );
     let p = *p;
     Theme::update(cx, |theme| {
-        theme.background = p.content;
+        // 由组件根节点给系统模糊染色，毛玻璃画布跳过第二层底色。
+        theme.background = if p.native_window_blur() {
+            p.content.opacity(0.86)
+        } else {
+            p.content
+        };
         theme.foreground = p.text;
         theme.primary = p.accent;
         theme.primary_foreground = p.on_accent;
@@ -595,6 +641,11 @@ fn apply_component_theme(p: &Palette, cx: &mut App) {
         theme.list_active = p.selection;
         theme.slider_bar = p.slider_track;
         theme.slider_thumb = p.slider_fill;
+        if p.frosted {
+            theme.scrollbar = p.fill;
+            theme.scrollbar_thumb = p.slider_track;
+            theme.scrollbar_thumb_hover = p.secondary;
+        }
         theme.radius = px(8.0);
     });
 }
@@ -722,6 +773,9 @@ pub fn immersive_icon_button(
 
 /// 歌词页语义色：背景是压暗的模糊封面，深浅外观都用浅色文字；保留减少透明度与增强对比度。
 pub fn lyrics_palette(p: Palette) -> Palette {
+    if p.frosted {
+        return InterfaceStyle::FrostedGlass.palette(true, false, false);
+    }
     let mut lyrics = Palette::new(true, p.solid, p.contrast);
     lyrics.liquid = p.liquid;
     lyrics.text = c(0xffffffff);
@@ -737,13 +791,17 @@ pub fn lyrics_palette(p: Palette) -> Palette {
 pub fn lyrics_popover<E: Styled>(element: E, lp: &Palette, cover: u32) -> E {
     element
         .rounded(px(28.0))
-        .bg(if lp.solid {
+        .bg(if lp.solid || lp.frosted {
             lp.popover
         } else {
             lyrics_popover_tone(cover)
         })
         .border_1()
-        .border_color(c(0xffffff24))
+        .border_color(if lp.frosted {
+            lp.glass_edge
+        } else {
+            c(0xffffff24)
+        })
         .shadow(vec![
             BoxShadow::new(px(0.0), px(1.0), lp.glass_highlight).inset(),
             BoxShadow::new(px(0.0), px(16.0), lp.shadow)
@@ -795,6 +853,9 @@ pub fn lyrics_push_button(
 
 /// 歌词态听歌台的语义色：与歌词页同为深色，卡片退成叠在模糊封面上的薄玻璃；实色降级保持不透明。
 pub fn lyrics_deck_palette(p: Palette) -> Palette {
+    if p.frosted {
+        return lyrics_palette(p);
+    }
     let mut deck = Palette::new(true, p.solid, p.contrast);
     deck.liquid = p.liquid;
     if !deck.solid {
@@ -1323,6 +1384,33 @@ mod tests {
             assert!((view.read(cx).state.read(cx).value().end() - 80.0).abs() <= 1.0);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn frosted_glass_shares_dark_lyrics_surfaces_and_respects_accessibility() {
+        use super::InterfaceStyle;
+
+        for dark in [true, false] {
+            let frosted = InterfaceStyle::FrostedGlass.palette(dark, false, false);
+            assert!(frosted.frosted && !frosted.liquid && !frosted.solid);
+            assert_eq!(frosted.dark, dark);
+            assert_ne!(
+                frosted.content,
+                InterfaceStyle::Classic.palette(dark, false, false).content
+            );
+            assert!(frosted.glass.a < frosted.popover.a);
+            assert_eq!(frosted.native_window_blur(), cfg!(target_os = "macos"));
+            let lyrics = super::lyrics_palette(frosted);
+            assert!(lyrics.frosted && lyrics.dark);
+            assert_eq!(super::lyrics_deck_palette(frosted).deck, lyrics.deck);
+            for (solid, contrast) in [(true, false), (false, true)] {
+                let plain = InterfaceStyle::FrostedGlass.palette(dark, solid, contrast);
+                assert!(plain.solid && !plain.frosted && !plain.native_window_blur());
+                assert_eq!(plain.contrast, contrast);
+                assert_eq!(plain.glass.a, 1.0);
+                assert_eq!(plain.popover.a, 1.0);
+            }
+        }
     }
 
     #[test]

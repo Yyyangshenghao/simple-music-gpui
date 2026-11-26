@@ -756,18 +756,23 @@ impl MusicDemo {
             .gap(px(4.0))
             .p(px(4.0))
             .when(p.liquid, |bar| ui::glass(bar, &p, 23.0))
-            .when(!p.liquid, |bar| {
+            .when(p.frosted, |bar| ui::glass(bar, &p, 14.0))
+            .when(!p.liquid && !p.frosted, |bar| {
                 bar.rounded(px(if minimal { 8.0 } else { 14.0 }))
                     .bg(p.fill)
                     .border_1()
                     .border_color(p.separator)
             })
             .when(focused, |bar| {
-                let surface = if p.liquid { p.glass } else { p.fill };
+                let surface = if p.liquid || p.frosted {
+                    p.glass
+                } else {
+                    p.fill
+                };
                 let alpha = surface.a + p.hover.a * (1.0 - surface.a);
                 bar.bg(surface.blend(p.hover.alpha(p.hover.a / alpha)).alpha(alpha))
             })
-            .when(!p.liquid && !p.solid, |bar| {
+            .when(!p.liquid && !p.frosted && !p.solid, |bar| {
                 bar.shadow(vec![
                     BoxShadow::new(px(0.0), px(1.0), p.glass_highlight.opacity(0.5)).inset(),
                 ])
