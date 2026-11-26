@@ -1467,6 +1467,8 @@ pub(crate) fn play_button(
                     f32::from(hovered),
                     window,
                 );
+            } else if palette.frosted {
+                crate::ui::paint_frosted_play_face(disc_bounds, palette, window);
             } else {
                 window.paint_quad(fill(disc_bounds, disc).corner_radii(size_now / 2.0));
             }

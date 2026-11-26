@@ -368,24 +368,24 @@ impl InterfaceStyle {
         let mut p = Palette::new(dark, solid || self == Self::Minimal, contrast);
         if self == Self::FrostedGlass && !p.solid {
             p.frosted = true;
-            p.content = c(if dark { 0x171e28ff } else { 0xe9eff5ff });
-            p.deck = c(if dark { 0x202a38b8 } else { 0xf9fcffe0 });
-            p.glass = c(if dark { 0x303e51ae } else { 0xf8fbffb8 });
-            p.glass_edge = c(if dark { 0xc5dcff36 } else { 0x49638129 });
-            p.glass_highlight = c(if dark { 0xe2efff42 } else { 0xfffffff5 });
-            p.popover = c(if dark { 0x222d3bf5 } else { 0xf7fafff5 });
-            p.fill = c(if dark { 0xcce0ff15 } else { 0x44648a14 });
-            p.shadow = c(if dark { 0x05091085 } else { 0x253d602e });
-            p.separator = c(if dark { 0xccdfff29 } else { 0x344f712c });
-            p.text = c(if dark { 0xf3f7ffff } else { 0x172434ff });
-            p.secondary = c(if dark { 0xdce7f6ff } else { 0x314256ff });
-            p.tertiary = c(if dark { 0x96a8beff } else { 0x63778eff });
-            p.hover = c(if dark { 0xd4e5ff1c } else { 0x3b61851a });
-            p.pressed = c(if dark { 0xd4e5ff30 } else { 0x3b61852c });
-            p.selection = c(if dark { 0xb9d6ff36 } else { 0x3c648e2b });
-            p.slider_track = c(if dark { 0xcce0ff59 } else { 0x283f6060 });
+            p.content = c(if dark { 0x191a1dff } else { 0xf2f0edff });
+            p.deck = c(if dark { 0x30313483 } else { 0xfffdfab8 });
+            p.glass = c(if dark { 0x3233369e } else { 0xebe7e1bc });
+            p.glass_edge = c(if dark { 0xffffff13 } else { 0x201c170c });
+            p.glass_highlight = c(if dark { 0xffffff18 } else { 0xffffffbc });
+            p.popover = c(if dark { 0x252629fc } else { 0xfaf9f7fc });
+            p.fill = c(if dark { 0xffffff11 } else { 0x201c170b });
+            p.shadow = c(if dark { 0x08080976 } else { 0x28231c32 });
+            p.separator = c(if dark { 0xffffff19 } else { 0x201c171b });
+            p.text = c(if dark { 0xf7f6f4ff } else { 0x242321ff });
+            p.secondary = c(if dark { 0xd8d7d4ff } else { 0x393632ff });
+            p.tertiary = c(if dark { 0xc3c1bdff } else { 0x49453fff });
+            p.hover = c(if dark { 0xffffff16 } else { 0x201c170e });
+            p.pressed = c(if dark { 0xffffff23 } else { 0x201c171a });
+            p.selection = c(if dark { 0xffffff21 } else { 0x201c1714 });
+            p.slider_track = c(if dark { 0xffffff3d } else { 0x201c1738 });
             p.slider_fill = p.text;
-            p.scrim = c(if dark { 0x101924a6 } else { 0x26384e80 });
+            p.scrim = c(if dark { 0x0e0e10a6 } else { 0x24221f75 });
         }
         if self == Self::LiquidGlass && !p.solid {
             p.liquid = true;
@@ -444,7 +444,7 @@ impl InterfaceStyle {
 
 impl Palette {
     pub(crate) fn native_window_blur(self) -> bool {
-        cfg!(target_os = "macos") && self.frosted
+        cfg!(any(target_os = "macos", target_os = "windows")) && self.frosted
     }
 }
 
@@ -480,7 +480,7 @@ pub fn palette(cx: &App) -> Palette {
     )
 }
 
-/// 系统辅助偏好。macOS 读取“辅助功能 → 显示”的开关；读不到时为关闭。
+/// 系统辅助偏好。macOS 读取“辅助功能 → 显示”的开关，Windows 读取透明效果和高对比度。
 /// 环境变量 `SIMPLE_MUSIC_REDUCE_MOTION`、`SIMPLE_MUSIC_REDUCE_TRANSPARENCY`、
 /// `SIMPLE_MUSIC_INCREASE_CONTRAST` 设为 1 时作为手动保守模式，只能加强、不能关闭系统偏好；
 /// `SIMPLE_MUSIC_APPEARANCE=light|dark` 用于固定外观检查。
@@ -552,13 +552,78 @@ fn system_preferences() -> Preferences {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn system_preferences() -> Preferences {
+    use std::ffi::{c_char, c_void};
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    const SPI_GETHIGHCONTRAST: u32 = 0x42;
+    const HCF_HIGHCONTRASTON: u32 = 0x01;
+
+    #[repr(C)]
+    struct HighContrast {
+        size: u32,
+        flags: u32,
+        scheme: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueA(
+            key: isize,
+            subkey: *const c_char,
+            value: *const c_char,
+            flags: u32,
+            value_type: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, size: u32, data: *mut c_void, flags: u32) -> i32;
+    }
+    let mut transparency = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let mut contrast = HighContrast {
+        size: size_of::<HighContrast>() as u32,
+        flags: 0,
+        scheme: std::ptr::null_mut(),
+    };
+    // SAFETY: 两个查询分别使用 DWORD 和 HIGHCONTRASTW 的可写缓冲。方案名指向系统持有的内存，
+    // 只读取 flags。参见 .NET 的 PInvokeCore.SystemParametersInfo 对 HIGHCONTRASTW 的说明。
+    unsafe {
+        let transparency_read = RegGetValueA(
+            HKEY_CURRENT_USER,
+            c"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize".as_ptr(),
+            c"EnableTransparency".as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut transparency as *mut u32).cast(),
+            &mut size,
+        ) == 0;
+        let contrast_read = SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.size,
+            (&mut contrast as *mut HighContrast).cast(),
+            0,
+        ) != 0;
+        Preferences {
+            reduce_transparency: transparency_read && transparency == 0,
+            increase_contrast: contrast_read && contrast.flags & HCF_HIGHCONTRASTON != 0,
+            ..Preferences::default()
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn system_preferences() -> Preferences {
     Preferences::default()
 }
 
 /// 按窗口外观与辅助偏好更新全局语义色、组件主题及减少动态。
-/// 毛玻璃在 macOS 使用窗口背后的系统模糊，其余外观由应用自绘。
+/// 毛玻璃通过 GPUI 请求窗口背后的系统模糊，窗口内部由应用自绘。
 pub fn sync_appearance(window: &mut Window, cx: &mut App) {
     let preferences = Preferences::read();
     let dark = match std::env::var("SIMPLE_MUSIC_APPEARANCE").as_deref() {
@@ -609,7 +674,7 @@ fn apply_component_theme(p: &Palette, cx: &mut App) {
     Theme::update(cx, |theme| {
         // 由组件根节点给系统模糊染色，毛玻璃画布跳过第二层底色。
         theme.background = if p.native_window_blur() {
-            p.content.opacity(0.86)
+            p.content.opacity(if p.dark { 0.84 } else { 0.90 })
         } else {
             p.content
         };
@@ -965,6 +1030,9 @@ pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {
             .border_1()
             .border_color(p.glass_edge);
     }
+    if p.frosted {
+        return frosted_surface(element, p, radius, p.glass);
+    }
     element
         .rounded(px(radius))
         .bg(p.glass)
@@ -977,6 +1045,70 @@ pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {
                 .blur_radius(px(32.0))
                 .spread_radius(px(-10.0)),
         ])
+}
+
+/// 毛玻璃表面的中性染色透出共享背景，以柔和的上沿和短阴影标出边界。
+pub(crate) fn frosted_surface<E: Styled>(element: E, p: &Palette, radius: f32, base: Hsla) -> E {
+    element
+        .rounded(px(radius))
+        .bg(frosted_gradient(p, base))
+        .border_1()
+        .border_color(p.glass_edge)
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(1.0), p.glass_highlight)
+                .blur_radius(px(2.0))
+                .inset(),
+            BoxShadow::new(px(0.0), px(6.0), p.shadow)
+                .blur_radius(px(22.0))
+                .spread_radius(px(-8.0)),
+        ])
+}
+
+pub(crate) fn frosted_gradient(p: &Palette, base: Hsla) -> Background {
+    let light = if p.dark { 0.035 } else { 0.14 };
+    linear_gradient(
+        180.0,
+        linear_color_stop(base.blend(c(0xffffffff).alpha(light)).alpha(base.a), 0.0),
+        linear_color_stop(base, 1.0),
+    )
+}
+
+pub(crate) fn frosted_indicator<E: Styled>(element: E, p: &Palette) -> E {
+    let base = c(if p.dark { 0x48494cee } else { 0xfffffdfa });
+    element.rounded_full().bg(base).shadow(vec![
+        BoxShadow::new(px(0.0), px(2.0), p.shadow)
+            .blur_radius(px(6.0))
+            .spread_radius(px(-2.0)),
+    ])
+}
+
+pub(crate) fn paint_frosted_play_face(bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
+    let radius = bounds.size.width / 2.0;
+    let (top, bottom) = if p.dark {
+        (c(0xfcfbf8ff), c(0xe4e2deff))
+    } else {
+        (c(0x3b3a38ff), c(0x292826ff))
+    };
+    let shadow = BoxShadow::new(px(0.0), px(4.0), p.shadow)
+        .blur_radius(px(12.0))
+        .spread_radius(px(-3.0));
+    window.paint_drop_shadows(bounds, radius.into(), &[shadow]);
+    window.paint_quad(
+        fill(
+            bounds,
+            linear_gradient(
+                155.0,
+                linear_color_stop(top, 0.0),
+                linear_color_stop(bottom, 1.0),
+            ),
+        )
+        .corner_radii(radius),
+    );
+    window.paint_inset_shadows(
+        bounds,
+        radius.into(),
+        &[BoxShadow::new(px(0.0), px(1.0), c(0xffffff32)).inset()],
+    );
 }
 
 pub(crate) const AMBIENT_OVERSCAN: f32 = 48.0;
@@ -1399,7 +1531,10 @@ mod tests {
                 InterfaceStyle::Classic.palette(dark, false, false).content
             );
             assert!(frosted.glass.a < frosted.popover.a);
-            assert_eq!(frosted.native_window_blur(), cfg!(target_os = "macos"));
+            assert_eq!(
+                frosted.native_window_blur(),
+                cfg!(any(target_os = "macos", target_os = "windows"))
+            );
             let lyrics = super::lyrics_palette(frosted);
             assert!(lyrics.frosted && lyrics.dark);
             assert_eq!(super::lyrics_deck_palette(frosted).deck, lyrics.deck);

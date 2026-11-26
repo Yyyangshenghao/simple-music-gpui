@@ -67,18 +67,24 @@ pub(crate) fn segmented_choice(
     } else {
         28.0
     };
-    let track = h_flex().flex_shrink_0().bg(palette.fill).when_else(
-        palette.liquid,
-        |track| {
-            track
-                .p(px(LENS_PADDING))
-                .gap(px(LENS_GAP))
-                .rounded_full()
-                .border_1()
-                .border_color(palette.separator)
-        },
-        |track| track.p(px(PADDING)).rounded(px(8.0)),
-    );
+    let track = h_flex()
+        .flex_shrink_0()
+        .bg(palette.fill)
+        .when_else(
+            palette.liquid,
+            |track| {
+                track
+                    .p(px(LENS_PADDING))
+                    .gap(px(LENS_GAP))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.separator)
+            },
+            |track| track.p(px(PADDING)).rounded(px(8.0)),
+        )
+        .when(palette.frosted, |track| {
+            ui::frosted_surface(track, &palette, 999.0, palette.glass).border_0()
+        });
     let buttons = items
         .iter()
         .enumerate()
@@ -94,7 +100,11 @@ pub(crate) fn segmented_choice(
                 .h(px(height))
                 .p_0()
                 .flex_shrink_0()
-                .rounded(px(if palette.liquid { height / 2.0 } else { 6.0 }))
+                .rounded(px(if palette.liquid || palette.frosted {
+                    height / 2.0
+                } else {
+                    6.0
+                }))
                 .accessibility_label(name)
                 .when_some(item.tooltip.clone(), |button, tip| button.tooltip(tip))
                 .disabled(item.disabled)
@@ -107,7 +117,7 @@ pub(crate) fn segmented_choice(
                             .when(item.icon.is_some() && !item.label.is_empty(), |button| {
                                 button.px(px(6.0))
                             })
-                            .when(active, |button| {
+                            .when(active && !palette.frosted, |button| {
                                 button.surface(palette.hover.opacity(0.5), palette.pressed)
                             })
                             .foreground(if active {
@@ -302,11 +312,17 @@ impl<F: Fn(&usize, &mut Window, &mut App) + 'static> RenderOnce for SegmentStrip
                 .bottom(px(lens.inset))
                 .w(px(lens.width))
                 .rounded(px(8.0))
-                .bg(if palette.dark {
-                    rgba(0xffffff24).into()
-                } else {
-                    palette.content
-                })
+                .when_else(
+                    palette.frosted,
+                    |indicator| ui::frosted_indicator(indicator, &palette),
+                    |indicator| {
+                        indicator.bg(if palette.dark {
+                            rgba(0xffffff24).into()
+                        } else {
+                            palette.content
+                        })
+                    },
+                )
         });
         let hover = state.read(cx).hover;
         let lens_marker = content

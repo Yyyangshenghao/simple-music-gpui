@@ -1312,21 +1312,27 @@ impl MusicDemo {
                 Control::new(id, cx)
                     .w(px(item_width))
                     .h(px(ITEM_HEIGHT))
-                    .rounded(px(if p.liquid { ITEM_HEIGHT / 2.0 } else { 8.0 }))
+                    .rounded(px(if p.liquid || p.frosted {
+                        ITEM_HEIGHT / 2.0
+                    } else {
+                        8.0
+                    }))
                     .when_else(
                         p.liquid,
                         |item| item.surface(transparent_black(), transparent_black()),
                         |item| {
-                            item.when(active, |item| item.surface(p.hover.opacity(0.5), p.pressed))
-                                .foreground(if active { p.text } else { p.secondary })
-                                .hover_foreground(p.text)
-                                .text_size(px(LABEL_SIZE))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .label(label)
+                            item.when(active && !p.frosted, |item| {
+                                item.surface(p.hover.opacity(0.5), p.pressed)
+                            })
+                            .foreground(if active { p.text } else { p.secondary })
+                            .hover_foreground(p.text)
+                            .text_size(px(LABEL_SIZE))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .label(label)
                         },
                     )
                     .accessibility_label(label)
@@ -1345,7 +1351,7 @@ impl MusicDemo {
                     |track| track.p(px(2.0)),
                 ),
                 &p,
-                if p.liquid { 999.0 } else { 10.0 },
+                if p.liquid || p.frosted { 999.0 } else { 10.0 },
             ),
             width: item_width,
             selected,
@@ -1405,8 +1411,8 @@ impl MusicDemo {
         let selected = items
             .iter()
             .position(|(_, _, _, filter)| origin == Some(*filter));
-        // 横排需容纳 4 个 13pt 汉字、14pt 图标、6pt 间隔及两侧留白。
-        let width = if ui::palette(cx).liquid { 64.0 } else { 88.0 };
+        // 横排为系统回退字体的四字标签、图标、间距和内边距预留宽度。
+        let width = if ui::palette(cx).liquid { 64.0 } else { 98.0 };
         segmented_choice(
             "library-tab-indicator",
             selected,
@@ -1659,7 +1665,11 @@ impl MusicDemo {
                     .rounded(px(radius))
                     .border_1()
                     .border_color(edge)
-                    .bg(surface)
+                    .bg(if p.frosted {
+                        ui::frosted_gradient(&p, surface)
+                    } else {
+                        surface.into()
+                    })
                     .when(!p.liquid && !p.solid, |layer| {
                         layer.shadow(vec![
                             BoxShadow::new(px(0.0), px(1.0), p.glass_highlight.opacity(0.5))
@@ -1825,7 +1835,7 @@ impl MusicDemo {
                             InterfaceStyle::LiquidGlass => {
                                 ("流体玻璃", "播放键和导航选中项使用透明细边")
                             }
-                            InterfaceStyle::FrostedGlass => ("毛玻璃", "柔雾背景与层叠半透表面"),
+                            InterfaceStyle::FrostedGlass => ("毛玻璃", "柔和模糊与半透明控件"),
                             InterfaceStyle::Minimal => ("极简", "清晰的实色表面，收起封面氛围背景"),
                         };
                         let active = selected == style;
@@ -4847,7 +4857,7 @@ impl MusicDemo {
                 ])
             })
             .when(p.frosted, |card| {
-                ui::glass(card, &p, DECK_RADIUS).bg(surface)
+                ui::frosted_surface(card, &p, DECK_RADIUS, surface)
             })
             // 照原版播放岛 `PlayerGlass`：--glass-bg-card 到 --glass-bg-base 的 135° 渐变，
             // 顶部 1px 内高光与两层投影；左侧叠一层封面主色晕染。
@@ -5211,57 +5221,73 @@ impl MusicDemo {
         self.set_volume(self.playback_state.volume + step, window, cx);
     }
 
-    /// “更多”菜单；点外部或 Esc 关闭。
-    /// 氛围背景：当前曲目的模糊封面铺满窗口。毛玻璃淡入封面色，其他风格使用渐变遮罩。
-    /// 页面因此带上这首歌的色调，听歌台的玻璃也有东西可透；文字仍落在接近底色的表面上。
-    /// 与歌词页共用同一张模糊图，不另外解码；减少透明度、增强对比度或没有封面时不铺。
+    /// 当前曲目的模糊封面与歌词页共用缓存。毛玻璃把封面色留在画布边缘。
     fn ambient_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = ui::palette(cx);
         if p.solid {
             return None;
         }
-        let url = self.current_track()?.cover_url.clone()?;
-        let image = self
-            .artwork
-            .update(cx, |cache, cx| cache.get(&url, ArtworkSize::Backdrop, cx))?;
-        let black: Hsla = rgb(0x000000).into();
-        let (dim, top, bottom) = if p.liquid {
+        let artwork = self
+            .current_track()
+            .and_then(|track| track.cover_url.clone())
+            .and_then(|url| {
+                self.artwork
+                    .update(cx, |cache, cx| cache.get(&url, ArtworkSize::Backdrop, cx))
+                    .map(|image| (url, image))
+            });
+        if !p.frosted && artwork.is_none() {
+            return None;
+        }
+        let (angle, dim, top, bottom) = if p.frosted {
+            // 给正文保留对比度，即使桌面和封面都接近相反的明暗极值。
+            (118.0, 0.0, if p.dark { 0.36 } else { 0.32 }, 0.97)
+        } else if p.liquid {
             if p.dark {
-                (0.10, 0.58, 0.95)
+                (180.0, 0.10, 0.58, 0.95)
             } else {
-                (0.0, 0.73, 0.96)
+                (180.0, 0.0, 0.73, 0.96)
             }
         } else if p.dark {
-            (0.10, 0.36, 0.90)
+            (180.0, 0.10, 0.36, 0.90)
         } else {
-            (0.0, 0.60, 0.94)
+            (180.0, 0.0, 0.60, 0.94)
         };
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .inset(px(-ui::AMBIENT_OVERSCAN))
-                        .child(
-                            img(image)
-                                .size_full()
-                                .object_fit(ObjectFit::Cover)
-                                .when(p.frosted, |image| image.opacity(0.10)),
-                        )
-                        .panel_in(ElementId::Name(format!("ambient-{url}").into())),
-                )
-                .when(!p.frosted && dim > 0.0, |layer| {
-                    layer.child(div().absolute().inset_0().bg(black.opacity(dim)))
+                .when(p.frosted && artwork.is_none(), |layer| {
+                    layer.bg(linear_gradient(
+                        132.0,
+                        linear_color_stop(rgba(if p.dark { 0x68605a32 } else { 0xefe1d463 }), 0.0),
+                        linear_color_stop(p.content.opacity(0.50), 1.0),
+                    ))
                 })
-                .when(!p.frosted, |layer| {
-                    layer.child(div().absolute().inset_0().bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(p.content.opacity(top), 0.0),
-                        linear_color_stop(p.content.opacity(bottom), 1.0),
-                    )))
+                .when_some(artwork, |layer, (url, image)| {
+                    let cover = img(image)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .when(p.frosted, |cover| {
+                            cover.opacity(if p.dark { 0.30 } else { 0.29 })
+                        });
+                    layer
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(-ui::AMBIENT_OVERSCAN))
+                                .child(cover)
+                                .panel_in(ElementId::Name(format!("ambient-{url}").into())),
+                        )
+                        .when(dim > 0.0, |layer| {
+                            let black: Hsla = rgb(0x000000).into();
+                            layer.child(div().absolute().inset_0().bg(black.opacity(dim)))
+                        })
+                        .child(div().absolute().inset_0().bg(linear_gradient(
+                            angle,
+                            linear_color_stop(p.content.opacity(top), 0.0),
+                            linear_color_stop(p.content.opacity(bottom), 1.0),
+                        )))
                 })
                 .into_any_element(),
         )

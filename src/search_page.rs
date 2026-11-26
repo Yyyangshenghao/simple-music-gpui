@@ -770,7 +770,13 @@ impl MusicDemo {
                     p.fill
                 };
                 let alpha = surface.a + p.hover.a * (1.0 - surface.a);
-                bar.bg(surface.blend(p.hover.alpha(p.hover.a / alpha)).alpha(alpha))
+                let surface = surface.blend(p.hover.alpha(p.hover.a / alpha)).alpha(alpha);
+                if p.frosted {
+                    bar.bg(ui::frosted_gradient(&p, surface))
+                        .border_color(p.secondary.opacity(0.34))
+                } else {
+                    bar.bg(surface)
+                }
             })
             .when(!p.liquid && !p.frosted && !p.solid, |bar| {
                 bar.shadow(vec![

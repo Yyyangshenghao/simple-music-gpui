@@ -7076,8 +7076,8 @@ mod ui_tests {
                 tabs[0].size.width
             };
             let horizontal_width = library_tab_width(window);
-            // 4 个 13pt 汉字、14pt 图标、6pt 间距和两侧各 6pt。
-            assert!(horizontal_width >= px(84.0));
+            // Windows 回退字体下，较窄的分段会把四字标签缩成省略号。
+            assert!(horizontal_width >= px(98.0));
             let top_height = window.find("library").bounds().size.height;
             InterfaceStyle::LiquidGlass.select(window, cx);
             window.render_frame(cx);
@@ -7090,6 +7090,17 @@ mod ui_tests {
             }
             assert_eq!(window.find("library").bounds().size.height, top_height);
             assert!(view.read(cx).filter == Filter::Collected);
+            assert!(view.read(cx).library_albums);
+
+            InterfaceStyle::FrostedGlass.select(window, cx);
+            window.render_frame(cx);
+            assert_eq!(library_tab_width(window), horizontal_width);
+            for (indicator, _, selection) in options {
+                let indicator = window.find(indicator).bounds();
+                let target = window.find(selection).bounds();
+                assert!((indicator.center().x - target.center().x).abs() <= px(1.0));
+            }
+            assert_eq!(window.find("library").bounds().size.height, top_height);
             assert!(view.read(cx).library_albums);
 
             InterfaceStyle::Minimal.select(window, cx);
