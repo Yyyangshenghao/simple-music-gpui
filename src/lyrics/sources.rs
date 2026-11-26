@@ -507,16 +507,7 @@ fn qishui_id(id: &str) -> bool {
 
 /// 汽水搜索走车机曲库的游客接口：网页端搜索现需应用签名，未签名请求只返回空内容。
 fn qishui_search(keyword: &str) -> Result<Vec<Candidate>, String> {
-    let search_id = qishui::search_id()?;
-    let data = qishui::guest_read(
-        "/search/",
-        json!({
-            "q": keyword, "cursor": "0", "search_id": search_id, "from_search_id": search_id,
-            "search_method": "input", "search_type": "track", "search_scene": "normal",
-            "scene_name": "search", "ab_param": "", "last_viewed_media": {}
-        }),
-    )?;
-    Ok(qishui_candidates(&data))
+    Ok(qishui_candidates(&qishui::guest_search(keyword)?))
 }
 
 fn qishui_candidates(data: &Value) -> Vec<Candidate> {

@@ -738,7 +738,7 @@ mod tests {
             window.render_frame(cx);
             window.click("library", cx);
             window.render_frame(cx);
-            window.click("qishui-source", cx);
+            crate::interface::test_switch_source(window, "qishui-source", cx);
             window.render_frame(cx);
             window.find("qishui-library-login");
             let state = window.find("qishui-shelf-state").bounds();
@@ -897,7 +897,7 @@ mod tests {
             window.render_frame(cx);
             window.find("qishui-library-login");
             assert!(window.try_find("collection-albums").is_none());
-            window.click("qq", cx);
+            crate::interface::test_switch_source(window, "qq", cx);
             window.render_frame(cx);
             window.find("collection-albums");
             assert!(window.try_find("qishui-library-login").is_none());

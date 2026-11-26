@@ -174,6 +174,66 @@ pub(crate) trait MotionExt: IntoElement + Styled + Sized + 'static {
 
 const SCENE_SHIFT: Duration = Duration::from_millis(190);
 
+const SOURCE_EXPAND: Duration = Duration::from_millis(250);
+const SOURCE_COLLAPSE: Duration = Duration::from_millis(190);
+const SOURCE_SWAP: Duration = Duration::from_millis(260);
+
+/// 平台卡片横向展开，指针离开时从当前位置收回。
+pub(crate) fn source_picker_reveal(expanded: bool, window: &mut Window, cx: &mut App) -> f32 {
+    transition(
+        "source-picker-reveal",
+        if expanded { 1.0 } else { 0.0 },
+        Transition::new(if expanded {
+            SOURCE_EXPAND
+        } else {
+            SOURCE_COLLAPSE
+        })
+        .ease(|t| 1.0 - (1.0 - t).powi(3)),
+        window,
+        cx,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct SourceCardPosition {
+    pub(crate) offset: f32,
+    pub(crate) prominence: f32,
+    pub(crate) lift: f32,
+}
+
+impl gpui_kit::base::Interpolate for SourceCardPosition {
+    fn interpolate(&self, target: &Self, t: f32) -> Self {
+        let direction = self.prominence - target.prominence;
+        let arc = 4.0 * t * (1.0 - t);
+        Self {
+            offset: self.offset + (target.offset - self.offset) * t,
+            prominence: self.prominence + (target.prominence - self.prominence) * t,
+            // 新卡经过上方，原卡从下方让位。反向时保留这一帧的高度。
+            lift: self.lift * (1.0 - t) + 6.0 * direction * arc,
+        }
+    }
+}
+
+/// 每张平台卡片以平台身份记住当前位置，切换时只交换两张卡片的目标槽位。
+pub(crate) fn source_card_position(
+    source: usize,
+    slot: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> SourceCardPosition {
+    transition(
+        ElementId::from(("source-card-motion", source)),
+        SourceCardPosition {
+            offset: slot as f32,
+            prominence: if slot == 0 { 1.0 } else { 0.0 },
+            lift: 0.0,
+        },
+        Transition::new(SOURCE_SWAP).ease(|t| 1.0 - (1.0 - t).powi(3)),
+        window,
+        cx,
+    )
+}
+
 pub(crate) fn scene_reveal(expanded: bool, window: &mut Window, cx: &mut App) -> f32 {
     transition(
         "scene-reveal",

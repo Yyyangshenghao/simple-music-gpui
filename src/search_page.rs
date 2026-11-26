@@ -193,18 +193,41 @@ struct Hot {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchSource {
+    Online(OnlineSource),
+    Qishui,
+}
+
+impl SearchSource {
+    fn index(self) -> usize {
+        match self {
+            Self::Online(source) => source.index(),
+            Self::Qishui => 2,
+        }
+    }
+
+    fn epoch(self, providers: &crate::providers::Providers) -> u64 {
+        match self {
+            Self::Online(source) => providers.epoch(source),
+            // 汽水搜索始终走游客接口，与登录态无关。
+            Self::Qishui => 0,
+        }
+    }
+}
+
 pub(crate) struct SearchPage {
     /// 当前显示的平台分栏。
-    pub(crate) source: OnlineSource,
-    /// 当前显示的结果分类；各平台共用，切平台时保持。
-    pub(crate) kind: SearchKind,
+    pub(crate) source: SearchSource,
+    /// 网易云与 QQ 共用的分类，汽水分栏固定为歌曲。
+    kind: SearchKind,
     /// 最近一次提交的关键词；空串表示显示热搜。
     pub(crate) query: String,
-    results: [Results<Track>; 2],
+    results: [Results<Track>; 3],
     /// 歌单、专辑、歌手三类卡片结果，按平台与分类分别保留。
     cards: [[Results<SearchCard>; 3]; 2],
     /// 歌曲列表和卡片网格按平台、分类分别保留位置。
-    scroll: [[UniformListScrollHandle; 4]; 2],
+    scroll: [[UniformListScrollHandle; 4]; 3],
     hot: [Hot; 2],
     visited: bool,
 }
@@ -239,7 +262,7 @@ fn search_failure(
 impl SearchPage {
     pub(crate) fn new(source: OnlineSource) -> Self {
         Self {
-            source,
+            source: SearchSource::Online(source),
             kind: SearchKind::Songs,
             query: String::new(),
             results: array::from_fn(|_| Results::default()),
@@ -250,9 +273,16 @@ impl SearchPage {
         }
     }
 
+    pub(crate) fn kind(&self) -> SearchKind {
+        match self.source {
+            SearchSource::Online(_) => self.kind,
+            SearchSource::Qishui => SearchKind::Songs,
+        }
+    }
+
     pub(crate) fn scroll(
         &self,
-        source: OnlineSource,
+        source: SearchSource,
         kind: SearchKind,
     ) -> &UniformListScrollHandle {
         &self.scroll[source.index()][kind.index()]
@@ -288,8 +318,12 @@ impl SearchPage {
     }
 
     /// 当前平台与分类是否需要按当前关键词（重新）搜索。
-    fn needs_search(&self, source: OnlineSource, epoch: u64) -> bool {
-        match self.card_results(source, self.kind) {
+    fn needs_search(&self, source: SearchSource, epoch: u64) -> bool {
+        let cards = match source {
+            SearchSource::Online(source) => self.card_results(source, self.kind),
+            SearchSource::Qishui => None,
+        };
+        match cards {
             Some(cards) => cards.needs(&self.query, epoch),
             None => self.results[source.index()].needs(&self.query, epoch),
         }
@@ -301,7 +335,7 @@ impl SearchPage {
     }
 
     /// 开始一次单曲搜索，返回本次的序号。
-    fn begin(&mut self, source: OnlineSource, epoch: u64) -> u64 {
+    fn begin(&mut self, source: SearchSource, epoch: u64) -> u64 {
         let query = self.query.clone();
         self.scroll(source, SearchKind::Songs)
             .scroll_to_item_strict(0, ScrollStrategy::Top);
@@ -310,7 +344,7 @@ impl SearchPage {
 
     fn finish(
         &mut self,
-        source: OnlineSource,
+        source: SearchSource,
         sequence: u64,
         current_account: bool,
         result: Result<Vec<Track>, String>,
@@ -322,7 +356,7 @@ impl SearchPage {
     fn begin_cards(&mut self, source: OnlineSource, kind: SearchKind, epoch: u64) -> Option<u64> {
         let query = self.query.clone();
         let sequence = self.card_results_mut(source, kind)?.begin(&query, epoch);
-        self.scroll(source, kind)
+        self.scroll(SearchSource::Online(source), kind)
             .scroll_to_item_strict(0, ScrollStrategy::Top);
         Some(sequence)
     }
@@ -341,7 +375,12 @@ impl MusicDemo {
         if entering {
             self.push_history();
             if !self.search_page.visited {
-                self.search_page.source = self.library_source;
+                self.search_page.source =
+                    if self.filter == Filter::Qishui || self.on_qishui_library() {
+                        SearchSource::Qishui
+                    } else {
+                        SearchSource::Online(self.library_source)
+                    };
                 self.search_page.visited = true;
             }
             self.select_filter(Filter::Search, cx);
@@ -371,13 +410,24 @@ impl MusicDemo {
     /// 按当前分类发起搜索：单曲进曲目列表，其余进卡片网格。
     fn run_current_search(
         &mut self,
-        source: OnlineSource,
+        source: SearchSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.search_page.kind {
-            SearchKind::Songs => self.run_search(source, window, cx),
-            kind => self.run_card_search(source, kind, window, cx),
+        match (source, self.search_page.kind()) {
+            (SearchSource::Online(source), kind) if kind != SearchKind::Songs => {
+                self.run_card_search(source, kind, window, cx);
+            }
+            _ => self.run_search(source, window, cx),
+        }
+    }
+
+    pub(crate) fn select_search_source(&mut self, source: SearchSource, cx: &mut Context<Self>) {
+        if self.search_page.source != source {
+            self.search_page.source = source;
+            self.track_menu = None;
+            self.rebuild_track_list();
+            cx.notify();
         }
     }
 
@@ -562,19 +612,21 @@ impl MusicDemo {
             return;
         }
         let source = self.search_page.source;
-        if self.search_page.needs_hot(source) {
+        if let SearchSource::Online(source) = source
+            && self.search_page.needs_hot(source)
+        {
             self.load_hot(source, window, cx);
         }
         if self
             .search_page
-            .needs_search(source, self.providers.epoch(source))
+            .needs_search(source, source.epoch(&self.providers))
         {
             self.run_current_search(source, window, cx);
         }
     }
 
-    fn run_search(&mut self, source: OnlineSource, window: &mut Window, cx: &mut Context<Self>) {
-        let epoch = self.providers.epoch(source);
+    fn run_search(&mut self, source: SearchSource, window: &mut Window, cx: &mut Context<Self>) {
+        let epoch = source.epoch(&self.providers);
         let sequence = self.search_page.begin(source, epoch);
         if self.filter == Filter::Search && self.search_page.source == source {
             self.rebuild_track_list();
@@ -583,7 +635,11 @@ impl MusicDemo {
         let providers = self.providers.clone();
         self.search_page.results[source.index()].task =
             Some(cx.spawn_in(window, async move |view, cx| {
-                let result = io_pool::run(move || providers.search(source, &query, epoch)).await;
+                let result = io_pool::run(move || match source {
+                    SearchSource::Online(source) => providers.search(source, &query, epoch),
+                    SearchSource::Qishui => crate::providers::qishui::search_songs(&query),
+                })
+                .await;
                 view.update(cx, |this, cx| {
                     this.finish_search(source, sequence, epoch, result);
                     cx.notify();
@@ -595,7 +651,7 @@ impl MusicDemo {
 
     fn finish_search(
         &mut self,
-        source: OnlineSource,
+        source: SearchSource,
         sequence: u64,
         epoch: u64,
         result: Result<Vec<Track>, String>,
@@ -604,7 +660,7 @@ impl MusicDemo {
             library::sync_liked(&self.tracks, &mut tracks);
             tracks
         });
-        let current = self.providers.is_current(source, epoch);
+        let current = source.epoch(&self.providers) == epoch;
         if self.search_page.finish(source, sequence, current, result)
             && self.filter == Filter::Search
             && self.search_page.source == source
@@ -641,39 +697,48 @@ impl MusicDemo {
         &self,
         gutter: f32,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
         let source = self.search_page.source;
         let inner = (width - gutter * 2.0).min(CONTENT_MAX);
         let query = &self.search_page.query;
-        let kind = self.search_page.kind;
+        let kind = self.search_page.kind();
         let results = &self.search_page.results[source.index()];
-        let cards = self.search_page.card_results(source, kind);
+        let cards = match source {
+            SearchSource::Online(source) => self.search_page.card_results(source, kind),
+            SearchSource::Qishui => None,
+        };
         let (loading, error, count) = match cards {
             Some(cards) => (cards.loading, cards.error.as_ref(), cards.items.len()),
             None => (results.loading, results.error.as_ref(), results.items.len()),
         };
         let has_items = !query.is_empty() && !loading && error.is_none() && count > 0;
         let has_tracks = has_items && kind == SearchKind::Songs;
-        let draft = self.search.read(cx).value();
-        let field = ui::field_frame(
-            div().flex_1().min_w_0(),
+        let input = self.search.read(cx);
+        let draft = input.value();
+        let focused = input.focus_handle(cx).is_focused(window);
+        let minimal = ui::InterfaceStyle::current(cx) == ui::InterfaceStyle::Minimal;
+        let field = div().flex_1().min_w_0().child(
             Input::new(&self.search)
                 .id("search")
                 .aria_label("搜索音乐")
-                .h(px(38.0))
+                .appearance(false)
                 .w_full()
-                .border_color(p.separator)
+                .pl(px(10.0))
+                .pr(px(2.0))
                 .text_size(px(14.0))
                 .prefix(
                     Icon::new(IconName::Search)
-                        .size(px(16.0))
-                        .text_color(p.secondary),
+                        .size(px(17.0))
+                        .text_color(if focused { p.text } else { p.secondary }),
                 )
                 .when(!draft.is_empty() || !query.is_empty(), |input| {
                     input.suffix(
-                        ui::icon_button("clear-search", "icons/x.svg", 14.0, 26.0, false, cx)
+                        ui::icon_button("clear-search", "icons/x.svg", 14.0, 28.0, false, cx)
+                            .when(p.liquid, |button| button.rounded_full())
+                            .when(minimal, |button| button.rounded(px(6.0)))
                             .accessibility_label("清除搜索")
                             .tooltip("清除搜索")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -681,19 +746,47 @@ impl MusicDemo {
                             })),
                     )
                 }),
-            10.0,
-            &p,
         );
         let search_bar = h_flex()
+            .id("search-bar")
             .w_full()
             .max_w(px(640.0))
+            .h(px(46.0))
             .flex_shrink_0()
-            .gap(px(8.0))
+            .gap(px(4.0))
+            .p(px(4.0))
+            .when(p.liquid, |bar| ui::glass(bar, &p, 23.0))
+            .when(!p.liquid, |bar| {
+                bar.rounded(px(if minimal { 8.0 } else { 14.0 }))
+                    .bg(p.fill)
+                    .border_1()
+                    .border_color(p.separator)
+            })
+            .when(focused, |bar| {
+                let surface = if p.liquid { p.glass } else { p.fill };
+                let alpha = surface.a + p.hover.a * (1.0 - surface.a);
+                bar.bg(surface.blend(p.hover.alpha(p.hover.a / alpha)).alpha(alpha))
+            })
+            .when(!p.liquid && !p.solid, |bar| {
+                bar.shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), p.glass_highlight.opacity(0.5)).inset(),
+                ])
+            })
             .child(field)
             .child(
-                ui::push_button("submit-search", "搜索", true, cx)
-                    .h(px(38.0))
-                    .px(px(16.0))
+                ui::push_button("submit-search", "搜索", !p.liquid, cx)
+                    .h(px(36.0))
+                    .px(px(18.0))
+                    .rounded(px(if minimal { 6.0 } else { 10.0 }))
+                    .when(p.liquid, |button| {
+                        button
+                            .rounded_full()
+                            .bg(p.selection)
+                            .border_1()
+                            .border_color(p.glass_edge)
+                    })
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_shrink_0()
                     .disabled(draft.trim().is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.submit_search(window, cx))),
             );
@@ -709,7 +802,9 @@ impl MusicDemo {
                 .flex_shrink_0()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(self.kind_tabs(cx))
+                .when(matches!(source, SearchSource::Online(_)), |row| {
+                    row.child(self.kind_tabs(cx))
+                })
                 .child(div().flex_1())
                 .when_some(summary, |row, summary| {
                     row.child(
@@ -732,8 +827,10 @@ impl MusicDemo {
             .clone()
             .or_else(|| self.playback_state.snapshot.error.clone());
         let body = if query.is_empty() {
-            self.hot_view(cx)
-        } else if cards.is_some() {
+            self.search_home(cx)
+        } else if let SearchSource::Online(source) = source
+            && cards.is_some()
+        {
             self.cards_view(source, kind, inner, cx)
         } else if results.loading {
             // 与结果等尺寸的骨架：表头先到位，结果到达时不跳动。
@@ -857,7 +954,7 @@ impl MusicDemo {
                 columns,
                 tile_width,
                 |this, source, kind| this.search_page.card_results(source, kind),
-                self.search_page.scroll(source, kind),
+                self.search_page.scroll(SearchSource::Online(source), kind),
                 cx,
             ))
             .children(self.more_footer(
@@ -1099,10 +1196,8 @@ impl MusicDemo {
         }))
     }
 
-    /// 未搜索时的正文：最近搜索与热门搜索两个分区，胶囊自动换行，点击即搜。
-    fn hot_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn hot_section(&self, source: OnlineSource, cx: &mut Context<Self>) -> Div {
         let p = ui::palette(cx);
-        let source = self.search_page.source;
         let hot = &self.search_page.hot[source.index()];
         let content = if hot.loading || !hot.loaded {
             // 胶囊骨架：宽度错落，只在加载期间呼吸。
@@ -1149,6 +1244,16 @@ impl MusicDemo {
                 )
                 .into_any_element()
         };
+        v_flex()
+            .w_full()
+            .gap(px(SECTION_HEAD_GAP))
+            .child(section_header("热门搜索", None, &p))
+            .child(content)
+    }
+
+    /// 未搜索时显示最近搜索，以及当前平台支持的热门搜索。
+    fn search_home(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
         let searches = self.library.read(cx).searches().clone();
         let recent = (!searches.is_empty()).then(|| {
             v_flex()
@@ -1187,12 +1292,12 @@ impl MusicDemo {
             .overflow_y_scroll()
             .track_scroll(&self.browse_scroll)
             .children(recent)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(SECTION_HEAD_GAP))
-                    .child(section_header("热门搜索", None, &p))
-                    .child(content),
+            .when_some(
+                match self.search_page.source {
+                    SearchSource::Online(source) => Some(source),
+                    SearchSource::Qishui => None,
+                },
+                |view, source| view.child(self.hot_section(source, cx)),
             )
             .into_any_element()
     }
@@ -1307,8 +1412,8 @@ impl MusicDemo {
 
 #[cfg(test)]
 mod tests {
-    use super::SearchPage;
-    use crate::library::{OnlineSource, demo_tracks};
+    use super::{SearchPage, SearchSource};
+    use crate::library::{AudioInput, OnlineSource, demo_tracks};
     use crate::providers::{CardPage, SearchCard, SearchKind};
     use crate::{MusicDemo, Page};
     use gpui_kit::test::TestWindowExt;
@@ -1322,39 +1427,49 @@ mod tests {
         let (netease, qq) = (OnlineSource::Netease, OnlineSource::Qq);
         let mut page = SearchPage::new(netease);
         assert!(page.needs_hot(netease));
-        assert!(!page.needs_search(netease, 0), "未提交关键词不搜索");
+        let (netease_search, qq_search) = (SearchSource::Online(netease), SearchSource::Online(qq));
+        assert!(!page.needs_search(netease_search, 0), "未提交关键词不搜索");
         page.query = "晴天".into();
         assert!(!page.needs_hot(netease), "已有关键词时不读热搜");
-        assert!(page.needs_search(netease, 0));
+        assert!(page.needs_search(netease_search, 0));
 
-        let old = page.begin(netease, 0);
-        let new = page.begin(netease, 0);
-        assert!(!page.needs_search(netease, 0), "加载中不重复发起");
-        assert!(page.needs_search(netease, 1), "账号变化后可以替换旧请求");
-        page.finish(netease, old, true, Ok(demo_tracks()));
+        let old = page.begin(netease_search, 0);
+        let new = page.begin(netease_search, 0);
+        assert!(!page.needs_search(netease_search, 0), "加载中不重复发起");
+        assert!(
+            page.needs_search(netease_search, 1),
+            "账号变化后可以替换旧请求"
+        );
+        page.finish(netease_search, old, true, Ok(demo_tracks()));
         assert!(page.tracks().is_empty(), "旧序号回执不覆盖新请求");
-        page.finish(netease, new, true, Ok(demo_tracks()[..1].to_vec()));
+        page.finish(netease_search, new, true, Ok(demo_tracks()[..1].to_vec()));
         assert_eq!(page.tracks().len(), 1);
-        assert!(!page.needs_search(netease, 0));
+        assert!(!page.needs_search(netease_search, 0));
 
         // 另一平台分栏独立：切过去才按同一关键词补搜，不影响已有结果。
-        page.source = qq;
+        page.source = qq_search;
         assert!(page.tracks().is_empty());
-        assert!(page.needs_search(qq, 0));
-        let sequence = page.begin(qq, 0);
-        page.finish(qq, sequence, true, Err("QQ 搜索失败".into()));
-        assert!(!page.needs_search(qq, 0), "失败后等待用户重试，不自动循环");
-        page.source = netease;
+        assert!(page.needs_search(qq_search, 0));
+        let sequence = page.begin(qq_search, 0);
+        page.finish(qq_search, sequence, true, Err("QQ 搜索失败".into()));
+        assert!(
+            !page.needs_search(qq_search, 0),
+            "失败后等待用户重试，不自动循环"
+        );
+        page.source = netease_search;
         assert_eq!(page.tracks().len(), 1);
 
         // 新关键词让所有分栏过期；账号变化后旧结果需要重搜。
-        assert!(page.needs_search(netease, 1), "账号 epoch 变化后重搜");
-        let sequence = page.begin(netease, 1);
-        page.finish(netease, sequence, false, Ok(demo_tracks()));
+        assert!(
+            page.needs_search(netease_search, 1),
+            "账号 epoch 变化后重搜"
+        );
+        let sequence = page.begin(netease_search, 1);
+        page.finish(netease_search, sequence, false, Ok(demo_tracks()));
         assert!(page.tracks().is_empty(), "账号已变化的回执被丢弃");
-        assert!(page.needs_search(netease, 2));
+        assert!(page.needs_search(netease_search, 2));
         page.query = "稻香".into();
-        assert!(page.needs_search(qq, 0));
+        assert!(page.needs_search(qq_search, 0));
     }
 
     fn card(id: &str) -> SearchCard {
@@ -1373,29 +1488,32 @@ mod tests {
         let mut page = SearchPage::new(netease);
         page.query = "晴天".into();
         page.kind = SearchKind::Albums;
-        assert!(page.needs_search(netease, 0));
+        assert!(page.needs_search(SearchSource::Online(netease), 0));
         let old = page.begin_cards(netease, SearchKind::Albums, 0).unwrap();
         let new = page.begin_cards(netease, SearchKind::Albums, 0).unwrap();
-        assert!(!page.needs_search(netease, 0), "加载中不重复发起");
+        assert!(
+            !page.needs_search(SearchSource::Online(netease), 0),
+            "加载中不重复发起"
+        );
         let albums = page.card_results_mut(netease, SearchKind::Albums).unwrap();
         albums.finish(old, true, Ok(vec![card("1"), card("2")]));
         assert!(albums.items.is_empty(), "旧序号回执不覆盖新请求");
         albums.finish(new, true, Ok(vec![card("1")]));
-        assert!(!page.needs_search(netease, 0));
+        assert!(!page.needs_search(SearchSource::Online(netease), 0));
 
         // 换分类各自补搜，单曲结果与专辑结果互不覆盖。
         page.kind = SearchKind::Artists;
-        assert!(page.needs_search(netease, 0));
+        assert!(page.needs_search(SearchSource::Online(netease), 0));
         page.kind = SearchKind::Songs;
-        assert!(page.needs_search(netease, 0));
+        assert!(page.needs_search(SearchSource::Online(netease), 0));
         assert!(page.begin_cards(netease, SearchKind::Songs, 0).is_none());
         let albums = page.card_results(netease, SearchKind::Albums).unwrap();
         assert_eq!(albums.items.len(), 1);
         // 新关键词或账号变化后卡片也过期。
         page.kind = SearchKind::Albums;
-        assert!(page.needs_search(netease, 1));
+        assert!(page.needs_search(SearchSource::Online(netease), 1));
         page.query = "稻香".into();
-        assert!(page.needs_search(netease, 0));
+        assert!(page.needs_search(SearchSource::Online(netease), 0));
     }
 
     fn cards(ids: &[&str], more: bool) -> Result<CardPage, String> {
@@ -1493,19 +1611,22 @@ mod tests {
             view.update(cx, |view, _| {
                 sequence = view.search_page.results[0].sequence;
                 let epoch = view.providers.epoch(netease);
-                view.finish_search(netease, sequence, epoch, Ok(tracks));
+                view.finish_search(SearchSource::Online(netease), sequence, epoch, Ok(tracks));
             });
             window.render_frame(cx);
             assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
             assert!(window.try_find(("search-skeleton", 0usize)).is_none());
             assert!(window.find("play-all").visible());
-            let scroll = view.read(cx).search_page.scroll(netease, SearchKind::Songs);
+            let scroll = view
+                .read(cx)
+                .search_page
+                .scroll(SearchSource::Online(netease), SearchKind::Songs);
             scroll.scroll_to_item_strict(8, ScrollStrategy::Top);
             window.render_frame(cx);
             offset = view
                 .read(cx)
                 .search_page
-                .scroll(netease, SearchKind::Songs)
+                .scroll(SearchSource::Online(netease), SearchKind::Songs)
                 .0
                 .borrow()
                 .base_handle
@@ -1537,14 +1658,41 @@ mod tests {
             window.render_frame(cx);
             window.click("back", cx);
             assert!(view.read(cx).page == Page::Search, "返回搜索页");
-            assert!(view.read(cx).search_page.kind == SearchKind::Albums);
+            assert!(view.read(cx).search_page.kind() == SearchKind::Albums);
             window.render_frame(cx);
+            crate::interface::test_switch_source(window, "qishui-source", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).search_page.source, SearchSource::Qishui);
+            assert_eq!(view.read(cx).search_page.kind(), SearchKind::Songs);
+            assert!(
+                window
+                    .try_find(("search-kind", SearchKind::Albums.index()))
+                    .is_none()
+            );
+            let mut track = demo_tracks().remove(0);
+            track.input = AudioInput::Qishui(crate::domain::QishuiTrackId::parse("12345").unwrap());
+            let expected = track.clone();
+            view.update(cx, |view, _| {
+                let result = &view.search_page.results[SearchSource::Qishui.index()];
+                assert!(result.loading);
+                view.finish_search(SearchSource::Qishui, result.sequence, 0, Ok(vec![track]));
+            });
+            window.render_frame(cx);
+            assert!(view.read(cx).track_list_visible());
+            let current = view.read(cx);
+            assert!(current.displayed_tracks()[current.visible_tracks(cx)[0]].same_song(&expected));
+            window.click("enqueue-all", cx);
+            assert!(view.read(cx).playback.read(cx).state().queue[0].same_song(&expected));
+            crate::interface::test_switch_source(window, "netease", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).search_page.kind(), SearchKind::Albums);
+            assert!(window.try_find(("search-card", 0usize)).is_some());
             window.click(("search-kind", SearchKind::Songs.index()), cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
 
             // 切到 QQ 分栏按同一关键词补搜，网易结果保留。
-            window.click("qq", cx);
+            crate::interface::test_switch_source(window, "qq", cx);
             window.render_frame(cx);
             assert!(view.read(cx).search_page.results[1].loading);
             assert_eq!(view.read(cx).search_page.results[0].items.len(), count);
@@ -1564,9 +1712,9 @@ mod tests {
         .unwrap();
         cx.update_window(handle, |_, window, cx| {
             assert!(view.read(cx).page == Page::Search, "通过导航返回结果");
-            assert!(view.read(cx).search_page.source == qq);
+            assert!(view.read(cx).search_page.source == SearchSource::Online(qq));
             window.render_frame(cx);
-            window.click("netease", cx);
+            crate::interface::test_switch_source(window, "netease", cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).visible_tracks(cx).len(), count);
             assert_eq!(window.find("search").value(), Some("晴天 live"));
@@ -1574,7 +1722,7 @@ mod tests {
             assert_eq!(page.query, "晴天");
             assert_eq!(page.results[0].sequence, sequence, "回到结果后不重新请求");
             assert_eq!(
-                page.scroll(netease, SearchKind::Songs)
+                page.scroll(SearchSource::Online(netease), SearchKind::Songs)
                     .0
                     .borrow()
                     .base_handle

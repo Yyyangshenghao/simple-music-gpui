@@ -4,7 +4,9 @@
 mod modes;
 pub(crate) use modes::{ListeningMode, listening_modes, preference_modes};
 mod playlists;
+mod search;
 pub(crate) use playlists::{PlaylistDetailCursor, PlaylistDetailPage, PlaylistItem, PlaylistPage};
+pub(crate) use search::{guest_search, search_songs};
 
 use super::{
     QrStatus, Value, client,
@@ -615,7 +617,7 @@ fn qishui_image_parts(image: &Value) -> Option<(&str, &str, Option<&str>)> {
 }
 
 /// 搜索批次标识：UUID v4 形状的随机串，同一次搜索的翻页共用。
-pub(crate) fn search_id() -> Result<String, String> {
+fn search_id() -> Result<String, String> {
     let mut raw = random::<16>()?;
     raw[6] = (raw[6] & 0x0f) | 0x40;
     raw[8] = (raw[8] & 0x3f) | 0x80;

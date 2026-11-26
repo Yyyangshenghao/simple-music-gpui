@@ -297,7 +297,7 @@ impl MusicDemo {
             || (self.page == Page::Explore && self.home)
             || (self.page == Page::Search
                 && (self.search_page.query.is_empty()
-                    || self.search_page.kind != crate::providers::SearchKind::Songs)))
+                    || self.search_page.kind() != crate::providers::SearchKind::Songs)))
     }
 
     /// 当前页面列表里正在播放的那一行。
@@ -317,7 +317,7 @@ impl MusicDemo {
         if let Some(row) = self.current_row(cx) {
             let scroll = if self.page == Page::Search {
                 self.search_page
-                    .scroll(self.search_page.source, self.search_page.kind)
+                    .scroll(self.search_page.source, self.search_page.kind())
             } else {
                 &self.tracks_scroll
             };

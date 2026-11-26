@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const PAGE_SIZE: usize = 100;
 const MAX_TRACKS: usize = 10_000;
+pub(super) const QQ_LIKED_PLAYLIST_ID: &str = "qq-liked:201";
 
 pub struct PlaylistPage {
     pub title: String,
@@ -256,49 +257,8 @@ impl Providers {
                 (tracks, page.len(), end < ids.len())
             }
             OnlineSource::Qq => {
-                let values = cookie_map(&session.cookie);
-                let uin = qq_uin(&values);
-                let key = qq_key(&values);
-                let mut comm = json!({"ct": 24, "cv": 0, "uin": uin, "format": "json"});
-                if !key.is_empty() {
-                    comm["authst"] = key.into();
-                }
-                let liked = cursor.id == "qq-liked:201";
-                if liked && session.cookie.is_empty() {
-                    return Err("读取 QQ 我喜欢需要先导入账号 Cookie".into());
-                }
-                let id: u64 = if liked {
-                    0
-                } else {
-                    cursor.id.parse().map_err(|_| "QQ 歌单 ID 无效")?
-                };
-                let value = qq_request(
-                    &json!({"comm": comm, "playlist": {
-                        "module": "music.srfDissInfo.DissInfo", "method": "CgiGetDiss",
-                        "param": {"disstid": id, "dirid": if liked {201} else {0}, "tag": true, "song_begin": cursor.offset,
-                            "song_num": PAGE_SIZE, "userinfo": true, "orderlist": true, "onlysonglist": false}
-                    }}),
-                    &session.cookie,
-                )?;
-                let block = &value["playlist"];
-                let data = &block["data"];
-                if [
-                    &value["code"],
-                    &block["code"],
-                    &data["code"],
-                    &data["subcode"],
-                ]
-                .iter()
-                .any(|code| !code.is_null() && code.as_i64().unwrap_or(-1) != 0)
-                {
-                    return Err("QQ 歌单读取被拒绝，请检查歌单 ID、账号会话或访问权限".into());
-                }
-                let songs = data["songlist"]
-                    .as_array()
-                    .ok_or("QQ 未返回曲目列表，未将本次请求视为空歌单")?;
-                if songs.len() > PAGE_SIZE {
-                    return Err("QQ 返回的分页大小异常，请重新打开歌单".into());
-                }
+                let data = qq_playlist_data(&cursor.id, cursor.offset, PAGE_SIZE, &session.cookie)?;
+                let songs = qq_playlist_songs(&data, PAGE_SIZE)?;
                 let detail = &data["dirinfo"];
                 cursor.title = detail["title"]
                     .as_str()
@@ -360,6 +320,66 @@ impl Providers {
             next: (has_more && !limited).then_some(cursor),
         })
     }
+}
+
+pub(super) fn qq_playlist_data(
+    id: &str,
+    offset: usize,
+    limit: usize,
+    cookie: &str,
+) -> Result<Value, String> {
+    let liked = id == QQ_LIKED_PLAYLIST_ID;
+    if liked && cookie.is_empty() {
+        return Err("读取 QQ 我喜欢需要先导入账号 Cookie".into());
+    }
+    let id: u64 = if liked {
+        0
+    } else {
+        id.parse().map_err(|_| "QQ 歌单 ID 无效")?
+    };
+    let values = cookie_map(cookie);
+    let uin = qq_uin(&values);
+    let key = qq_key(&values);
+    let mut comm = json!({"ct": 24, "cv": 0, "uin": uin, "format": "json"});
+    if !key.is_empty() {
+        comm["authst"] = key.into();
+    }
+    let mut value = qq_request(
+        &json!({"comm": comm, "playlist": {
+            "module": "music.srfDissInfo.DissInfo", "method": "CgiGetDiss",
+            "param": {"disstid": id, "dirid": if liked {201} else {0}, "tag": true, "song_begin": offset,
+                "song_num": limit, "userinfo": true, "orderlist": true, "onlysonglist": false}
+        }}),
+        cookie,
+    )?;
+    let block = &value["playlist"];
+    let data = &block["data"];
+    if [
+        &value["code"],
+        &block["code"],
+        &data["code"],
+        &data["subcode"],
+    ]
+    .iter()
+    .any(|code| !code.is_null() && code.as_i64().unwrap_or(-1) != 0)
+    {
+        return Err("QQ 歌单读取被拒绝，请检查歌单 ID、账号会话或访问权限".into());
+    }
+    value
+        .get_mut("playlist")
+        .and_then(|block| block.get_mut("data"))
+        .map(Value::take)
+        .ok_or_else(|| "QQ 未返回歌单详情".into())
+}
+
+pub(super) fn qq_playlist_songs(data: &Value, limit: usize) -> Result<&[Value], String> {
+    let songs = data["songlist"]
+        .as_array()
+        .ok_or("QQ 未返回曲目列表，未将本次请求视为空歌单")?;
+    if songs.len() > limit {
+        return Err("QQ 返回的分页大小异常，请重新打开歌单".into());
+    }
+    Ok(songs)
 }
 
 fn netease_album_page(value: &Value) -> Result<PlaylistPage, String> {
@@ -488,7 +508,7 @@ fn netease_shortlink_destination(current: &Url, location: &str) -> Result<Url, S
 
 fn playlist_id(source: OnlineSource, input: &str) -> Result<String, String> {
     let input = input.trim();
-    if source == OnlineSource::Qq && input == "qq-liked:201" {
+    if source == OnlineSource::Qq && input == QQ_LIKED_PLAYLIST_ID {
         return Ok(input.into());
     }
     if let Some(id) = valid_id(input) {

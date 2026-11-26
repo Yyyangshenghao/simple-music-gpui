@@ -332,6 +332,14 @@ impl TrackList {
 
 const QUEUE_ROW_HEIGHT: f32 = 54.0;
 
+fn scroll_to_playing_queue_row(scroll: &UniformListScrollHandle, current: usize, count: usize) {
+    if count - current <= 2 {
+        scroll.scroll_to_item_strict(count - 1, ScrollStrategy::Bottom);
+    } else {
+        scroll.scroll_to_item_strict(current, ScrollStrategy::Center);
+    }
+}
+
 struct QueueReorder {
     from: usize,
     target: usize,
@@ -688,7 +696,7 @@ impl Drop for MusicDemo {
 
 impl MusicDemo {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("歌曲、歌单、专辑或歌手"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("输入关键词"));
         let playlist_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴当前平台的完整歌单链接或数字 ID")
         });
@@ -714,7 +722,7 @@ impl MusicDemo {
         let playback_state = playback.read(cx).state().clone();
         let queue_scroll = UniformListScrollHandle::new();
         if let Some(current) = playback_state.current {
-            queue_scroll.scroll_to_item(current, ScrollStrategy::Center);
+            scroll_to_playing_queue_row(&queue_scroll, current, playback_state.queue.len());
         }
         let initial_progress = playback_state
             .snapshot
@@ -1032,6 +1040,13 @@ impl MusicDemo {
         if changed_queue || changed_song {
             self.cancel_queue_drag(window, cx);
             self.queue_landing = None;
+        }
+        // 只在选中新的播放项时跟随，保留手动浏览和拖动排序的位置。
+        if let Some(current) = state.current
+            && (self.playback_state.current.is_none()
+                || (changed_song && (changed_current || changed_queue)))
+        {
+            scroll_to_playing_queue_row(&self.queue_scroll, current, state.queue.len());
         }
         if self.progress_seek.as_ref().is_some_and(|seek| {
             // 在线解码器接到指令后仍可能在等数据，此时回执里的位置还是旧的。
@@ -5925,6 +5940,11 @@ mod ui_tests {
                 })
                 .unwrap();
             window.render_frame(cx);
+            crate::interface::test_switch_source(window, "qq", cx);
+            window.hover("open-settings", cx);
+            cx.set_reduce_motion(true);
+            window.render_frame(cx);
+            let platform = window.find(("source-card", 1usize)).bounds();
             let before = view.read(cx).playback.read(cx).state().clone();
             assert_eq!(InterfaceStyle::current(cx), InterfaceStyle::Classic);
             window.click("open-settings", cx);
@@ -5933,9 +5953,14 @@ mod ui_tests {
             window.click("liquid_glass", cx);
             assert_eq!(InterfaceStyle::current(cx), InterfaceStyle::LiquidGlass);
             window.render_frame(cx);
+            assert_eq!(window.find(("source-card", 1usize)).bounds(), platform);
+            assert!(view.read(cx).filter == super::Filter::Qq);
             window.click("minimal", cx);
             assert_eq!(InterfaceStyle::current(cx), InterfaceStyle::Minimal);
             assert!(ui::palette(cx).solid);
+            window.render_frame(cx);
+            assert_eq!(window.find(("source-card", 1usize)).bounds(), platform);
+            assert!(view.read(cx).filter == super::Filter::Qq);
             let after = view.read(cx).playback.read(cx).state();
             assert_eq!(after.session, before.session);
             assert_eq!(after.current, before.current);
@@ -6062,7 +6087,17 @@ mod ui_tests {
                 });
                 window.render_frame(cx);
                 assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
-                assert!(view.read(cx).home_cancel.is_none());
+                let this = view.read(cx);
+                let source = crate::OnlineSource::Qq;
+                assert_eq!(
+                    this.home_feed.key,
+                    Some((source, this.providers.epoch(source)))
+                );
+                assert!(
+                    this.home_cancel
+                        .as_ref()
+                        .is_some_and(|batch| !std::sync::Arc::ptr_eq(batch, &cancel))
+                );
             })
             .unwrap();
         }
@@ -6339,6 +6374,30 @@ mod ui_tests {
                 view.update(cx, |this, cx| this.select_filter(Filter::Qq, cx));
                 window.render_frame(cx);
                 assert!(window.try_find(("home-chart", 0usize)).is_none());
+                let source = OnlineSource::Qq;
+                view.update(cx, |this, cx| {
+                    this.ensure_home(window, cx);
+                    let epoch = this.providers.epoch(source);
+                    let batch = this.home_cancel.clone().unwrap();
+                    assert!(!this.providers.has_cookie(source));
+                    assert!(this.accept_home_reply(
+                        source,
+                        epoch,
+                        &batch,
+                        HomeReply::Recommendations(Ok(vec![DiscoveryPlaylist {
+                            source,
+                            id: "7891591354".into(),
+                            title: "QQ 推荐歌单".into(),
+                            creator: String::new(),
+                            cover_url: None,
+                            count: Some(100),
+                        }]))
+                    ));
+                });
+                window.render_frame(cx);
+                assert!(window.try_find(("recommend", 0usize)).is_some());
+                assert!(window.try_find(("discovery", 1usize)).is_some());
+                assert!(window.try_find(("discovery", 0usize)).is_none());
             })
             .unwrap();
         }
@@ -6969,9 +7028,17 @@ mod ui_tests {
 
         cx.update(gpui_kit::init);
         let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| MusicDemo::new(window, cx))
-            })
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(960.0), px(540.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+            )
             .unwrap()
         });
         cx.update_window(handle, |_, window, cx| {
@@ -6996,9 +7063,20 @@ mod ui_tests {
                     window.find(selection).bounds().left()
                 );
             }
+            let library_tab_width = |window: &gpui_kit::Window| {
+                let tabs = ["playlists", "collected", "recent", "local"]
+                    .map(|id| window.find(id).bounds());
+                assert!(tabs.iter().all(|tab| tab.top() == tabs[0].top()));
+                assert!(tabs[3].right() <= window.find("main").bounds().right());
+                tabs[0].size.width
+            };
+            let horizontal_width = library_tab_width(window);
+            // 4 个 13pt 汉字、14pt 图标、6pt 间距和两侧各 6pt。
+            assert!(horizontal_width >= px(84.0));
             let top_height = window.find("library").bounds().size.height;
             InterfaceStyle::LiquidGlass.select(window, cx);
             window.render_frame(cx);
+            assert!(library_tab_width(window) < horizontal_width);
             for (indicator, previous, selection) in options {
                 let lens = window.find(indicator).bounds();
                 let target = window.find(selection).bounds();
@@ -7011,6 +7089,7 @@ mod ui_tests {
 
             InterfaceStyle::Minimal.select(window, cx);
             window.render_frame(cx);
+            assert_eq!(library_tab_width(window), horizontal_width);
             for (_, previous, selection) in options {
                 assert_eq!(
                     window.find(previous).bounds().right(),
@@ -7018,6 +7097,178 @@ mod ui_tests {
                 );
             }
             assert!(view.read(cx).library_albums);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn source_picker_reveals_choices_and_keeps_its_right_edge(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(960.0), px(540.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+            )
+            .unwrap()
+        });
+        let (closed, account) = cx
+            .update_window(handle, |_, window, cx| {
+                cx.set_reduce_motion(false);
+                window.render_frame(cx);
+                let closed = window.find("source-picker").bounds();
+                let account = window.find("account").bounds();
+                assert!(window.try_find("qq").is_none());
+                assert!(window.try_find("qishui-source").is_none());
+                window.hover("netease", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("source-picker").bounds(), closed);
+                (closed, account)
+            })
+            .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(45));
+        let opening = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let opening = window.find("source-picker").bounds();
+                assert!(opening.size.width > closed.size.width);
+                assert_eq!(opening.right(), closed.right());
+                window.hover("account", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("source-picker").bounds(), opening);
+                opening
+            })
+            .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(35));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let closing = window.find("source-picker").bounds();
+            assert!(
+                closed.size.width < closing.size.width && closing.size.width < opening.size.width
+            );
+            window.hover("netease", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("source-picker").bounds(), closing);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(250));
+        let (netease, qq, qishui) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let open = window.find("source-picker").bounds();
+                assert!(open.size.width > opening.size.width);
+                assert_eq!(open.right(), closed.right());
+                assert_eq!(window.find("account").bounds(), account);
+                let qq = window.find("qq").bounds();
+                assert!(qq.right() < window.find("netease").bounds().left());
+                window.hover("qq", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("source-picker").bounds(), open);
+                let netease = window.find(("source-card", 0usize)).bounds();
+                let qq = window.find(("source-card", 1usize)).bounds();
+                let qishui = window.find(("source-card", 2usize)).bounds();
+                window.click("qq", cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).filter == Filter::Qq);
+                assert_eq!(window.find(("source-card", 0usize)).bounds(), netease);
+                assert_eq!(window.find(("source-card", 1usize)).bounds(), qq);
+                (netease, qq, qishui)
+            })
+            .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(110));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let old = window.find(("source-card", 0usize)).bounds();
+            let incoming = window.find(("source-card", 1usize)).bounds();
+            assert!(qq.right() < old.right() && old.right() < netease.right());
+            assert!(qq.right() < incoming.right() && incoming.right() < netease.right());
+            assert!(old.top() > netease.top());
+            assert!(incoming.top() < qq.top());
+            assert_eq!(window.find(("source-card", 2usize)).bounds(), qishui);
+
+            let top_button = window.find("qq").bounds();
+            let lower_button = window.find("netease").bounds();
+            let overlap = top_button.intersect(&lower_button);
+            assert!(overlap.size.width > px(0.0) && overlap.size.height > px(0.0));
+            window.click_at("qq", overlap.center() - top_button.origin, cx);
+            assert!(view.read(cx).filter == Filter::Qq, "重叠区只响应上层卡片");
+
+            window.click("netease", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).filter == Filter::Netease);
+            assert_eq!(window.find(("source-card", 0usize)).bounds(), old);
+            assert_eq!(window.find(("source-card", 1usize)).bounds(), incoming);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(("source-card", 0usize)).bounds(), netease);
+            assert_eq!(window.find(("source-card", 1usize)).bounds(), qq);
+            window.click("qq", cx);
+            window.hover("account", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("source-picker").bounds(), closed);
+            assert!(window.try_find("netease").is_none());
+            assert_eq!(
+                window.find(("source-card", 1usize)).bounds().right(),
+                closed.right(),
+            );
+
+            cx.set_reduce_motion(true);
+            for _ in 0..64 {
+                if window.find("qq").focused() == Some(true) {
+                    break;
+                }
+                window.focus_next(cx);
+                window.render_frame(cx);
+            }
+            assert_eq!(window.find("qq").focused(), Some(true));
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("netease").is_some());
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("netease").is_none());
+            assert_eq!(window.find("qq").focused(), Some(true));
+
+            window.press("enter", cx);
+            window.render_frame(cx);
+            window.focus_next(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("netease").focused(), Some(true));
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).filter == Filter::Netease);
+            assert!(window.try_find("qq").is_none());
+            assert_eq!(window.find("netease").focused(), Some(true));
+
+            window.press("enter", cx);
+            window.render_frame(cx);
+            for _ in 0..3 {
+                window.focus_next(cx);
+                window.render_frame(cx);
+            }
+            assert!(window.try_find("qq").is_none(), "焦点离开一组后应收起");
         })
         .unwrap();
     }
@@ -7044,23 +7295,26 @@ mod ui_tests {
             window.click("explore", cx);
             assert!(view.read(cx).filter == Filter::Netease);
             // 窄窗仍能看到完整名称并点入汽水，入口不能与账号按钮重叠。
+            cx.set_reduce_motion(true);
+            window.hover("source-picker", cx);
+            window.render_frame(cx);
             let entry = window.find("qishui-source").bounds();
             let label = window.find("qishui-source-label").bounds();
             assert!(
                 entry.contains(&label.center())
                     && entry.right() <= window.find("account").bounds().left()
             );
-            window.click("qishui-source", cx);
+            crate::interface::test_switch_source(window, "qishui-source", cx);
             window.render_frame(cx);
             window.find("qishui-mode-page");
             // 顶部平台分段控件切换浏览来源。
-            window.click("qq", cx);
+            crate::interface::test_switch_source(window, "qq", cx);
             assert!(view.read(cx).filter == Filter::Qq);
             use_demos_as_local_files(&view, cx);
             window.click("library", cx);
             assert!(view.read(cx).filter == Filter::Playlists);
             // 歌单页切换平台只改变读取来源，不离开当前分类。
-            window.click("netease", cx);
+            crate::interface::test_switch_source(window, "netease", cx);
             assert!(view.read(cx).filter == Filter::Playlists);
             assert!(view.read(cx).library_source == crate::OnlineSource::Netease);
             window.click("back", cx);
@@ -7501,6 +7755,90 @@ mod ui_tests {
             assert!(view.read(cx).playback_state.current.is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn queue_follows_playback_changes_without_interrupting_browsing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(960.0), px(720.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+            )
+            .unwrap()
+        });
+        let (playback, scroll) = cx.update(|cx| {
+            let view = view.read(cx);
+            (
+                view.playback.clone(),
+                view.queue_scroll.0.borrow().base_handle.clone(),
+            )
+        });
+        let assert_centered = |index: usize, window: &gpui_kit::Window| {
+            let row = window.find(("queue-row", index)).bounds();
+            let viewport = scroll.bounds();
+            assert!((row.center().y - viewport.center().y).abs() <= px(1.0));
+        };
+        let track = crate::library::demo_tracks().remove(0);
+        cx.update(|cx| playback.update(cx, |core, cx| core.play_list(vec![track; 40], 24, cx)))
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_centered(24, window);
+            scroll.set_offset(Default::default());
+        })
+        .unwrap();
+
+        cx.update(|cx| playback.update(cx, |core, cx| core.volume(0.5, cx)))
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(scroll.offset().y, px(0.0));
+        })
+        .unwrap();
+
+        cx.update(|cx| playback.update(cx, |core, cx| core.skip(core.state().session, true, cx)))
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).playback_state.current, Some(25));
+            assert_centered(25, window);
+        })
+        .unwrap();
+
+        let play_queued = |index, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                playback.update(cx, |core, cx| {
+                    let queue = core.state().queue.clone();
+                    core.play_queued(core.state().session, &queue, index, cx)
+                })
+            })
+            .unwrap();
+        };
+        for current in [26, 37] {
+            play_queued(current, cx);
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_centered(current, window);
+            })
+            .unwrap();
+        }
+
+        for current in [38, 39] {
+            play_queued(current, cx);
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

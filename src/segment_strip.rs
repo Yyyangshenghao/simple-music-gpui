@@ -104,6 +104,9 @@ pub(crate) fn segmented_choice(
                     |button| button.surface(transparent_black(), transparent_black()),
                     |button| {
                         button
+                            .when(item.icon.is_some() && !item.label.is_empty(), |button| {
+                                button.px(px(6.0))
+                            })
                             .when(active, |button| {
                                 button.surface(palette.hover.opacity(0.5), palette.pressed)
                             })

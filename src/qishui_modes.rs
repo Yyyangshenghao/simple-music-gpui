@@ -1103,12 +1103,14 @@ mod tests {
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 cx.set_reduce_motion(true);
+                window.hover("source-picker", cx);
+                window.render_frame(cx);
                 window.find("qishui-source-label");
                 assert!(window.try_find("home-qishui").is_none());
-                window.click("qq", cx);
+                crate::interface::test_switch_source(window, "qq", cx);
                 window.render_frame(cx);
                 assert!(window.try_find("home-qishui").is_none());
-                window.click("qishui-source", cx);
+                crate::interface::test_switch_source(window, "qishui-source", cx);
                 window.render_frame(cx);
                 window.find("qishui-mode-page");
                 view.update(cx, |this, cx| {
@@ -1358,7 +1360,7 @@ mod tests {
                 "fresh"
             );
             assert!(view.read(cx).playback_state.queue.is_empty());
-            window.click("qq", cx);
+            crate::interface::test_switch_source(window, "qq", cx);
             window.render_frame(cx);
             assert!(view.read(cx).qishui_modes.loading.is_none());
             assert!(window.try_find("qishui-mode-page").is_none());

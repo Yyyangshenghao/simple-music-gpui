@@ -94,6 +94,16 @@ impl Control {
         self
     }
 
+    pub fn tab_index(mut self, index: isize) -> Self {
+        self.button = self.button.tab_index(index);
+        self
+    }
+
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.button = self.button.track_focus(focus);
+        self
+    }
+
     pub fn toggled(mut self, toggled: bool) -> Self {
         self.button = self.button.toggled(toggled);
         self

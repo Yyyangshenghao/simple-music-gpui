@@ -893,33 +893,6 @@ pub fn on_filled(foreground: Hsla, amount: f32) -> Hsla {
     foreground.opacity(amount)
 }
 
-/// 分段控件的选中指示器：滑到当前项；没有选中项时隐藏。
-pub fn segment_indicator(
-    id: &'static str,
-    left: f32,
-    width: f32,
-    radius: Pixels,
-    visible: bool,
-    p: &Palette,
-) -> impl IntoElement + use<> {
-    div()
-        .absolute()
-        .top(px(2.0))
-        .bottom(px(2.0))
-        .w(px(width))
-        .rounded(radius)
-        .bg(if p.dark {
-            rgba(0xffffff24).into()
-        } else {
-            p.content
-        })
-        .shadow(vec![
-            BoxShadow::new(px(0.0), px(1.0), p.shadow.opacity(0.5)).blur_radius(px(3.0)),
-        ])
-        .when(!visible, |indicator| indicator.opacity(0.0))
-        .slide_to(id, left, |indicator, left| indicator.left(px(2.0 + left)))
-}
-
 /// 玻璃功能层：半透明底、顶部高光、细边与柔和悬浮阴影。GPUI 不能模糊窗口内的内容，
 /// 这里是“Liquid Glass 风格近似”，实色降级时底色不透明、只保留边界与阴影。
 pub fn glass<E: Styled>(element: E, p: &Palette, radius: f32) -> E {

@@ -1,6 +1,8 @@
 //! 账号歌单只读发现；凭据和分页绑定发起时的账号，不写回平台。
-use super::catalog::{count, valid_id};
-use super::{OnlineSource, Providers, Value, client, cookie_map, json, netease, qq_uin, read_json};
+use super::catalog::{QQ_LIKED_PLAYLIST_ID, count, qq_playlist_data, qq_playlist_songs, valid_id};
+use super::{
+    OnlineSource, Providers, Value, client, cookie_map, json, map_track, netease, qq_uin, read_json,
+};
 
 const PAGE_SIZE: usize = 100;
 const MAX_PLAYLISTS: usize = 2000;
@@ -212,10 +214,18 @@ impl Providers {
         if items.len() > PAGE_SIZE || (items.is_empty() && more) {
             return Err("账号歌单分页异常，已停止继续读取".into());
         }
-        let playlists = items
+        let mut playlists: Vec<_> = items
             .iter()
             .filter_map(|item| map_playlist(cursor.source, item, cursor.collected))
             .collect();
+        if cursor.source == OnlineSource::Qq && !cursor.collected {
+            fill_qq_liked_cover(&mut playlists, || {
+                qq_playlist_data(QQ_LIKED_PLAYLIST_ID, 0, 1, &session.cookie)
+            });
+            if !self.is_current(cursor.source, cursor.epoch) {
+                return Err("账号会话已变化，请重新读取我的歌单".into());
+            }
+        }
         cursor.read += items.len();
         cursor.offset += items.len();
         let next = more || (cursor.source == OnlineSource::Qq && !cursor.collected);
@@ -360,7 +370,7 @@ pub(super) fn map_playlist(
         OnlineSource::Qq => {
             let liked = !collected && super::id_text(&item["dirid"]).as_deref() == Some("201");
             let id = if liked {
-                "qq-liked:201".into()
+                QQ_LIKED_PLAYLIST_ID.into()
             } else {
                 ["dissid", "tid", "diss_id", "id"]
                     .iter()
@@ -388,6 +398,26 @@ pub(super) fn map_playlist(
         count,
         subscribed,
     })
+}
+
+fn fill_qq_liked_cover(
+    playlists: &mut [UserPlaylist],
+    fetch: impl FnOnce() -> Result<Value, String>,
+) {
+    let Some(liked) = playlists
+        .iter_mut()
+        .find(|playlist| playlist.id == QQ_LIKED_PLAYLIST_ID && playlist.cover_url.is_none())
+    else {
+        return;
+    };
+    let Ok(data) = fetch() else {
+        return;
+    };
+    let source = OnlineSource::Qq;
+    liked.cover_url = super::playlist_cover_url(source, &data["dirinfo"]).or_else(|| {
+        let song = qq_playlist_songs(&data, 1).ok()?.first()?;
+        map_track(source, song)?.cover_url
+    });
 }
 
 #[cfg(test)]
@@ -527,6 +557,51 @@ mod tests {
         )
         .unwrap();
         assert!(missing.cover_url.is_none());
+    }
+
+    #[test]
+    fn qq_liked_cover_preserves_list_art_then_prefers_detail_art_to_the_first_track() {
+        let liked = |cover| {
+            map_playlist(
+                OnlineSource::Qq,
+                &json!({"dirid": 201, "diss_name":"我喜欢", "logo": cover}),
+                false,
+            )
+            .unwrap()
+        };
+        let mut existing = [liked("https://qpic.y.qq.com/list.jpg")];
+        fill_qq_liked_cover(&mut existing, || panic!("已有封面时不请求详情"));
+        let song =
+            json!({"track_info": {"mid": "001abcd", "name": "首曲", "album": {"mid": "002abcd"}}});
+        let mut missing = [liked("?n=1")];
+        fill_qq_liked_cover(&mut missing, || {
+            Ok(json!({"dirinfo": {"logo": "//qpic.y.qq.com/detail.jpg?n=1"}, "songlist": [song]}))
+        });
+        assert_eq!(
+            missing[0].cover_url.as_deref(),
+            Some("https://qpic.y.qq.com/detail.jpg")
+        );
+        let mut missing = [liked("?n=1")];
+        fill_qq_liked_cover(&mut missing, || {
+            Ok(json!({"dirinfo": {"logo": "//qpic.y.qq.com/detail.jpg?n=1"}}))
+        });
+        assert_eq!(
+            missing[0].cover_url.as_deref(),
+            Some("https://qpic.y.qq.com/detail.jpg")
+        );
+        let mut missing = [liked("?n=1")];
+        fill_qq_liked_cover(&mut missing, || {
+            Ok(json!({"dirinfo": {"logo": "https://example.com/cover.jpg"}, "songlist": [song]}))
+        });
+        assert_eq!(
+            missing[0].cover_url.as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R300x300M000002abcd.jpg")
+        );
+        let mut missing = [liked("?n=1")];
+        fill_qq_liked_cover(&mut missing, || Err("详情暂不可用".into()));
+        fill_qq_liked_cover(&mut missing, || Ok(json!({"dirinfo": {}, "songlist": []})));
+        assert!(missing[0].cover_url.is_none());
+        assert_eq!(missing[0].id, QQ_LIKED_PLAYLIST_ID);
     }
 
     #[test]

@@ -3,12 +3,44 @@
 //! （GPUI 不能模糊窗口内的内容），实色降级时换成不透明表面。动效只用于悬停、选择与面板进出，
 //! 静止后不请求帧；业务操作仍交给既有协调方法，动画值不参与播放、账号或持久化判断。
 use crate::artwork::ArtworkSize;
+use crate::search_page::SearchSource;
 use crate::ui::InterfaceStyle;
 use crate::view_components::{GRID_GAP, card_columns, card_height, card_skeleton};
 use crate::*;
 use gpui_kit::component::WindowExt as _;
 
 const TOOLBAR_HEIGHT: f32 = 52.0;
+const SOURCE_STACK_STEP: f32 = 5.0;
+const SOURCE_CARD_HEIGHT: f32 = 28.0;
+const SOURCE_GROUP_HEIGHT: f32 = 44.0;
+const SOURCE_CARDS: [SearchSource; 3] = [
+    SearchSource::Online(OnlineSource::Netease),
+    SearchSource::Online(OnlineSource::Qq),
+    SearchSource::Qishui,
+];
+
+struct SourcePickerState {
+    hovered: bool,
+    keyboard_open: bool,
+    order: [SearchSource; 3],
+    group_focus: FocusHandle,
+    trigger_focus: FocusHandle,
+}
+
+fn source_picker_card_width(compact: bool) -> f32 {
+    if compact { 68.0 } else { 80.0 }
+}
+#[cfg(test)]
+pub(crate) fn test_switch_source(window: &mut Window, id: &str, cx: &mut App) {
+    use gpui_kit::test::TestWindowExt;
+
+    let reduce_motion = cx.reduce_motion();
+    cx.set_reduce_motion(true);
+    window.hover("source-picker", cx);
+    window.click(id.to_string(), cx);
+    cx.set_reduce_motion(reduce_motion);
+}
+
 /// 听歌台卡片与窗口边缘、右侧内容之间的留白；卡片浮在内容画布上，不用竖分隔线。
 const DECK_INSET: f32 = 8.0;
 const DECK_PADDING: f32 = 16.0;
@@ -170,6 +202,7 @@ pub(crate) struct HomeDaily {
 pub(crate) struct HomeRadar {
     tracks: Vec<Track>,
     total: Option<usize>,
+    skipped: usize,
 }
 
 pub(crate) enum HomeReply {
@@ -267,7 +300,20 @@ impl HomePart {
                             .map(|page| HomeRadar {
                                 tracks: page.tracks,
                                 total: page.total,
+                                skipped: 0,
                             })
+                    }
+                    DiscoveryContent::Tracks {
+                        tracks, skipped, ..
+                    } if tracks
+                        .iter()
+                        .all(|track| track.online_source() == Some(source)) =>
+                    {
+                        Ok(HomeRadar {
+                            total: (!tracks.is_empty()).then_some(tracks.len()),
+                            tracks,
+                            skipped,
+                        })
                     }
                     _ => Err(invalid()),
                 }
@@ -814,12 +860,7 @@ impl MusicDemo {
     fn switch_source(&mut self, source: OnlineSource, cx: &mut Context<Self>) {
         // 搜索页切换平台只换显示的结果分栏；该平台没有当前关键词的结果时由渲染补搜。
         if self.page == Page::Search {
-            if self.search_page.source != source {
-                self.search_page.source = source;
-                self.track_menu = None;
-                self.rebuild_track_list();
-                cx.notify();
-            }
+            self.select_search_source(SearchSource::Online(source), cx);
             return;
         }
         if self.page == Page::Library
@@ -947,6 +988,19 @@ impl MusicDemo {
     ) -> Option<HomeDaily> {
         if !self.home_matches(source, epoch) {
             return None;
+        }
+        if id == "radar" && source == OnlineSource::Qq {
+            return self
+                .home_feed
+                .radar
+                .shown
+                .as_ref()
+                .filter(|page| !page.tracks.is_empty())
+                .map(|page| HomeDaily {
+                    title: "雷达推荐".into(),
+                    tracks: page.tracks.clone(),
+                    skipped: page.skipped,
+                });
         }
         let section = match id {
             // 日推保留再次打开时重新获取的行为；其他分区等待时复用已到的预览。
@@ -1351,10 +1405,12 @@ impl MusicDemo {
         let selected = items
             .iter()
             .position(|(_, _, _, filter)| origin == Some(*filter));
+        // 横排需容纳 4 个 13pt 汉字、14pt 图标、6pt 间隔及两侧留白。
+        let width = if ui::palette(cx).liquid { 64.0 } else { 88.0 };
         segmented_choice(
             "library-tab-indicator",
             selected,
-            64.0,
+            width,
             items.map(|(id, label, icon, _)| SegmentItem {
                 icon: Some(SegmentIcon::Glyph(icon)),
                 ..SegmentItem::text(id, label)
@@ -1366,131 +1422,264 @@ impl MusicDemo {
         )
     }
 
-    /// 平台分段控件：只在探索、搜索与歌单/收藏页出现；窄窗保留汽水文字，另外两项收为平台标识。
-    fn source_picker(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 当前平台靠右固定，另外两个平台从卡片叠层向左展开。
+    fn source_picker(
+        &self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let library = self.page == Page::Library
             && matches!(self.filter, Filter::Playlists | Filter::Collected);
         if !library && self.page == Page::Library {
             return None;
         }
         let p = ui::palette(cx);
+        let minimal = InterfaceStyle::current(cx) == InterfaceStyle::Minimal;
+        let (radius, surface, edge) = if p.liquid {
+            (
+                SOURCE_CARD_HEIGHT / 2.0,
+                p.content.blend(p.glass).opacity(0.94),
+                p.glass_edge,
+            )
+        } else if minimal {
+            (6.0, p.fill, p.separator)
+        } else {
+            (8.0, p.content.blend(p.popover), p.glass_edge)
+        };
         let current = if self.page == Page::Search {
             self.search_page.source
+        } else if self.filter == Filter::Qishui || self.on_qishui_library() {
+            SearchSource::Qishui
         } else if library {
-            self.library_source
+            SearchSource::Online(self.library_source)
         } else {
-            self.selected_source().unwrap_or(self.library_source)
+            SearchSource::Online(self.selected_source().unwrap_or(self.library_source))
         };
-        let item = if compact { 34.0 } else { 80.0 };
-        let qishui_width = if compact { 54.0 } else { item };
-        let qishui = self.filter == Filter::Qishui || self.on_qishui_library();
-        let index = if qishui {
-            2.0
-        } else if current == OnlineSource::Netease {
-            0.0
-        } else {
-            1.0
-        };
-        let indicator = ui::segment_indicator(
-            "source-indicator",
-            index * item,
-            if qishui { qishui_width } else { item },
-            px(6.0),
-            true,
-            &p,
-        );
-        Some(
-            h_flex()
-                .relative()
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(p.hover)
-                .child(indicator)
-                .children(
-                    [("netease", OnlineSource::Netease), ("qq", OnlineSource::Qq)]
-                        .into_iter()
-                        .map(|(id, source)| {
-                            let selected = !qishui && source == current;
-                            Control::new(id, cx)
-                                .when(selected, |item| {
-                                    item.surface(p.hover.opacity(0.5), p.pressed)
-                                })
-                                .foreground(if selected { p.text } else { p.secondary })
-                                .hover_foreground(p.text)
-                                .w(px(item))
-                                .h(px(26.0))
-                                .rounded(px(6.0))
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.0))
-                                        .child(img(source_logo(source)).size(px(13.0)))
-                                        .when(!compact, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(if selected {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::MEDIUM
-                                                    })
-                                                    .child(if source == OnlineSource::Netease {
-                                                        "网易云"
-                                                    } else {
-                                                        "QQ"
-                                                    }),
-                                            )
-                                        }),
-                                )
-                                .accessibility_label(source.label())
-                                .when(compact, |button| button.tooltip(source.label()))
-                                .toggled(selected)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.switch_source(source, cx);
-                                }))
-                        }),
-                )
-                .when(self.page == Page::Explore || library, |row| {
-                    row.child(
-                        Control::new("qishui-source", cx)
-                            .w(px(qishui_width))
-                            .flex_shrink_0()
-                            .h(px(26.0))
-                            .rounded(px(6.0))
-                            .child(
-                                h_flex()
-                                    .gap(px(6.0))
-                                    .child(QrTarget::Qishui.mark(13.0))
-                                    .child(
-                                        div()
-                                            .id("qishui-source-label")
-                                            .test_support()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.0))
-                                            .child("汽水"),
-                                    ),
-                            )
-                            .toggled(qishui)
-                            .accessibility_label("汽水音乐")
-                            .tooltip(if library {
-                                "汽水音乐"
-                            } else {
-                                "汽水听歌模式"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.page == Page::Library {
-                                    this.library_qishui = true;
-                                    cx.notify();
-                                } else {
-                                    this.open_qishui_modes(cx);
-                                }
-                            })),
+        let state = window.use_keyed_state("source-picker-state", cx, |_, cx| {
+            let mut order = SOURCE_CARDS;
+            let current_slot = order.iter().position(|source| *source == current).unwrap();
+            order.swap(0, current_slot);
+            SourcePickerState {
+                hovered: false,
+                keyboard_open: false,
+                order,
+                group_focus: cx.focus_handle(),
+                trigger_focus: cx.focus_handle(),
+            }
+        });
+        let picker_state = state.read(cx);
+        let group_focus = picker_state.group_focus.clone();
+        let trigger_focus = picker_state.trigger_focus.clone();
+        let group_focused = group_focus.contains_focused(window, cx);
+        let choice_focused =
+            group_focused && !group_focus.is_focused(window) && !trigger_focus.is_focused(window);
+        let keyboard_open = picker_state.keyboard_open;
+        let keyboard_expanded = (group_focused && keyboard_open) || choice_focused;
+        let expanded = picker_state.hovered || keyboard_expanded;
+        let mut order = picker_state.order;
+        let current_slot = order.iter().position(|source| *source == current).unwrap();
+        if current_slot != 0 || (keyboard_open && !group_focused) {
+            order.swap(0, current_slot);
+            state.update(cx, |state, _| {
+                state.order = order;
+                state.keyboard_open = keyboard_open && group_focused;
+            });
+        }
+        let reveal = motion::source_picker_reveal(expanded, window, cx);
+        let item = source_picker_card_width(compact);
+        let stride = SOURCE_STACK_STEP + (item + 4.0 - SOURCE_STACK_STEP) * reveal;
+        let width = item + 2.0 * stride;
+
+        let mut positions = std::array::from_fn::<_, 3, _>(|slot| {
+            let source = order[slot];
+            let source_id = SOURCE_CARDS
+                .iter()
+                .position(|entry| *entry == source)
+                .unwrap();
+            let position = motion::source_card_position(source_id, slot, window, cx);
+            (slot, source, source_id, position)
+        });
+        // 按画面上的深度绘制，改变目标槽位时保留当前的遮挡关系。
+        positions.sort_by(|a, b| {
+            a.3.prominence
+                .total_cmp(&b.3.prominence)
+                .then_with(|| b.3.offset.total_cmp(&a.3.offset))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let card = |source, slot, height, visibility, foreground| {
+            let selected = slot == 0;
+            let (id, label, name, mark) = match source {
+                SearchSource::Online(source) => {
+                    let (id, label) = match source {
+                        OnlineSource::Netease => ("netease", "网易云"),
+                        OnlineSource::Qq => ("qq", "QQ"),
+                    };
+                    (
+                        id,
+                        label,
+                        source.label(),
+                        img(source_logo(source)).size(px(13.0)).into_any_element(),
                     )
+                }
+                SearchSource::Qishui => (
+                    "qishui-source",
+                    "汽水",
+                    "汽水音乐",
+                    QrTarget::Qishui.mark(13.0).into_any_element(),
+                ),
+            };
+            Control::new(id, cx)
+                .tab_index(slot as isize)
+                .w(px(item))
+                .h(px(height))
+                .rounded(px(radius))
+                .foreground(foreground)
+                .hover_foreground(p.text)
+                .accessibility_label(if selected {
+                    format!("{name}，切换平台")
+                } else {
+                    name.to_string()
                 })
-                .into_any_element(),
-        )
+                .toggled(selected)
+                .child(
+                    h_flex().gap(px(6.0)).opacity(visibility).child(mark).child(
+                        div()
+                            .id(format!("{id}-label"))
+                            .test_support()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(label),
+                    ),
+                )
+        };
+
+        let activate = |source, selected| {
+            let state = state.clone();
+            cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if selected && event.is_keyboard() {
+                    state.update(cx, |state, cx| {
+                        state.keyboard_open = !state.keyboard_open;
+                        cx.notify();
+                    });
+                    return;
+                }
+                if !selected && event.is_keyboard() {
+                    state.update(cx, |state, cx| {
+                        state.keyboard_open = false;
+                        state.trigger_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+                match source {
+                    SearchSource::Online(source) => this.switch_source(source, cx),
+                    SearchSource::Qishui => match this.page {
+                        Page::Search => this.select_search_source(source, cx),
+                        Page::Library => {
+                            this.library_qishui = true;
+                            cx.notify();
+                        }
+                        _ => this.open_qishui_modes(cx),
+                    },
+                }
+            })
+        };
+
+        let hover_state = state.clone();
+        let picker = div()
+            .id("source-picker")
+            .test_support()
+            .track_focus(&group_focus)
+            .tab_group()
+            .relative()
+            .w(px(width))
+            .h(px(SOURCE_GROUP_HEIGHT))
+            .flex_shrink_0()
+            .on_hover(move |hovered, _, cx| {
+                hover_state.update(cx, |state, cx| {
+                    if state.hovered != *hovered {
+                        state.hovered = *hovered;
+                        cx.notify();
+                    }
+                });
+            })
+            .when(keyboard_expanded, |picker| {
+                let outside_state = state.clone();
+                let root_focus = self.focus.clone();
+                let escape_state = state.clone();
+                picker
+                    .on_mouse_down_out(move |_, window, cx| {
+                        outside_state.update(cx, |state, cx| {
+                            state.keyboard_open = false;
+                            root_focus.focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                    .on_key_down(move |event, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            escape_state.update(cx, |state, cx| {
+                                state.hovered = false;
+                                state.keyboard_open = false;
+                                state.trigger_focus.focus(window, cx);
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    })
+            });
+        let cards = positions
+            .into_iter()
+            .map(|(slot, source, source_id, position)| {
+                let motion::SourceCardPosition {
+                    offset,
+                    prominence,
+                    lift,
+                } = position;
+                let inset = 1.5 * offset * (1.0 - reveal);
+                let height = SOURCE_CARD_HEIGHT - 2.0 * inset;
+                let top = (SOURCE_GROUP_HEIGHT - SOURCE_CARD_HEIGHT) / 2.0 + inset + lift;
+                let visibility = reveal + (1.0 - reveal) * prominence;
+                // 两张卡最接近时减淡文字，让卡边和换位轨迹保持清楚。
+                let crossing = 4.0 * prominence * (1.0 - prominence);
+                let label_visibility = visibility * (1.0 - crossing.powi(4));
+                let foreground = motion::lerp_color(p.secondary, p.text, prominence);
+                div()
+                    .id(("source-card", source_id))
+                    .test_support()
+                    .absolute()
+                    .right(px(offset * stride))
+                    .top(px(top))
+                    .w(px(item))
+                    .h(px(height))
+                    .rounded(px(radius))
+                    .border_1()
+                    .border_color(edge)
+                    .bg(surface)
+                    .when(!p.liquid && !p.solid, |layer| {
+                        layer.shadow(vec![
+                            BoxShadow::new(px(0.0), px(1.0), p.glass_highlight.opacity(0.5))
+                                .inset(),
+                        ])
+                    })
+                    .when(slot == 0 || visibility > 0.0, |layer| {
+                        layer.child(
+                            card(source, slot, height - 2.0, label_visibility, foreground)
+                                .w_full()
+                                .when(slot == 0, |card| card.track_focus(&trigger_focus))
+                                .disabled(slot > 0 && !expanded)
+                                .on_click(activate(source, slot == 0)),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+
+        Some(picker.children(cards).into_any_element())
     }
 
-    fn toolbar(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn toolbar(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let compact = width < 860.0;
         let can_back =
@@ -1552,10 +1741,12 @@ impl MusicDemo {
                         })
                     }),
             )
-            // 最近播放与本地音乐不分平台：保留分段的占位宽度，工具栏右侧不跳动。
-            .child(self.source_picker(compact, cx).unwrap_or_else(|| {
+            // 最近播放与本地音乐留出收起后的平台控件宽度。
+            .child(self.source_picker(compact, window, cx).unwrap_or_else(|| {
                 div()
-                    .w(px(if compact { 72.0 } else { 164.0 }))
+                    .w(px(
+                        source_picker_card_width(compact) + 2.0 * SOURCE_STACK_STEP
+                    ))
                     .flex_shrink_0()
                     .into_any_element()
             }))
@@ -1884,16 +2075,20 @@ impl MusicDemo {
         let p = ui::palette(cx);
         let source = self.selected_source().unwrap_or(OnlineSource::Netease);
         let epoch = self.providers.epoch(source);
-        let (id, title, hint, icon) = if index == 0 {
-            (
-                "daily",
-                "每日推荐",
-                "每天 6:00 更新",
-                "icons/calendar-days.svg",
-            )
+        let (id, hint, icon) = if index == 0 {
+            ("daily", "每天 6:00 更新", "icons/calendar-days.svg")
+        } else if source == OnlineSource::Qq {
+            ("radar", "发现推荐歌曲", "icons/radio.svg")
         } else {
-            ("radar", "私人雷达", "根据你的口味", "icons/radio.svg")
+            ("radar", "根据你的口味", "icons/radio.svg")
         };
+        let title = self
+            .providers
+            .discovery_surfaces(source)
+            .iter()
+            .find(|surface| surface.id == id)
+            .expect("只绘制已注册的推荐入口")
+            .title;
         let tracks: &[Track] = if index == 0 {
             self.home_feed
                 .daily
@@ -1938,9 +2133,11 @@ impl MusicDemo {
             Some(count) => format!("{count} 首 · {hint}"),
             None if error.is_some() => "加载失败，点击重试".into(),
             None if unrequested && self.home_cancel.is_some() => "正在加载…".into(),
+            None if !unrequested && source == OnlineSource::Qq => "暂时没有推荐歌曲".into(),
             None => hint.into(),
         };
         let key = ("discovery", index);
+        let retry = source == OnlineSource::Qq && tracks.is_empty() && error.is_some();
         let hovered = self.home_hover == Some(key);
         // 两张精选卡各有一组固定色，斜向渐变铺在填充底上；与封面、强调色无关。
         let (warm, cool): (Hsla, Hsla) = if index == 0 {
@@ -2112,7 +2309,11 @@ impl MusicDemo {
             .accessibility_label(title)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.home_matches(source, epoch) {
-                    this.load_discovery(source, id, window, cx);
+                    if retry {
+                        this.retry_home(HomePart::Radar, window, cx);
+                    } else {
+                        this.load_discovery(source, id, window, cx);
+                    }
                 }
             }))
             .into_any_element()
@@ -2416,7 +2617,13 @@ impl MusicDemo {
         let source = self.selected_source().unwrap_or(OnlineSource::Netease);
         let epoch = self.providers.epoch(source);
         let signed_in = self.providers.has_cookie(source);
-        let discovery = !self.providers.discovery_surfaces(source).is_empty();
+        let surfaces = self.providers.discovery_surfaces(source);
+        let available = |id: &str| {
+            surfaces
+                .iter()
+                .any(|surface| surface.id == id && (!surface.requires_login || signed_in))
+        };
+        let discovery = !surfaces.is_empty();
         let gutter = content_gutter(width);
         let inner = (width - gutter * 2.0).min(CONTENT_MAX);
         let (columns, tile_width) = card_columns(inner);
@@ -2453,7 +2660,7 @@ impl MusicDemo {
                             .text_size(px(14.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child(if discovery {
+                            .child(if source == OnlineSource::Netease {
                                 "登录后查看每日推荐和私人雷达"
                             } else {
                                 "登录后查看你的歌单"
@@ -2468,18 +2675,46 @@ impl MusicDemo {
                     .into_any_element(),
             );
         }
-        if discovery && signed_in {
+        let featured: Vec<_> = ["daily", "radar"]
+            .into_iter()
+            .enumerate()
+            .filter(|(_, id)| available(id))
+            .collect();
+        if !featured.is_empty() {
+            let card_width =
+                (inner - GRID_GAP * (featured.len() - 1) as f32) / featured.len() as f32;
+            let cards = h_flex()
+                .w_full()
+                .gap(px(GRID_GAP))
+                .children(featured.into_iter().map(|(index, _)| {
+                    self.today_card(index, card_width, card_width < (720.0 - GRID_GAP) / 2.0, cx)
+                }));
+            if source == OnlineSource::Qq
+                && let Some(error) = &feed.radar.error
+                && feed
+                    .radar
+                    .shown
+                    .as_ref()
+                    .is_some_and(|page| !page.tracks.is_empty())
+            {
+                sections.push(
+                    v_flex()
+                        .w_full()
+                        .gap(px(SECTION_HEAD_GAP))
+                        .child(notice(error.clone(), &p).child(self.home_retry(
+                            HomePart::Radar,
+                            3,
+                            cx,
+                        )))
+                        .child(cards)
+                        .into_any_element(),
+                );
+            } else {
+                sections.push(cards.into_any_element());
+            }
+        }
+        if available("playlists") {
             let recommendations = feed.recommendations.shown.as_deref().unwrap_or_default();
-            let card_width = (inner - GRID_GAP) / 2.0;
-            let narrow = inner < 720.0;
-            sections.push(
-                h_flex()
-                    .w_full()
-                    .gap(px(GRID_GAP))
-                    .child(self.today_card(0, card_width, narrow, cx))
-                    .child(self.today_card(1, card_width, narrow, cx))
-                    .into_any_element(),
-            );
             let empty = recommendations.is_empty();
             let all = see_all("home-all-recommend", cx)
                 .disabled(empty)
@@ -2559,12 +2794,7 @@ impl MusicDemo {
             ));
         }
         for (id, title) in [("charts", "排行榜"), ("new_songs", "新歌速递")] {
-            if self
-                .providers
-                .discovery_surfaces(source)
-                .iter()
-                .any(|surface| surface.id == id)
-            {
+            if available(id) {
                 sections.push(self.public_discovery_section(id, title, inner, cx));
             }
         }
@@ -4731,7 +4961,7 @@ impl MusicDemo {
                 )
             };
             let content = if self.page == Page::Search {
-                self.search_view(gutter, main_width, cx)
+                self.search_view(gutter, main_width, window, cx)
             } else if home && self.filter == Filter::Qishui {
                 self.qishui_modes_view(gutter, main_width, window, cx)
             } else if home {
@@ -4741,7 +4971,7 @@ impl MusicDemo {
             };
             main.child(
                 motion::behind_lyrics(v_flex().size_full().min_h_0(), lyrics_reveal)
-                    .child(self.toolbar(main_width, cx))
+                    .child(self.toolbar(main_width, window, cx))
                     .child(
                         v_flex()
                             .flex_1()

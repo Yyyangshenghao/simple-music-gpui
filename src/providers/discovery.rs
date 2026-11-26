@@ -2,6 +2,8 @@
 use super::catalog::{count, valid_id};
 use super::{OnlineSource, Providers, Track, Value, id_text, json, map_track, netease};
 
+mod qq;
+
 #[derive(Clone, Copy)]
 pub struct DiscoverySurface {
     pub id: &'static str,
@@ -67,16 +69,16 @@ const SURFACES: &[DiscoverySurface] = &[
     },
 ];
 
-fn adapter(source: OnlineSource) -> Option<&'static dyn DiscoveryAdapter> {
+fn adapter(source: OnlineSource) -> &'static dyn DiscoveryAdapter {
     match source {
-        OnlineSource::Netease => Some(&NETEASE),
-        OnlineSource::Qq => None,
+        OnlineSource::Netease => &NETEASE,
+        OnlineSource::Qq => &qq::QQ,
     }
 }
 
 impl Providers {
     pub fn discovery_surfaces(&self, source: OnlineSource) -> &'static [DiscoverySurface] {
-        adapter(source).map_or(&[], DiscoveryAdapter::surfaces)
+        adapter(source).surfaces()
     }
 
     pub fn load_discovery(
@@ -85,9 +87,7 @@ impl Providers {
         id: &str,
         epoch: u64,
     ) -> Result<DiscoveryContent, String> {
-        adapter(source)
-            .ok_or("该平台尚未接入推荐发现")?
-            .load(self, id, epoch)
+        adapter(source).load(self, id, epoch)
     }
 }
 
@@ -285,7 +285,12 @@ mod tests {
     fn capabilities_and_unknown_entries_do_not_fall_through_to_another_platform() {
         let providers = Providers::default();
         assert_eq!(providers.discovery_surfaces(OnlineSource::Netease).len(), 5);
-        assert!(providers.discovery_surfaces(OnlineSource::Qq).is_empty());
+        let qq = providers.discovery_surfaces(OnlineSource::Qq);
+        assert_eq!(
+            qq.iter().map(|surface| surface.id).collect::<Vec<_>>(),
+            ["playlists", "radar", "new_songs"]
+        );
+        assert!(qq.iter().all(|surface| !surface.requires_login));
         assert!(
             providers
                 .load_discovery(OnlineSource::Qq, "daily", 0)
