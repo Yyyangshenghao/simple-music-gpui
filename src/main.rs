@@ -13,6 +13,7 @@ mod motion;
 mod perf;
 mod persistence;
 mod playback;
+mod popup;
 mod providers;
 mod qishui_modes;
 mod qishui_shelf;
@@ -22,7 +23,11 @@ mod shortcuts;
 mod storage;
 #[cfg(target_os = "macos")]
 mod system_media;
-// 目前只有 macOS 的系统集成在用推送判定和分立的播放/暂停指令。
+#[cfg(target_os = "windows")]
+mod tray_panel;
+#[cfg(target_os = "windows")]
+mod windows_tray;
+// 目前只有 macOS 的系统集成使用定位指令和播放状态推送。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod transport;
 mod ui;
@@ -2962,10 +2967,10 @@ impl MusicDemo {
                     .child(overlay)
             }));
         let (status, tone) = match &phase {
-            QrPhase::Loading => ("正在生成二维码…".to_string(), p.secondary),
-            QrPhase::Waiting => (format!("打开{}扫一扫", target.scanner()), p.text),
-            QrPhase::Scanned(Some(name)) => (format!("在手机上确认登录 · {name}"), p.text),
-            QrPhase::Scanned(None) => ("在手机上确认登录".to_string(), p.text),
+            QrPhase::Loading => ("生成二维码…".to_string(), p.secondary),
+            QrPhase::Waiting => (format!("用{}扫码", target.scanner()), p.text),
+            QrPhase::Scanned(Some(name)) => (format!("手机确认 · {name}"), p.text),
+            QrPhase::Scanned(None) => ("请在手机确认".to_string(), p.text),
             QrPhase::Stale(reason) => (reason.clone(), p.warning),
             QrPhase::Done(name) => (format!("登录成功 · {name}"), p.text),
         };
@@ -3163,13 +3168,16 @@ impl MusicDemo {
         );
         let menu = menu
             .child(
-                div()
+                h_flex()
                     .px(px(6.0))
                     .pt(px(6.0))
                     .pb(px(2.0))
+                    .gap(px(6.0))
+                    .items_center()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.secondary)
+                    .child(ui::glyph("icons/circle-user.svg", 14.0))
                     .child("账号"),
             )
             .children(
@@ -3198,7 +3206,7 @@ impl MusicDemo {
                                     .justify_center()
                                     .child(ui::glyph("icons/key-round.svg", 14.0)),
                             )
-                            .child("使用 Cookie 登录…"),
+                            .child("Cookie 登录…"),
                     )
                     .accessibility_label("使用 Cookie 登录")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3213,7 +3221,7 @@ impl MusicDemo {
                 div()
                     .absolute()
                     .top(px(ACCOUNT_MENU_TOP))
-                    .right(px(12.0))
+                    .right(px(interface::account_menu_right(window)))
                     .child(motion::menu_frame(menu, progress)),
             )
             .with_priority(2)
@@ -3241,9 +3249,7 @@ impl MusicDemo {
         ];
         let card = dialog_card("cookie-dialog", &p)
             .child(dialog_header(
-                ui::glyph("icons/key-round.svg", 16.0)
-                    .text_color(p.secondary)
-                    .into_any_element(),
+                popup::symbol("icons/key-round.svg", &p).into_any_element(),
                 "使用 Cookie 登录".into(),
                 ui::icon_button("cookie-close", "icons/x.svg", 16.0, 28.0, false, cx)
                     .accessibility_label("关闭")
@@ -3287,10 +3293,7 @@ impl MusicDemo {
                                 p.secondary
                             })
                             .child(self.cookie_error.clone().unwrap_or_else(|| {
-                                format!(
-                                    "在浏览器登录{}后，复制请求头里的 Cookie 粘贴到这里。未经核验，仅本次运行有效。",
-                                    source.label()
-                                )
+                                "粘贴请求头中的 Cookie · 仅本次运行有效".to_string()
                             })),
                     ),
             )
@@ -3304,11 +3307,11 @@ impl MusicDemo {
                             .on_click(move |_, _, cx| cx.open_url(source.website())),
                     )
                     .child(div().flex_1())
-                    .child(
-                        ui::push_button("apply-cookie", "登录", true, cx).on_click(cx.listener(
-                            move |this, _, window, cx| this.set_cookie(source, false, window, cx),
-                        )),
-                    ),
+                    .child(ui::push_button("apply-cookie", "登录", true, cx).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.set_cookie(source, false, window, cx)
+                        }),
+                    )),
             );
         Some(dialog_layer(
             "cookie-scrim",
@@ -4252,10 +4255,14 @@ impl MusicDemo {
                         .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if offset == 0 { p.secondary } else { p.text })
-                        .child(if offset == 0 {
-                            "未偏移".to_string()
-                        } else {
-                            format!("{:+.1} 秒", f64::from(offset) / 1000.0)
+                        .child(match offset.cmp(&0) {
+                            std::cmp::Ordering::Equal => "未偏移".to_string(),
+                            std::cmp::Ordering::Greater => {
+                                format!("提前 {:.1} 秒", f64::from(offset) / 1000.0)
+                            }
+                            std::cmp::Ordering::Less => {
+                                format!("延后 {:.1} 秒", -f64::from(offset) / 1000.0)
+                            }
                         }),
                 ),
             )
@@ -4268,6 +4275,9 @@ impl MusicDemo {
             ));
         let offset_header = h_flex()
             .h(px(20.0))
+            .gap(px(6.0))
+            .items_center()
+            .child(ui::glyph("icons/clock-3.svg", 14.0).text_color(p.secondary))
             .child(div().flex_1().child(caption("时间偏移")))
             .when(offset != 0, |row| {
                 row.child(
@@ -4282,22 +4292,11 @@ impl MusicDemo {
                         })),
                 )
             });
-        let offset_hint = div()
-            .text_size(px(11.0))
-            .text_color(p.secondary)
-            .child(if !timed {
-                "这份歌词没有时间轴，无法调整"
-            } else if offset > 0 {
-                "歌词比原来早出现"
-            } else if offset < 0 {
-                "歌词比原来晚出现"
-            } else {
-                "歌词慢了按 +，快了按 −；按住可连续调整"
-            });
         // 整行可点的开关：右侧的滑块只是状态指示，命中区是整行。
         let switch = |id: &'static str,
                       knob: &'static str,
                       title: &'static str,
+                      icon: &'static str,
                       on: bool,
                       available: bool,
                       cx: &App| {
@@ -4305,35 +4304,36 @@ impl MusicDemo {
             Control::new(id, cx)
                 .surface(p.hover, p.pressed)
                 .w_full()
-                .h(px(44.0))
+                .h(px(38.0))
                 .px(px(10.0))
                 .rounded(px(interface::RADIUS_MD))
                 .justify_start()
                 .toggled(on)
                 .disabled(!available)
-                .accessibility_label(format!("{title}，{}", if on { "已显示" } else { "已隐藏" }))
+                .accessibility_label(format!(
+                    "{title}，{}",
+                    if !available {
+                        "不可用"
+                    } else if on {
+                        "已显示"
+                    } else {
+                        "已隐藏"
+                    }
+                ))
                 .child(
                     h_flex()
                         .w_full()
+                        .items_center()
                         .gap(px(10.0))
+                        .child(ui::glyph(icon, 15.0).text_color(p.secondary))
                         .child(
-                            v_flex()
+                            div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child(title),
-                                )
-                                .child(div().text_size(px(11.0)).text_color(p.secondary).child(
-                                    if available {
-                                        "显示在每句歌词下方"
-                                    } else {
-                                        "这份歌词没有提供"
-                                    },
-                                )),
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(title),
                         )
                         .child(
                             div()
@@ -4408,11 +4408,11 @@ impl MusicDemo {
             self.lyrics_popover_tone(cx),
         )
         .child(
-            div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child("歌词设置"),
+            h_flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(ui::glyph("icons/sliders-horizontal.svg", 17.0).text_color(p.secondary))
+                .child(popup::title("歌词设置", &p)),
         )
         .child(
             v_flex()
@@ -4422,7 +4422,7 @@ impl MusicDemo {
                 .bg(p.fill)
                 .child(offset_header)
                 .child(offset_row)
-                .child(offset_hint),
+                .when(!timed, |card| card.child(caption("无时间轴"))),
         )
         .child(
             v_flex()
@@ -4431,12 +4431,17 @@ impl MusicDemo {
                 .rounded(px(interface::RADIUS_MD))
                 .bg(p.fill)
                 .child(
-                    h_flex().child(div().flex_1().child(caption("字号"))).child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(p.secondary)
-                            .child(ui::LyricsSize::current(cx).label()),
-                    ),
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::glyph("icons/a-large-small.svg", 14.0).text_color(p.secondary))
+                        .child(div().flex_1().child(caption("字号")))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.secondary)
+                                .child(ui::LyricsSize::current(cx).label()),
+                        ),
                 )
                 .child(self.lyrics_size_scale(&p, cx)),
         )
@@ -4447,6 +4452,7 @@ impl MusicDemo {
                         "lyrics-translation",
                         "lyrics-translation-knob",
                         "翻译",
+                        "icons/languages.svg",
                         self.lyrics_translation,
                         has_translation,
                         cx,
@@ -4461,6 +4467,7 @@ impl MusicDemo {
                         "lyrics-romanization",
                         "lyrics-romanization-knob",
                         "音译",
+                        "icons/mic-vocal.svg",
                         self.lyrics_romanization,
                         has_romanization,
                         cx,
@@ -4473,22 +4480,13 @@ impl MusicDemo {
         )
         .child(div().h(px(1.0)).bg(p.separator))
         .child(
-            v_flex()
-                .gap(px(2.0))
-                .child(caption("来源"))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(p.text)
-                        .line_clamp(2)
-                        .child(source),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.secondary)
-                        .child("点击任意一句歌词可跳到那里播放"),
-                ),
+            v_flex().gap(px(2.0)).child(caption("来源")).child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p.text)
+                    .line_clamp(2)
+                    .child(source),
+            ),
         );
         Some(interface::lyrics_flyout(panel, progress))
     }
@@ -4806,7 +4804,7 @@ impl MusicDemo {
         let status = if let Some(error) = filtered_failure {
             Some(note(error, false))
         } else if found.is_empty() && (loading && picker.filter.is_none() || filtered_loading) {
-            Some(note("正在网易云、QQ 音乐、酷狗、汽水中搜索…".into(), true))
+            Some(note("搜索中…".into(), true))
         } else if found.is_empty() {
             Some(note("没有找到其他版本".into(), false))
         } else if loading && picker.filter.is_none() {
@@ -4818,18 +4816,12 @@ impl MusicDemo {
         let header = h_flex()
             .w_full()
             .flex_shrink_0()
-            .gap(px(4.0))
+            .gap(px(7.0))
+            .items_center()
             .pl(px(12.0))
             .pt(px(4.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(17.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child("歌词版本"),
-            )
+            .child(ui::glyph("icons/list-music.svg", 17.0).text_color(p.secondary))
+            .child(popup::title("歌词版本", &p).flex_1().min_w_0())
             .child(
                 ui::immersive_icon_button(
                     "lyric-versions-refresh",
@@ -4840,7 +4832,7 @@ impl MusicDemo {
                     cx,
                 )
                 .accessibility_label("重新搜索")
-                .tooltip("重新搜索四个来源")
+                .tooltip("重新搜索")
                 .disabled(loading)
                 .on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus, cx);
@@ -4901,7 +4893,7 @@ impl MusicDemo {
                 .border_color(p.separator)
                 .text_size(px(11.0))
                 .text_color(p.secondary)
-                .child("格式在预览后确认；选择仅对本次播放有效"),
+                .child("仅本次播放有效"),
         );
         Some(interface::lyrics_flyout(panel, progress))
     }
@@ -5670,9 +5662,18 @@ impl Render for MusicDemo {
 
 fn open_main_window(cx: &mut App) {
     AppServices::ensure(cx);
-    if let Some(handle) = cx.windows().into_iter().next() {
+    if let Some(handle) = cx.windows().into_iter().find(|_handle| {
+        #[cfg(target_os = "windows")]
+        return !tray_panel::owns_window(*_handle, cx);
+        #[cfg(not(target_os = "windows"))]
+        return true;
+    }) {
         handle
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |_, window, _cx| {
+                #[cfg(target_os = "windows")]
+                windows_tray::restore(window, _cx);
+                window.activate_window();
+            })
             .ok();
         cx.activate(true);
         return;
@@ -5694,6 +5695,24 @@ fn open_main_window(cx: &mut App) {
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
+        #[cfg(target_os = "windows")]
+        popup::install_close_prompt(
+            window,
+            cx,
+            "缩到托盘",
+            windows_tray::available,
+            windows_tray::park,
+        );
+        #[cfg(target_os = "macos")]
+        popup::install_close_prompt(
+            window,
+            cx,
+            "收起到菜单栏",
+            |_| true,
+            |window, _| {
+                window.remove_window();
+            },
+        );
         cx.new(|cx| MusicDemo::new(window, cx))
     })
     .expect("无法创建播放器窗口");
@@ -5720,17 +5739,10 @@ fn dialog_card(id: &'static str, p: &ui::Palette) -> impl IntoElement + ParentEl
 fn dialog_header(mark: AnyElement, title: SharedString, close: Control, p: &ui::Palette) -> Div {
     h_flex()
         .w_full()
+        .items_center()
         .gap(px(10.0))
         .child(mark)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(title),
-        )
+        .child(popup::title(title, p).flex_1().min_w_0())
         .child(close)
 }
 
@@ -5834,7 +5846,9 @@ fn quit_app(cx: &mut App) {
 
 fn main() {
     let startup = storage::Startup::load_default();
-    let app = gpui_kit::application().with_assets(ui::Assets);
+    let app = gpui_kit::application()
+        .with_assets(ui::Assets)
+        .with_quit_mode(QuitMode::Explicit);
     app.on_reopen(open_main_window);
     app.run(|cx| {
         gpui_kit::init(cx);
@@ -5856,11 +5870,12 @@ fn main() {
         shortcuts::set_menus(cx);
         #[cfg(target_os = "macos")]
         system_media::install(cx);
-        // macOS 关闭窗口后由 Dock 重新打开；其他平台待托盘实现后再改变退出策略。
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        windows_tray::install(cx);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                persistence::Persistence::quit(cx);
+                quit_app(cx);
             }
         })
         .detach();
@@ -5987,6 +6002,66 @@ mod ui_tests {
         let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         assert_eq!(saved["interface_style"], "frosted_glass");
         assert_eq!(saved["playback"]["queue"].as_array().unwrap().len(), 3);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[gpui_kit::test]
+    fn close_prompt_can_be_cancelled_then_background_playback(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let playback = cx.update(|cx| {
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+            super::AppServices::ensure(cx).playback
+        });
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                super::popup::install_close_prompt(
+                    window,
+                    cx,
+                    "缩到托盘",
+                    |_| true,
+                    |window, _| {
+                        window.remove_window();
+                    },
+                );
+                cx.new(|cx| MusicDemo::new(window, cx))
+            })
+            .unwrap()
+        });
+        drop(view);
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+
+        assert!(!window.simulate_close());
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("close-player-choices");
+        })
+        .unwrap();
+        assert!(!window.simulate_close());
+        cx.update_window(handle, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!window.simulate_close());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("close-player-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+
+        assert!(!window.simulate_close());
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("close-player-background", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        cx.update(|cx| assert_eq!(super::AppServices::ensure(cx).playback, playback));
     }
 
     #[gpui_kit::test]

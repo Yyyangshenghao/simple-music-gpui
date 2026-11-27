@@ -10,6 +10,10 @@ use crate::*;
 use gpui_kit::component::WindowExt as _;
 
 const TOOLBAR_HEIGHT: f32 = 52.0;
+const TOOLBAR_INSET: f32 = 14.0;
+const TOOLBAR_GAP: f32 = 8.0;
+const TOOLBAR_ACTION_WIDTH: f32 = 30.0;
+const WINDOW_BUTTON_WIDTH: f32 = 36.0;
 const SOURCE_STACK_STEP: f32 = 5.0;
 const SOURCE_CARD_HEIGHT: f32 = 28.0;
 const SOURCE_GROUP_HEIGHT: f32 = 44.0;
@@ -19,6 +23,99 @@ const SOURCE_CARDS: [SearchSource; 3] = [
     SearchSource::Qishui,
 ];
 
+pub(crate) fn window_controls_inset(window: &Window) -> f32 {
+    if cfg!(target_os = "windows") && !window.is_fullscreen() {
+        3.0 * WINDOW_BUTTON_WIDTH + TOOLBAR_GAP
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn account_menu_right(window: &Window) -> f32 {
+    TOOLBAR_INSET + window_controls_inset(window) + TOOLBAR_ACTION_WIDTH + TOOLBAR_GAP
+}
+
+#[cfg(target_os = "windows")]
+fn post_window_command(window: &Window, command: usize) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        // SAFETY: GPUI 持有该 HWND；系统命令只传整数，消息队列不会引用借用数据。
+        unsafe { PostMessageW(handle.hwnd.get() as *mut c_void, WM_SYSCOMMAND, command, 0) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn window_controls(window: &Window, cx: &App) -> AnyElement {
+    const SC_MINIMIZE: usize = 0xf020;
+    const SC_MAXIMIZE: usize = 0xf030;
+    const SC_CLOSE: usize = 0xf060;
+    const SC_RESTORE: usize = 0xf120;
+    const BUTTON_HEIGHT: f32 = 34.0;
+
+    let (icon, label, command) = if window.is_maximized() {
+        ("icons/window-restore.svg", "还原", SC_RESTORE)
+    } else {
+        ("icons/window-maximize.svg", "最大化", SC_MAXIMIZE)
+    };
+    let buttons = [
+        (
+            "window-minimize",
+            "icons/window-minimize.svg",
+            "最小化",
+            WindowControlArea::Min,
+            SC_MINIMIZE,
+        ),
+        (
+            "window-maximize",
+            icon,
+            label,
+            WindowControlArea::Max,
+            command,
+        ),
+        (
+            "window-close",
+            "icons/window-close.svg",
+            "关闭",
+            WindowControlArea::Close,
+            SC_CLOSE,
+        ),
+    ];
+    h_flex()
+        .absolute()
+        .top(px((TOOLBAR_HEIGHT - BUTTON_HEIGHT) / 2.0))
+        .right(px(TOOLBAR_INSET))
+        .children(buttons.map(|(id, icon, label, area, command)| {
+            div().window_control_area(area).occlude().child(
+                ui::icon_button(id, icon, 12.0, BUTTON_HEIGHT, false, cx)
+                    .w(px(WINDOW_BUTTON_WIDTH))
+                    .when(command == SC_CLOSE, |button| {
+                        button
+                            .surface(rgb(0xc42b1c).into(), rgb(0xa4261b).into())
+                            .hover_foreground(white())
+                    })
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .on_click(move |event, window, _| {
+                        // 鼠标由 GPUI 的 Windows 非客户区消息处理，保留系统窗口命中。
+                        if !matches!(event, ClickEvent::Mouse(_)) {
+                            post_window_command(window, command);
+                        }
+                    }),
+            )
+        }))
+        .into_any_element()
+}
+
 struct SourcePickerState {
     hovered: bool,
     keyboard_open: bool,
@@ -27,9 +124,6 @@ struct SourcePickerState {
     trigger_focus: FocusHandle,
 }
 
-fn source_picker_card_width(compact: bool) -> f32 {
-    if compact { 68.0 } else { 80.0 }
-}
 #[cfg(test)]
 pub(crate) fn test_switch_source(window: &mut Window, id: &str, cx: &mut App) {
     use gpui_kit::test::TestWindowExt;
@@ -1289,7 +1383,7 @@ impl MusicDemo {
     }
 
     /// 顶部玻璃分段导航：指示器在推荐、资料库和搜索之间滑动。
-    fn nav_bar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn nav_bar(&self, item_width: f32, cx: &mut Context<Self>) -> AnyElement {
         use crate::segment_strip::{
             LENS_GAP, LENS_PADDING, LensContent, SegmentItem, SegmentStrip,
         };
@@ -1297,8 +1391,6 @@ impl MusicDemo {
         const ITEM_HEIGHT: f32 = 28.0;
         const LABEL_SIZE: f32 = 13.0;
         let p = ui::palette(cx);
-        // 最小窗口宽度下收窄分段，给平台与账号控件留出空间。
-        let item_width = if compact { 72.0 } else { 84.0 };
         let items = [
             ("explore", "为你推荐", Page::Explore),
             ("library", "资料库", Page::Library),
@@ -1431,7 +1523,7 @@ impl MusicDemo {
     /// 当前平台靠右固定，另外两个平台从卡片叠层向左展开。
     fn source_picker(
         &self,
-        compact: bool,
+        item: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1495,7 +1587,6 @@ impl MusicDemo {
             });
         }
         let reveal = motion::source_picker_reveal(expanded, window, cx);
-        let item = source_picker_card_width(compact);
         let stride = SOURCE_STACK_STEP + (item + 4.0 - SOURCE_STACK_STEP) * reveal;
         let width = item + 2.0 * stride;
 
@@ -1600,9 +1691,12 @@ impl MusicDemo {
         let picker = div()
             .id("source-picker")
             .test_support()
+            .occlude()
             .track_focus(&group_focus)
             .tab_group()
-            .relative()
+            .absolute()
+            .top_0()
+            .right_0()
             .w(px(width))
             .h(px(SOURCE_GROUP_HEIGHT))
             .flex_shrink_0()
@@ -1688,12 +1782,30 @@ impl MusicDemo {
             })
             .collect::<Vec<_>>();
 
-        Some(picker.children(cards).into_any_element())
+        // 工具栏只保留收起时的宽度。展开覆盖左侧留白，头像与窗口按钮不被挤走。
+        Some(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w(px(item + 2.0 * SOURCE_STACK_STEP))
+                .h(px(SOURCE_GROUP_HEIGHT))
+                .child(picker.children(cards))
+                .into_any_element(),
+        )
     }
 
     fn toolbar(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let compact = width < 860.0;
+        let window_inset = window_controls_inset(window);
+        let available = width - window_inset;
+        let (nav_width, source_width, arrow_width) = if available < 630.0 {
+            // 窄窗保留平台展开所需空间，搜索和其他一级导航仍可点击。
+            (60.0, 62.0, 24.0)
+        } else if available < 860.0 {
+            (72.0, 68.0, 30.0)
+        } else {
+            (84.0, 80.0, 30.0)
+        };
         let can_back =
             !self.navigation_back.is_empty() || (self.page == Page::Explore && !self.home);
         // 任一平台已登录即点亮状态点；各平台的明细在菜单里。
@@ -1703,12 +1815,14 @@ impl MusicDemo {
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .px(px(14.0))
-            .gap(px(8.0))
+            .pl(px(TOOLBAR_INSET))
+            .pr(px(TOOLBAR_INSET + window_inset))
+            .gap(px(TOOLBAR_GAP))
             .child(
                 h_flex()
                     .child(
                         ui::icon_button("back", "icons/chevron-left.svg", 18.0, 30.0, false, cx)
+                            .w(px(arrow_width))
                             .disabled(!can_back)
                             .accessibility_label("后退")
                             .tooltip("后退")
@@ -1725,6 +1839,7 @@ impl MusicDemo {
                             false,
                             cx,
                         )
+                        .w(px(arrow_width))
                         .disabled(self.navigation_forward.is_empty())
                         .accessibility_label("前进")
                         .tooltip("前进")
@@ -1733,13 +1848,16 @@ impl MusicDemo {
                         ),
                     ),
             )
-            .child(self.nav_bar(compact, cx))
+            .child(self.nav_bar(nav_width, cx))
             .child(
                 div()
                     .id("window-drag-area")
                     .test_support()
                     .flex_1()
                     .h_full()
+                    .when(window_inset > 0.0, |region| {
+                        region.window_control_area(WindowControlArea::Drag)
+                    })
                     .when(cfg!(target_os = "macos"), |region| {
                         region.on_mouse_down(MouseButton::Left, |event, window, _| {
                             if window.is_fullscreen() {
@@ -1754,20 +1872,21 @@ impl MusicDemo {
                     }),
             )
             // 最近播放与本地音乐留出收起后的平台控件宽度。
-            .child(self.source_picker(compact, window, cx).unwrap_or_else(|| {
-                div()
-                    .w(px(
-                        source_picker_card_width(compact) + 2.0 * SOURCE_STACK_STEP
-                    ))
-                    .flex_shrink_0()
-                    .into_any_element()
-            }))
+            .child(
+                self.source_picker(source_width, window, cx)
+                    .unwrap_or_else(|| {
+                        div()
+                            .w(px(source_width + 2.0 * SOURCE_STACK_STEP))
+                            .flex_shrink_0()
+                            .into_any_element()
+                    }),
+            )
             .child(
                 ui::icon_button(
                     "account",
                     "icons/circle-user.svg",
                     18.0,
-                    30.0,
+                    TOOLBAR_ACTION_WIDTH,
                     self.account_open,
                     cx,
                 )
@@ -1798,10 +1917,17 @@ impl MusicDemo {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_account(window, cx))),
             )
             .child(
-                ui::icon_button("open-settings", "icons/settings.svg", 18.0, 30.0, false, cx)
-                    .accessibility_label("设置")
-                    .tooltip(shortcuts::hint("设置", ","))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                ui::icon_button(
+                    "open-settings",
+                    "icons/settings.svg",
+                    18.0,
+                    TOOLBAR_ACTION_WIDTH,
+                    false,
+                    cx,
+                )
+                .accessibility_label("设置")
+                .tooltip(shortcuts::hint("设置", ","))
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
             .into_any_element()
     }
@@ -1815,10 +1941,12 @@ impl MusicDemo {
         window.open_dialog(cx, |dialog, _, cx| {
             let selected = InterfaceStyle::current(cx);
             let p = ui::palette(cx);
-            let dialog = dialog.when(p.frosted, |dialog| {
-                dialog.bg(p.popover).border_color(p.glass_edge)
-            });
-            dialog.title("设置").w(px(416.0)).centered().child(
+            let title = h_flex()
+                .gap(px(12.0))
+                .items_center()
+                .child(crate::popup::symbol("icons/settings.svg", &p))
+                .child(crate::popup::title("设置", &p));
+            crate::popup::dialog(dialog, 356.0, &p).title(title).child(
                 v_flex()
                     .w_full()
                     .gap(px(6.0))
@@ -1830,18 +1958,16 @@ impl MusicDemo {
                             .child("界面风格"),
                     )
                     .children(InterfaceStyle::ALL.into_iter().map(|style| {
-                        let (label, description) = match style {
-                            InterfaceStyle::Classic => ("经典", "当前的配色、封面氛围与轻透材质"),
-                            InterfaceStyle::LiquidGlass => {
-                                ("流体玻璃", "播放键和导航选中项使用透明细边")
-                            }
-                            InterfaceStyle::FrostedGlass => ("毛玻璃", "柔和模糊与半透明控件"),
-                            InterfaceStyle::Minimal => ("极简", "清晰的实色表面，收起封面氛围背景"),
+                        let (label, icon) = match style {
+                            InterfaceStyle::Classic => ("经典", "icons/layers.svg"),
+                            InterfaceStyle::LiquidGlass => ("流体玻璃", "icons/droplet.svg"),
+                            InterfaceStyle::FrostedGlass => ("毛玻璃", "icons/cloud.svg"),
+                            InterfaceStyle::Minimal => ("极简", "icons/square.svg"),
                         };
                         let active = selected == style;
                         Control::new(style.key(), cx)
                             .w_full()
-                            .h(px(52.0))
+                            .h(px(42.0))
                             .rounded(px(9.0))
                             .px(px(12.0))
                             .bg(if active { p.selection } else { p.fill })
@@ -1850,23 +1976,15 @@ impl MusicDemo {
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(ui::glyph(icon, 17.0).text_color(p.secondary))
                                     .child(
-                                        v_flex()
-                                            .items_start()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(p.secondary)
-                                                    .child(description),
-                                            ),
+                                        div()
+                                            .flex_1()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(label),
                                     )
                                     .when(active, |row| {
                                         row.child(Icon::new(IconName::Check).size(px(16.0)))
@@ -5056,6 +5174,13 @@ impl MusicDemo {
             }))
             .child(main)
             .children(notice)
+            .when(window_controls_inset(window) > 0.0, |root| {
+                #[cfg(target_os = "windows")]
+                let root = root.child(ui::with_palette(deck_palette, || {
+                    window_controls(window, cx)
+                }));
+                root
+            })
             .children(self.menu_scrim(cx))
             .children(self.track_menu_view(window, cx))
             .children(self.account_menu(window, cx))

@@ -13,7 +13,9 @@
 
 拖动进度条松手后，滑块和时间读数停在选中的位置，等播放器确认后继续更新。歌词按实际播放位置同步，定位失败时进度条回到最后确认的位置。
 
-运行 `./scripts/run-demo.sh` 启动。macOS 开发包位于 `target/debug/Simple Music GPUI Demo.app`。平台协议与验收记录见[在线接入](docs/online-sources.md)、[平台推荐发现](docs/provider-discovery.md)和[系统集成](docs/checks/2026-11-10-system-integration.md)。
+Windows 关闭窗口时可选「缩到托盘」「退出应用」或「取消」。缩到托盘后继续播放，左键点图标恢复窗口，右键打开迷你播放器，可看封面和进度、切歌、调音量和换播放模式。macOS 可选择收起到菜单栏或退出。
+
+Windows 在 PowerShell 中运行 `./scripts/run-demo.ps1`，默认构建并启动 Release。macOS 运行 `./scripts/run-demo.sh`，开发包位于 `target/debug/Simple Music GPUI Demo.app`。参数见[开发指南](docs/development.md)。平台协议与验收记录见[在线接入](docs/online-sources.md)、[平台推荐发现](docs/provider-discovery.md)和[系统集成](docs/checks/2026-11-10-system-integration.md)。
 
 ## 已确认方向
 

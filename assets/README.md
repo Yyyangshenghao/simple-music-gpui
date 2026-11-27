@@ -8,6 +8,8 @@
 
 ## 控件与平台标识
 
+`tray.ico` 是本项目绘制的渐变音符图标，嵌入 Windows 程序供系统托盘使用。
+
 `glyphs/play.svg`、`pause.svg`、`forward.svg`、`backward.svg` 为本项目 2026-10-31 新画的实心播放控制图形。当前界面只嵌入这四个图形、`interface/heart.svg`、`interface/heart-filled.svg`、四个 `interface/library-*.svg`（2026-11-19 起用于流体玻璃资料库分段）与两个平台标识；以下其余 `interface/` 文件及 `ambient.svg` 已不再嵌入，保留待清理，来源说明照旧。
 
 控件图标来自 GPUI Kit 随附的 Lucide 图标；`src/ui.rs` 使用官方 `icon_assets!` 按需嵌入额外图标，并回退默认控件资源。

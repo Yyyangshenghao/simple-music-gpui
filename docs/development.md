@@ -13,7 +13,7 @@
 | 音频 | Rodio 0.23.0，仅开启播放与所需格式 |
 | 网络 | Reqwest 0.13.5 blocking 客户端，放在后台调用 |
 | 封面缩图 | `image = 0.25.10`，显式启用 JPEG/PNG/WebP；沿用已锁定的传递依赖版本，没有升级其他依赖 |
-| 系统集成 | 仅 macOS：`objc2-media-player = 0.3.2`；`objc2` 系列与 GPUI 依赖树版本一致 |
+| 系统集成 | Windows 托盘复用依赖树中的 `windows-sys = 0.61.2`；macOS 使用 `objc2-media-player = 0.3.2` 和与 GPUI 同版本的 `objc2` 系列 |
 | 依赖 | 直接依赖固定版本，提交依赖变更时同时维护 `Cargo.lock` |
 | 运行环境 | 本机在 Apple Silicon macOS 开展过本地 Demo 验证；开发 `.app` 声明 macOS 15.0 起，其他平台尚未验收 |
 
@@ -25,7 +25,17 @@
 
 环境需要 rustup、对应平台的开发工具和图形桌面；macOS 需要可用的 Command Line Tools。依赖与工具链首次使用可能需要下载。版本以工程配置为准，不顺手升级 GPUI、Rodio 或系统默认工具链。
 
-允许构建与运行后，在项目根执行：
+Windows 需要安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK。在项目根用 PowerShell 构建并启动 Release：
+
+```powershell
+./scripts/run-demo.ps1
+```
+
+默认产物是 `target/release/simple-music-gpui.exe`。加 `-BuildOnly` 仅构建，加 `-DebugBuild` 切到 Debug，两个参数可以同时使用。脚本使用 Cargo 报告的产物路径，也适用于配置了自定义输出目录的开发环境。
+
+Windows 窗口右上角提供应用自绘的最小化、最大化／还原和关闭按钮，浏览和歌词视图共用。浏览工具栏的留白可拖动窗口。关闭时在主窗内显示确认卡片，托盘不可用时可退出或取消。左键点图标恢复主窗口，右键打开托盘播放器。点外部或按 Esc 可以收起托盘播放器。
+
+macOS 在项目根执行：
 
 ```zsh
 ./scripts/run-demo.sh
@@ -33,7 +43,7 @@
 
 仅生成当前开发应用、不启动时使用 `./scripts/run-demo.sh --build-only`。需要对比优化后的运行表现时加 `--release`（可与 `--build-only` 同用），产物在 `target/release/Simple Music GPUI Demo.app`；默认仍为未优化的调试构建。
 
-脚本先执行 `cargo build --locked`（`--release` 时加 `--release`）。macOS 下将二进制包装到 `target/<debug|release>/Simple Music GPUI Demo.app` 并打开；其他系统直接执行调试二进制，但该路径尚未验收。macOS 已有 Command Line Tools 且未指定 `DEVELOPER_DIR` 时，脚本只为当前进程选择它，不修改系统 Xcode 设置。
+脚本先执行 `cargo build --locked`（`--release` 时加 `--release`）。macOS 下将二进制包装到 `target/<debug|release>/Simple Music GPUI Demo.app` 并打开。macOS 已有 Command Line Tools 且未指定 `DEVELOPER_DIR` 时，脚本只为当前进程选择它，不修改系统 Xcode 设置。
 
 更新代码后先退出旧实例，再重新启动；脚本不会主动结束旧进程。该 `.app` 是开发运行包装，没有正式签名、安装或自动更新流程。
 
@@ -75,12 +85,15 @@
 | `src/shortcuts.rs` | 快捷键绑定、macOS 菜单栏、空格与点击后的焦点归还、Esc 逐层返回、定位当前播放 |
 | `src/transport.rs` | 窗口外的播放入口（媒体键、菜单栏图标、无窗口时的菜单共用）；判定何时把状态推给系统 |
 | `src/system_media.rs` | 仅 macOS：媒体键与控制中心“正在播放”、菜单栏图标；只做原生对象翻译，业务走 `transport` |
+| `src/windows_tray.rs` | 仅 Windows：托盘图标、曲目提示和悬浮窗定位；第三方托盘图标与系统位置不一致时按实际点击定位，处理 Explorer 重建与退出清理 |
+| `src/tray_panel.rs` | 仅 Windows：托盘播放器的封面、进度、播放操作、音量和模式；关闭面板时释放封面缓存 |
+| `src/popup.rs` | 自绘模态的通用外观、标题和关闭确认；设置、登录和歌词弹层复用对应样式 |
 | `src/perf.rs` | 应用内性能浮层：应用级开关、每窗口帧耗时统计、本进程 CPU 与内存采样 |
 | `assets/` | 原创合成试听音频、静态氛围 SVG、平台品牌 SVG 及分别记录的资源来源 |
-| `scripts/run-demo.sh` | 本地开发构建与启动 |
+| `scripts/run-demo.ps1`、`scripts/run-demo.sh` | Windows 和 macOS 的本地开发构建与启动 |
 | `licenses/` | 移植算法等第三方来源的许可文本 |
 
-当前队列、播放协调与运行内曲库已移到应用级服务，`MusicDemo` 订阅投影；`storage.rs`/`persistence.rs` 已写 v1 会话存档（见核心状态契约），已补基础队列编辑及拖动重排，真实鼠标流程待验收。macOS 源码已支持关闭后由 Dock 重开，其他平台暂保留关闭最后窗口退出；所有新生命周期行为仍待实测。具体见 [核心状态契约](core-state.md)，不要把源码边界写成已验收保证。
+当前队列、播放协调与运行内曲库已移到应用级服务，`MusicDemo` 订阅投影；`storage.rs`/`persistence.rs` 维护 v1 会话存档（见核心状态契约）。收起时 Windows 隐藏原生窗口并卸载播放器视图，macOS 关闭窗口；从托盘、菜单栏或 macOS 的 Dock 返回时重建视图并复用播放服务。显式退出走账号和播放存档写入。其他平台关闭最后一个窗口后退出。具体见 [核心状态契约](core-state.md)。
 
 ## 主要数据流
 

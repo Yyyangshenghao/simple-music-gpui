@@ -212,7 +212,7 @@ impl Persistence {
                         this.observed = committed;
                         cx.quit();
                     }
-                    Err(_) if cx.windows().is_empty() => cx.quit(),
+                    Err(_) if !can_show_save_error(cx) => cx.quit(),
                     Err(error) => {
                         this.quitting = false;
                         this.quit_failed = true;
@@ -229,6 +229,13 @@ impl Persistence {
             .detach();
         });
     }
+}
+
+fn can_show_save_error(cx: &mut App) -> bool {
+    #[cfg(target_os = "windows")]
+    return crate::windows_tray::has_player_window(cx);
+    #[cfg(not(target_os = "windows"))]
+    return !cx.windows().is_empty();
 }
 
 fn same_checkpoint(a: &Archive, b: &Archive) -> bool {

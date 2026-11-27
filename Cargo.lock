@@ -6860,10 +6860,12 @@ dependencies = [
  "objc2-media-player",
  "p256",
  "qrcode",
+ "raw-window-handle",
  "reqwest",
  "rodio",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

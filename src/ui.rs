@@ -12,6 +12,9 @@ gpui_kit::assets::icon_assets!(
     MusicIcons,
     [
         Activity,
+        AppWindow,
+        Archive,
+        ArrowUpRight,
         BookOpen,
         Bookmark,
         CalendarDays,
@@ -19,15 +22,20 @@ gpui_kit::assets::icon_assets!(
         ChevronUp,
         CirclePlus,
         Clock3,
+        Cloud,
         Compass,
         Disc3,
+        Droplet,
         GripVertical,
         Guitar,
         KeyRound,
+        Languages,
+        Layers,
         Leaf,
         ListEnd,
         ListX,
         ListMusic,
+        ListOrdered,
         ListPlus,
         ListStart,
         LocateFixed,
@@ -45,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         Repeat,
         Repeat1,
         Shuffle,
+        SlidersHorizontal,
+        Power,
         Volume1,
         Volume2,
         VolumeX,
@@ -625,6 +635,21 @@ fn system_preferences() -> Preferences {
 /// 按窗口外观与辅助偏好更新全局语义色、组件主题及减少动态。
 /// 毛玻璃通过 GPUI 请求窗口背后的系统模糊，窗口内部由应用自绘。
 pub fn sync_appearance(window: &mut Window, cx: &mut App) {
+    let p = update_appearance(window, cx);
+    window.set_background_appearance(if p.native_window_blur() {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_popup_appearance(window: &mut Window, cx: &mut App) {
+    update_appearance(window, cx);
+    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+}
+
+fn update_appearance(window: &Window, cx: &mut App) -> Palette {
     let preferences = Preferences::read();
     let dark = match std::env::var("SIMPLE_MUSIC_APPEARANCE").as_deref() {
         Ok("light") => false,
@@ -640,17 +665,12 @@ pub fn sync_appearance(window: &mut Window, cx: &mut App) {
         preferences.increase_contrast,
     );
     cx.set_reduce_motion(preferences.reduce_motion);
-    window.set_background_appearance(if next.native_window_blur() {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        WindowBackgroundAppearance::Opaque
-    });
-    if cx.try_global::<Appearance>().map(|current| current.0) == Some(next) {
-        return;
+    if cx.try_global::<Appearance>().map(|current| current.0) != Some(next) {
+        cx.set_global(Appearance(next));
+        apply_component_theme(&next, cx);
+        cx.refresh_windows();
     }
-    cx.set_global(Appearance(next));
-    apply_component_theme(&next, cx);
-    cx.refresh_windows();
+    next
 }
 
 /// 首个窗口创建前的默认主题；窗口出现后由 `sync_appearance` 换成真实外观。
@@ -1620,6 +1640,21 @@ mod tests {
     #[test]
     fn application_assets_include_music_and_default_control_icons() {
         for path in [
+            "icons/app-window.svg",
+            "icons/archive.svg",
+            "icons/arrow-up-right.svg",
+            "icons/cloud.svg",
+            "icons/droplet.svg",
+            "icons/languages.svg",
+            "icons/layers.svg",
+            "icons/list-ordered.svg",
+            "icons/power.svg",
+            "icons/repeat-1.svg",
+            "icons/repeat.svg",
+            "icons/shuffle.svg",
+            "icons/sliders-horizontal.svg",
+            "icons/a-large-small.svg",
+            "icons/square.svg",
             "icons/music.svg",
             "icons/book-open.svg",
             "icons/car.svg",
