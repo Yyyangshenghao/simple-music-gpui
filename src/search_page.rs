@@ -1202,7 +1202,7 @@ impl MusicDemo {
                     this.open_library_album(source, id.clone(), preview, window, cx)
                 }
                 SearchKind::Artists => this.open_artist(source, id.clone(), preview, window, cx),
-                _ => this.open_search_playlist(source, id.clone(), preview, window, cx),
+                _ => this.open_playlist_detail(source, id.clone(), preview, window, cx),
             }
         }))
     }

@@ -500,6 +500,8 @@ mod tests {
         let (handle, view) = open(cx);
         let count = 451;
         cx.update_window(handle, |_, window, cx| {
+            cx.set_global(crate::ui::InterfaceStyle::FrostedGlass);
+            crate::ui::init_theme(cx);
             let playback = view.read(cx).playback.clone();
             let track = crate::library::demo_tracks().remove(0);
             playback

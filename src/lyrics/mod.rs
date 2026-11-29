@@ -413,6 +413,7 @@ mod tests {
         let track = Track {
             title: "周杰伦 - 晴天".into(),
             artist: "本地文件 · MP3".into(),
+            artists: Default::default(),
             cover_url: None,
             input: AudioInput::File(PathBuf::from("/nonexistent/周杰伦 - 晴天.mp3")),
             duration: Some(Duration::from_millis(269_000)),
@@ -466,6 +467,7 @@ mod tests {
         let track = |title: &str, duration| Track {
             title: title.into(),
             artist: "本地文件 · MP3".into(),
+            artists: Default::default(),
             cover_url: None,
             input: AudioInput::File(PathBuf::from("/tmp/x.mp3")),
             duration,

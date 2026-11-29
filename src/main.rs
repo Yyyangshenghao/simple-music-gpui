@@ -242,6 +242,11 @@ enum Detail {
         source: OnlineSource,
         id: String,
         preview: CollectionPreview,
+        page: Page,
+    },
+    Discovery {
+        source: OnlineSource,
+        id: &'static str,
     },
     Album {
         source: OnlineSource,
@@ -257,8 +262,13 @@ enum Detail {
     },
 }
 
-/// 返回历史的一项：页面、分类，以及当时打开的平台详情。
-type Route = (Page, Filter, Option<Detail>);
+struct Route {
+    page: Page,
+    filter: Filter,
+    detail: Option<Detail>,
+    library_source: OnlineSource,
+    library_qishui: bool,
+}
 
 /// 曲目行的“更多”与右键菜单：行在当前列表中的下标、打开时的曲目与指针位置。
 /// 执行前核对下标处仍是同一首歌，列表换了就只关闭菜单。
@@ -589,6 +599,7 @@ struct MusicDemo {
     search_page: search_page::SearchPage,
     lyrics: Lyrics,
     lyrics_open: bool,
+    lyrics_deck_collapsed: bool,
     lyrics_translation: bool,
     lyrics_romanization: bool,
     lyrics_loading: bool,
@@ -858,15 +869,9 @@ impl MusicDemo {
             subscriptions.push(cx.observe_in(persistence, window, |_, _, _, cx| cx.notify()));
         }
         subscriptions.push(cx.observe_global_in::<perf::Switch>(window, Self::sync_perf));
-        // 外观随系统深浅色切换；窗口激活时重读辅助偏好并更新失焦弱化。
         ui::sync_appearance(window, cx);
-        subscriptions.push(
-            cx.observe_window_appearance(window, |_, window, cx| ui::sync_appearance(window, cx)),
-        );
-        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
-            ui::sync_appearance(window, cx);
-            cx.notify();
-        }));
+        // 更新失焦弱化。
+        subscriptions.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
         let focus = cx.focus_handle();
         // 主视图持有根焦点：没有输入框聚焦时 ⌘F 等快捷键仍能派发到这里。
         window.focus(&focus, cx);
@@ -916,6 +921,7 @@ impl MusicDemo {
             search_page: search_page::SearchPage::new(OnlineSource::Netease),
             lyrics: Lyrics::default(),
             lyrics_open: false,
+            lyrics_deck_collapsed: false,
             lyrics_translation: true,
             lyrics_romanization: true,
             lyrics_loading: false,
@@ -1365,6 +1371,7 @@ impl MusicDemo {
         self.replace_online_results(Vec::new());
         self.discovery_items = None;
         self.discovery_title = Some(surface.title.into());
+        self.detail = Some(Detail::Discovery { source, id });
         self.message = None;
         if let Some(daily) = daily {
             self.finish_discovery(
@@ -1477,9 +1484,19 @@ impl MusicDemo {
             cover_url: playlist.cover_url,
             count: playlist.count,
         };
+        let id = playlist.id;
         self.playlist_input
-            .update(cx, |input, cx| input.set_value(playlist.id, window, cx));
-        self.open_playlist_with(preview, window, cx);
+            .update(cx, |input, cx| input.set_value(id.clone(), window, cx));
+        let sequence = self.search_sequence;
+        self.open_playlist_with(preview.clone(), window, cx);
+        if self.search_sequence != sequence {
+            self.detail = Some(Detail::Playlist {
+                source: playlist.source,
+                id,
+                preview,
+                page: self.page,
+            });
+        }
     }
 
     /// 读取输入框里的歌单并带入卡片摘要。读取没有真正发起（例如另一项仍在读取）时不带入，
@@ -3645,14 +3662,14 @@ impl MusicDemo {
                             .truncate()
                             .child(text.title.clone()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .line_height(relative(1.25))
-                            .text_color(p.secondary)
-                            .truncate()
-                            .child(text.subtitle.clone()),
-                    ),
+                    .child(self.artist_line(
+                        ("track-artists", row),
+                        track,
+                        text.subtitle.clone(),
+                        self.filter == Filter::Recent,
+                        false,
+                        cx,
+                    )),
             )
             // 行内常驻预留三个按钮；加入队尾与本地文件操作在“更多”与右键菜单里。
             .child(reveal(
@@ -3758,10 +3775,11 @@ impl MusicDemo {
             let distance = self.lyrics_current.map(|current| current.abs_diff(index));
             let emphasis = match distance {
                 Some(0) => 1.0,
+                Some(_) if self.lyrics_browsing && hovered && !p.contrast => 0.68,
                 _ if hovered => 0.88,
                 _ if p.contrast => 0.80,
                 None => 0.72,
-                _ if self.lyrics_browsing => 0.72,
+                _ if self.lyrics_browsing => 0.52,
                 // 字号全程一致，层次只靠明度：紧邻句明显退后，越远越暗，上下两端自然隐入背景。
                 Some(1) => 0.46,
                 Some(2) => 0.34,
@@ -3860,6 +3878,19 @@ impl MusicDemo {
                         )
                 })
                 .when(lag.abs() >= 0.1, |row| row.top(px(lag)))
+                .when(self.lyrics_browsing && distance == Some(0), |row| {
+                    row.child(
+                        h_flex().absolute().left(px(2.0)).top_0().bottom_0().child(
+                            div()
+                                .id(("browsing-lyric-marker", index))
+                                .test_support()
+                                .w(px(3.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .bg(p.text),
+                        ),
+                    )
+                })
                 .child(
                     v_flex()
                         .w_full()
@@ -5294,8 +5325,30 @@ impl MusicDemo {
                         .viewport_from_layout()
                         .mode(gpui_kit::base::ScrollbarMode::Always)
                         .styles(|style| {
+                            let style = style.track(|track| track.width(px(12.0)));
+                            if p.frosted {
+                                // 显式覆盖组件主题的轨道底色，包括悬停和拖动。
+                                return style
+                                    .track(|track| {
+                                        track
+                                            .bg(transparent_black())
+                                            .border_color(transparent_black())
+                                    })
+                                    .thumb(|thumb| {
+                                        thumb
+                                            .bg(p.text.opacity(0.40))
+                                            .width(px(4.0))
+                                            .radius(px(4.0))
+                                            .min_length(px(20.0))
+                                    })
+                                    .thumb_hover(|thumb| {
+                                        thumb.bg(p.text.opacity(0.62)).width(px(6.0))
+                                    })
+                                    .thumb_active(|thumb| {
+                                        thumb.bg(p.text.opacity(0.85)).width(px(6.0))
+                                    });
+                            }
                             style
-                                .track(|track| track.width(px(12.0)))
                                 .thumb(|thumb| {
                                     thumb
                                         .bg(p.secondary.opacity(0.65))
@@ -5603,13 +5656,14 @@ impl MusicDemo {
                                             .truncate()
                                             .child(text.title.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(p.secondary)
-                                            .truncate()
-                                            .child(text.subtitle.clone()),
-                                    ),
+                                    .child(self.artist_line(
+                                        ("queue-artists", index),
+                                        track,
+                                        text.subtitle.clone(),
+                                        true,
+                                        false,
+                                        cx,
+                                    )),
                             ),
                     )
                     .child(
@@ -7490,10 +7544,11 @@ mod ui_tests {
             assert!(window.try_find("search-tab").is_none());
             window.click("lyrics-settings", cx);
             assert!(view.read(cx).lyrics_settings_open);
-            // 设置浮层打开时点外部（包括收起按钮）只关闭浮层，再点才收起歌词。
-            window.click("hide-lyrics", cx);
+            // 设置浮层拦住听歌台开关，第一次点击只关闭浮层。
+            window.click("toggle-lyrics-deck", cx);
             assert!(view.read(cx).lyrics_open && !view.read(cx).lyrics_settings_open);
-            window.click("hide-lyrics", cx);
+            assert!(!view.read(cx).lyrics_deck_collapsed);
+            window.press("escape", cx);
             assert!(!view.read(cx).lyrics_open);
             assert_eq!(window.find("lyrics-reveal-mask").bounds(), mask);
         })
@@ -7516,9 +7571,51 @@ mod ui_tests {
 
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(260));
+        let (deck, lyrics) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let deck = window.find("deck").bounds();
+                let lyrics = window.find("lyrics-view").bounds();
+                window.click("toggle-lyrics-deck", cx);
+                assert_eq!(window.find("lyrics-view").bounds(), lyrics);
+                (deck, lyrics)
+            })
+            .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(110));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click("hide-lyrics", cx);
+            let sliding_deck = window.find("deck").bounds();
+            let wider_lyrics = window.find("lyrics-view").bounds();
+            assert_eq!(sliding_deck.size, deck.size);
+            assert!(sliding_deck.origin.x < deck.origin.x);
+            assert!(wider_lyrics.origin.x > px(0.0) && wider_lyrics.origin.x < lyrics.origin.x);
+            assert_eq!(wider_lyrics.right(), lyrics.right());
+            window.click("toggle-lyrics-deck", cx);
+            assert_eq!(window.find("lyrics-view").bounds(), wider_lyrics);
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(260));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("deck").bounds(), deck);
+            assert_eq!(window.find("lyrics-view").bounds(), lyrics);
+            window.click("toggle-lyrics-deck", cx);
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(220));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("deck").is_none());
+            let full_lyrics = window.find("lyrics-reveal-mask").bounds();
+            assert_eq!(full_lyrics.origin.x, px(0.0));
+            window.press("escape", cx);
+            assert_eq!(window.find("lyrics-reveal-mask").bounds(), full_lyrics);
         })
         .unwrap();
 
@@ -7526,6 +7623,7 @@ mod ui_tests {
             .advance_clock(std::time::Duration::from_millis(200));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(window.find("deck").bounds(), deck);
             assert!(window.try_find("lyrics-reveal-mask").is_none());
             assert!(!view.read(cx).lyrics_settings_open);
             assert!(window.find("search-tab").visible());
@@ -7535,7 +7633,10 @@ mod ui_tests {
 
     #[gpui_kit::test]
     fn compact_lyrics_covers_the_right_pane_and_toolbar(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shortcuts::bind(cx);
+        });
         let (handle, view) = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
@@ -7628,7 +7729,7 @@ mod ui_tests {
             let rail = window.find("lyrics-rail").bounds();
             let settings = window.find("lyric-settings").bounds();
             assert!(rail.origin.x >= lyrics_view.origin.x && rail.right() <= lyric.origin.x);
-            assert!(window.find("hide-lyrics").bounds().right() <= settings.origin.x);
+            assert!(window.find("toggle-lyrics-deck").bounds().right() <= settings.origin.x);
             assert!(settings.right() <= lyrics_view.right());
             assert!(settings.origin.y >= lyrics_view.origin.y);
             assert!(settings.bottom() <= lyrics_view.bottom());
@@ -7666,8 +7767,23 @@ mod ui_tests {
             assert!(window.find("queue-body").visible());
             assert!(view.read(cx).lyrics_open);
             assert!(window.find("clear-queue").visible());
-            window.click("hide-lyrics", cx);
+            window.click("toggle-lyrics-deck", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).lyrics_open && view.read(cx).lyrics_deck_collapsed);
+            assert!(window.try_find("deck").is_none());
+            assert!(window.try_find("play-pause").is_none());
+            assert!(window.try_find("queue-body").is_none());
+            let expanded_lyrics = window.find("lyrics-view").bounds();
+            assert!(expanded_lyrics.origin.x < lyrics_view.origin.x);
+            assert_eq!(expanded_lyrics.right(), lyrics_view.right());
+            window.click("toggle-lyrics-deck", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("deck").bounds(), deck);
+            assert_eq!(window.find("lyrics-view").bounds(), lyrics_view);
+            window.click("toggle-lyrics-deck", cx);
+            window.press("escape", cx);
             assert!(!view.read(cx).lyrics_open);
+            assert!(!view.read(cx).lyrics_deck_collapsed);
             assert!(window.find("queue-body").visible());
             assert!(window.find("explore-scroll").visible());
             assert!(window.find("search-tab").visible());
@@ -8185,6 +8301,106 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn song_artist_links_open_the_selected_credit_without_playing_the_row(cx: &mut TestAppContext) {
+        use crate::{Detail, OnlineSource, Page, library::ArtistCredit};
+        use gpui_kit::ElementId;
+
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1200.0), px(800.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MusicDemo::new(window, cx)),
+            )
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let mut song = crate::library::demo_tracks().remove(0);
+            song.input = crate::AudioInput::Online(crate::domain::OnlineTrack::Netease {
+                song_id: crate::domain::NeteaseSongId::parse("123").unwrap(),
+            });
+            song.artist = "歌手甲 / 歌手乙".into();
+            song.artists = std::sync::Arc::new([
+                ArtistCredit {
+                    name: "歌手甲".into(),
+                    id: Some("42".into()),
+                },
+                ArtistCredit {
+                    name: "歌手乙".into(),
+                    id: Some("43".into()),
+                },
+            ]);
+            let queue = std::sync::Arc::new(vec![song.clone()]);
+            view.update(cx, |view, cx| {
+                view.select_filter(Filter::Netease, cx);
+                view.page = Page::Library;
+                view.home = false;
+                view.replace_online_results(vec![song]);
+                view.playback_state.queue = queue.clone();
+                view.playback_state.current = Some(0);
+            });
+            let playback_before = view.read(cx).playback.read(cx).state().clone();
+            let link = |group: ElementId, index: &str| {
+                ElementId::NamedChild(std::sync::Arc::new(group), index.to_string().into())
+            };
+            for (group, index, expected) in [
+                (("track-artists", 0usize).into(), "1", "43"),
+                ("deck-artists".into(), "0", "42"),
+                (("queue-artists", 0usize).into(), "1", "43"),
+            ] {
+                window.render_frame(cx);
+                window.click(link(group, index), cx);
+                let player = view.read(cx);
+                assert!(matches!(
+                    &player.detail,
+                    Some(Detail::Artist { source: OnlineSource::Netease, id, .. }) if id == expected
+                ));
+                assert!(std::sync::Arc::ptr_eq(&player.playback_state.queue, &queue));
+                let playback_after = player.playback.read(cx).state();
+                assert_eq!(playback_after.session, playback_before.session);
+                assert!(std::sync::Arc::ptr_eq(
+                    &playback_after.queue,
+                    &playback_before.queue
+                ));
+            }
+            view.update(cx, |view, cx| view.go_history(false, window, cx));
+            assert!(matches!(
+                &view.read(cx).detail,
+                Some(Detail::Artist { id, .. }) if id == "42"
+            ));
+
+            view.update(cx, |view, cx| {
+                view.select_filter(Filter::Playlists, cx);
+                view.library_source = OnlineSource::Qq;
+                view.playback_state.session = view.playback_state.snapshot.session.wrapping_add(1);
+                view.lyrics_open = true;
+            });
+            window.render_frame(cx);
+            window.click(link("deck-artists".into(), "0"), cx);
+            assert!(!view.read(cx).lyrics_open);
+            assert!(view.read(cx).playback_state.loading());
+            view.update(cx, |view, _| {
+                view.playlist_loading = false;
+                view.playlist = None;
+            });
+            let history_len = view.read(cx).navigation_back.len();
+            window.render_frame(cx);
+            window.click(link("deck-artists".into(), "0"), cx);
+            assert_eq!(view.read(cx).navigation_back.len(), history_len);
+            view.update(cx, |view, cx| view.go_history(false, window, cx));
+            assert!(view.read(cx).filter == Filter::Playlists);
+            assert!(view.read(cx).library_source == OnlineSource::Qq);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn collection_header_arrives_before_tracks_and_row_menu_never_leaks_clicks(
         cx: &mut TestAppContext,
     ) {
@@ -8627,11 +8843,14 @@ mod ui_tests {
                 );
             });
             window.render_frame(cx);
+            assert!(window.try_find(("browsing-lyric-marker", 2usize)).is_some());
+            assert!(window.try_find(("browsing-lyric-marker", 1usize)).is_none());
             cx.set_reduce_motion(true);
             window.click("follow-lyrics", cx);
             assert!(!view.read(cx).lyrics_browsing);
             window.render_frame(cx);
             assert!(window.try_find("follow-lyrics").is_none());
+            assert!(window.try_find(("browsing-lyric-marker", 2usize)).is_none());
             view.update(cx, |view, _| {
                 view.lyrics_browsing = true;
                 view.reset_lyrics(false);

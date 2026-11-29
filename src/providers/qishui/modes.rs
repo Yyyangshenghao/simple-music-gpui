@@ -275,6 +275,7 @@ pub(super) fn parse_catalog_track(row: &Value) -> Option<Track> {
     Some(Track {
         title: title.into(),
         artist,
+        artists: Default::default(),
         duration,
         input: AudioInput::Qishui(id),
         cover_url: qishui_cover(&track["display_info"]["cover_url"]),

@@ -405,6 +405,7 @@ fn parse_web_detail(
                 Some(Track {
                     title: title.into(),
                     artist,
+                    artists: Default::default(),
                     duration,
                     input: AudioInput::Qishui(id),
                     cover_url: qishui_cover(&track["album"]["url_cover"]),

@@ -176,7 +176,7 @@ impl Providers {
         let session = self.session_for(source, epoch)?;
         let page = match source {
             OnlineSource::Netease => {
-                let id = valid_id(id).ok_or("网易云歌手 ID 无效")?;
+                let id = source.artist_id(id).ok_or("网易云歌手 ID 无效")?;
                 let value = netease(
                     &format!("/api/artist/albums/{id}"),
                     json!({"limit": CARD_LIMIT, "offset": offset, "total": true}),
@@ -185,7 +185,7 @@ impl Providers {
                 parse_netease_artist_albums(&value)?
             }
             OnlineSource::Qq => {
-                let id = valid_album_mid(id).ok_or("QQ 歌手 MID 无效")?;
+                let id = source.artist_id(id).ok_or("QQ 歌手 MID 无效")?;
                 let value = qq_request(
                     &json!({
                         "comm": {"ct": 24, "cv": 0},
@@ -214,12 +214,12 @@ impl Providers {
         let session = self.session_for(source, epoch)?;
         let page = match source {
             OnlineSource::Netease => {
-                let id = valid_id(id).ok_or("网易云歌手 ID 无效")?;
+                let id = source.artist_id(id).ok_or("网易云歌手 ID 无效")?;
                 let value = netease(&format!("/api/artist/{id}"), json!({}), &session.cookie)?;
                 parse_netease_artist(&value)?
             }
             OnlineSource::Qq => {
-                let id = valid_album_mid(id).ok_or("QQ 歌手 MID 无效")?;
+                let id = source.artist_id(id).ok_or("QQ 歌手 MID 无效")?;
                 let value = qq_request(
                     &json!({
                         "comm": {"ct": 24, "cv": 0},

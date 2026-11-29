@@ -28,6 +28,16 @@ impl OnlineSource {
             Self::Qq => 1,
         }
     }
+
+    pub(crate) fn artist_id(self, raw: &str) -> Option<String> {
+        match self {
+            Self::Netease => numeric_id(raw).filter(|id| {
+                id.parse::<u64>()
+                    .is_ok_and(|id| id <= 9_007_199_254_740_991)
+            }),
+            Self::Qq => mid(raw),
+        }
+    }
 }
 
 fn numeric_id(raw: &str) -> Option<String> {

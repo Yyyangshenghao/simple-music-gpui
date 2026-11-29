@@ -3,7 +3,9 @@
 use crate::domain::{
     NeteaseSongId, QqMediaMid, QqSongId, QqSongMid, duration_from_millis, duration_from_seconds,
 };
-use crate::library::{AudioInput, OnlineSource, OnlineTrack, Track, normalize_cover_url};
+use crate::library::{
+    ArtistCredit, AudioInput, OnlineSource, OnlineTrack, Track, normalize_cover_url,
+};
 mod account;
 mod catalog;
 mod discovery;
@@ -697,19 +699,36 @@ fn map_track(source: OnlineSource, raw: &Value) -> Option<Track> {
         ),
     };
     let title = title.filter(|title| !title.is_empty())?;
-    let artist = artists
+    let artists: Vec<_> = artists
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item["name"].as_str())
-                .collect::<Vec<_>>()
-                .join(" / ")
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let id = match source {
+                OnlineSource::Netease => id_text(&item["id"]).and_then(|id| source.artist_id(&id)),
+                OnlineSource::Qq => ["mid", "singerMID", "singermid"]
+                    .iter()
+                    .find_map(|key| item[*key].as_str().and_then(|id| source.artist_id(id))),
+            };
+            Some(ArtistCredit {
+                name: name.into(),
+                id,
+            })
         })
-        .unwrap_or_default();
+        .collect();
+    let artist = artists
+        .iter()
+        .map(|artist| artist.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
     Some(Track {
         title: title.into(),
         artist,
+        artists: artists.into(),
         cover_url: match source {
             OnlineSource::Netease => [&song["al"]["picUrl"], &song["album"]["picUrl"]]
                 .iter()
@@ -1139,16 +1158,35 @@ mod tests {
     fn source_mapping_preserves_id_and_duration_units() {
         let ne = map_tracks(
             OnlineSource::Netease,
-            &[json!({"id": 123, "name": "测试歌曲", "ar": [{"name": "歌手"}], "dt": 123000})],
+            &[json!({"id": 123, "name": "测试歌曲", "ar": [
+                {"name": "歌手甲", "id": 42}, {"name": "歌手乙", "id": "043"},
+                {"name": "歌手丙", "id": 0}
+            ], "dt": 123000})],
         );
         let qq = map_tracks(
             OnlineSource::Qq,
             &[
-                json!({"mid": "123", "id": 456, "name": "测试歌曲", "singer": [{"name": "歌手"}], "interval": 123, "file": {"media_mid": "media123"}}),
+                json!({"mid": "123", "id": 456, "name": "测试歌曲", "singer": [
+                    {"name": "歌手甲", "id": 42, "mid": "Singer42"},
+                    {"name": "歌手乙", "id": 43}
+                ], "interval": 123, "file": {"media_mid": "media123"}}),
             ],
         );
         assert_eq!(ne[0].duration, Some(Duration::from_secs(123)));
         assert_eq!(qq[0].duration, Some(Duration::from_secs(123)));
+        assert_eq!(ne[0].artist, "歌手甲 / 歌手乙 / 歌手丙");
+        let artist_ids = |track: &crate::Track| {
+            track
+                .artists
+                .iter()
+                .map(|artist| artist.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            artist_ids(&ne[0]),
+            [Some("42".into()), Some("43".into()), None]
+        );
+        assert_eq!(artist_ids(&qq[0]), [Some("Singer42".into()), None]);
         assert!(!ne[0].same_song(&qq[0]));
         let AudioInput::Online(OnlineTrack::Qq {
             song_mid,

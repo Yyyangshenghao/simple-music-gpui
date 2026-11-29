@@ -5,8 +5,8 @@
 //! - 进场用 `MotionExt` 的 `*_in`，id 变化时重播，状态不变的重绘不重播。
 //! - 往返状态用 `hover_motion`、`slide_to`：弹簧中途反向从当前值继续，不排队旧动画。
 //! - 需要退场的浮层用 `*_presence`：返回 `Some(进度)` 时才渲染，关闭后渲染到淡出结束。
-//! - 系统“减少动态”下 GPUI 与 gpui-base 都直接呈现终态；静止后不再请求帧。
-use gpui_kit::base::{Presence, Spring, Transition, spring, transition};
+//! - 应用开启“减少动态”时 GPUI 与 gpui-base 都直接呈现终态；静止后不再请求帧。
+use gpui_kit::base::{Easing, Presence, Spring, Transition, spring, transition};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::{prelude::*, *};
@@ -284,23 +284,63 @@ fn queue_ease(t: f32) -> f32 {
     cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
 }
 
-pub(crate) const VOLUME_TICK_COUNT: usize = 32;
+const VOLUME_TICK_COUNT: usize = 32;
+const VOLUME_LINGER: Duration = Duration::from_secs(1);
 
-pub(crate) struct VolumeTicks {
-    pub(crate) head: f32,
-    pub(crate) lifts: [f32; VOLUME_TICK_COUNT],
+struct VolumeLinger {
+    target: f32,
+    changed_while_pressed: bool,
+    timer: Option<Task<()>>,
 }
 
-#[derive(Clone, Copy)]
-struct VolumeTravel {
-    at: Instant,
+pub(crate) struct VolumeTrack {
     head: f32,
-    speed: f32,
+    separation: f32,
 }
 
-/// 音量立即生效。刻度的填充边缘短促跟随，隆起幅度随移动速度变化。
-pub(crate) fn volume_ticks(target: f32, window: &mut Window, cx: &mut App) -> VolumeTicks {
+pub(crate) fn volume_track(
+    target: f32,
+    hovered: bool,
+    pressed: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> VolumeTrack {
+    let linger = window.use_keyed_state("volume-linger", cx, |_, _| VolumeLinger {
+        target,
+        changed_while_pressed: false,
+        timer: None,
+    });
+    let previous = linger.read(cx);
+    if target != previous.target || (!pressed && previous.changed_while_pressed) {
+        let timer = (!pressed).then(|| {
+            let linger = linger.downgrade();
+            let delay = cx.background_executor().timer(VOLUME_LINGER);
+            cx.spawn(async move |cx| {
+                delay.await;
+                let _ = linger.update(cx, |linger, cx| {
+                    linger.timer = None;
+                    cx.notify();
+                });
+            })
+        });
+        linger.update(cx, |linger, _| {
+            linger.target = target;
+            linger.changed_while_pressed = pressed;
+            linger.timer = timer;
+        });
+    }
+    let expanded = hovered || pressed || linger.read(cx).timer.is_some();
     let animate = window.is_visible() && !cx.reduce_motion();
+    let separation = spring(
+        "volume-tick-separation",
+        if expanded { 1.0_f32 } else { 0.0 },
+        Spring::new(Duration::from_millis(175))
+            .with_epsilon(0.001)
+            .with_travel(animate),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
     let head = spring(
         "volume-tick-head",
         target,
@@ -311,56 +351,87 @@ pub(crate) fn volume_ticks(target: f32, window: &mut Window, cx: &mut App) -> Vo
         cx,
     )
     .clamp(0.0, 1.0);
-    let now = cx.background_executor().now();
-    let travel = window.use_keyed_state("volume-tick-travel", cx, |_, _| VolumeTravel {
-        at: now,
-        head,
-        speed: 0.0,
-    });
-    let previous = *travel.read(cx);
-    let elapsed = now.saturating_duration_since(previous.at).as_secs_f32();
-    let mut speed = previous.speed;
-    if !animate {
-        speed = 0.0;
-    } else if elapsed > 0.0 && (head != previous.head || speed != 0.0) {
-        let velocity = (head - previous.head) / elapsed;
-        speed = lerp(speed, velocity, 1.0 - (-elapsed * 20.0).exp());
-        if speed.abs() < 0.08 {
-            speed = 0.0;
+    VolumeTrack { head, separation }
+}
+
+impl VolumeTrack {
+    pub(crate) fn paint(
+        self,
+        bounds: Bounds<Pixels>,
+        text: Hsla,
+        accent: Hsla,
+        inactive: Hsla,
+        window: &mut Window,
+    ) {
+        if bounds.size.width <= px(0.0) {
+            return;
         }
-    }
-    if speed != previous.speed || head != previous.head {
-        travel.update(cx, |slot, _| {
-            *slot = VolumeTravel {
-                at: now,
-                head,
-                speed,
-            };
-        });
-    }
-    if speed == 0.0 {
-        return VolumeTicks {
-            head,
-            lifts: [0.0; VOLUME_TICK_COUNT],
+        let active = lerp_color(text, accent, self.separation);
+        let height = px(4.5);
+        let top = bounds.center().y - height / 2.0;
+        let bottom = top + height;
+        let fill_edge = bounds.left() + bounds.size.width * self.head;
+        let count = if self.separation == 0.0 {
+            1
+        } else {
+            VOLUME_TICK_COUNT
         };
-    }
-    window.request_animation_frame();
-    let strength = (speed.abs() / 3.2).min(1.0);
-    let amplitude = strength * strength * (3.0 - 2.0 * strength);
-    let edge = head * (VOLUME_TICK_COUNT - 1) as f32;
-    let reach = lerp(2.0, 7.0, amplitude);
-    VolumeTicks {
-        head,
-        lifts: std::array::from_fn(|index| {
-            let distance = index as f32 - edge;
-            let radius = if distance * speed < 0.0 {
-                reach * 1.6
+        let gap = px(1.5).min(bounds.size.width / (2.0 * count as f32)) * self.separation;
+        let width = (bounds.size.width - gap * (count - 1) as f32) / count as f32;
+        let end_radius =
+            f32::from((bounds.size.width / (2.0 * VOLUME_TICK_COUNT as f32)).min(height / 2.0));
+        let inner_radius = end_radius * self.separation;
+
+        // 路径保留亚像素坐标，各格的间隙一起变化。
+        let mut filled = None;
+        let mut empty = None;
+        for index in 0..count {
+            let left = bounds.left() + (width + gap) * index as f32;
+            let right = if index + 1 == count {
+                bounds.right()
             } else {
-                reach * 0.7
+                left + width
             };
-            let angle = (distance.abs() / radius).min(1.0) * PI / 2.0;
-            amplitude * angle.cos().powi(2)
-        }),
+            let corners = [
+                point(left, top),
+                point(right, top),
+                point(right, bottom),
+                point(left, bottom),
+            ];
+            let left_radius = if index == 0 { end_radius } else { inner_radius };
+            let right_radius = if index + 1 == count {
+                end_radius
+            } else {
+                inner_radius
+            };
+            let radii = [left_radius, right_radius, right_radius, left_radius];
+
+            if fill_edge >= right {
+                add_rounded_quad(filled.get_or_insert_with(PathBuilder::fill), corners, radii);
+            } else if fill_edge <= left {
+                add_rounded_quad(empty.get_or_insert_with(PathBuilder::fill), corners, radii);
+            } else {
+                let fill = (fill_edge - left) / (right - left);
+                let edge = 0.5 / (f32::from(width) * window.scale_factor()).max(1.0);
+                let mut partial = PathBuilder::fill();
+                add_rounded_quad(&mut partial, corners, radii);
+                if let Ok(path) = partial.build() {
+                    window.paint_path(
+                        path,
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(active, (fill - edge).max(0.0)),
+                            linear_color_stop(inactive, (fill + edge).min(1.0)),
+                        ),
+                    );
+                }
+            }
+        }
+        for (shape, color) in [(filled, active), (empty, inactive)] {
+            if let Some(path) = shape.and_then(|shape| shape.build().ok()) {
+                window.paint_path(path, color);
+            }
+        }
     }
 }
 
@@ -793,6 +864,59 @@ pub(crate) fn lyrics_reveal_progress(open: bool, window: &mut Window, cx: &mut A
         window,
         cx,
     )
+}
+
+/// 收展从当前宽度转向，展开缓入位，收起略快。退出歌词时与退场使用同一时长。
+pub(crate) fn lyrics_deck_progress(
+    lyrics_open: bool,
+    collapsed: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let duration = if !window.is_visible() {
+        Duration::ZERO
+    } else if !lyrics_open {
+        LYRICS_RETRACT
+    } else if collapsed {
+        PANEL
+    } else {
+        LYRICS_REVEAL
+    };
+    transition(
+        "lyrics-deck-width",
+        if lyrics_open && collapsed { 0.0 } else { 1.0 },
+        Transition::new(duration).easing(Easing::CubicBezier {
+            x1: 0.25,
+            y1: 0.0,
+            x2: 0.2,
+            y2: 1.0,
+        }),
+        window,
+        cx,
+    )
+}
+
+/// 右缘跟随让出的空间，卡片保持完整宽度，滑到窗口边缘时柔和淡出。
+pub(crate) fn lyrics_deck_slot(
+    content: impl IntoElement,
+    full_width: Pixels,
+    progress: f32,
+) -> Div {
+    div()
+        .relative()
+        .w(full_width * progress)
+        .h_full()
+        .flex_shrink_0()
+        .child(
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .w(full_width)
+                .h_full()
+                .opacity(progress * (2.0 - progress))
+                .child(content),
+        )
 }
 
 /// 从左边缘揭开歌词。内层保持最终宽度，过渡只改变可见范围；内容自带不透明背景。
@@ -1623,6 +1747,72 @@ fn add_rounded_polygon<const N: usize>(
 mod tests {
     use super::{GLYPH_BOX, KaraokeClock, lerp_color, morph_quads, surface_color};
     use gpui_kit::{Hsla, rgb};
+
+    #[gpui_kit::test]
+    fn volume_waits_after_release_and_restarts_the_wait_on_adjustment(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{AppContext, Context, IntoElement, Render, Window, WindowOptions, div};
+        use std::time::Duration;
+
+        struct Fixture {
+            target: f32,
+            pressed: bool,
+            separation: f32,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.separation =
+                    super::volume_track(self.target, false, self.pressed, window, cx).separation;
+                div()
+            }
+        }
+
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| Fixture {
+                    target: 0.5,
+                    pressed: false,
+                    separation: 0.0,
+                })
+            })
+            .unwrap()
+        });
+        let check = |cx: &mut gpui_kit::TestAppContext, target, pressed, separation| {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |fixture, cx| {
+                    fixture.target = target;
+                    fixture.pressed = pressed;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(view.read(cx).separation, separation);
+            })
+            .unwrap();
+        };
+        let advance = |cx: &mut gpui_kit::TestAppContext, milliseconds| {
+            cx.executor()
+                .advance_clock(Duration::from_millis(milliseconds));
+            cx.run_until_parked();
+        };
+
+        check(cx, 0.5, false, 0.0);
+        check(cx, 0.7, true, 1.0);
+        advance(cx, 1_200);
+        check(cx, 0.7, true, 1.0);
+        check(cx, 0.7, false, 1.0);
+        advance(cx, 800);
+        check(cx, 0.7, false, 1.0);
+        check(cx, 0.8, false, 1.0);
+        advance(cx, 500);
+        check(cx, 0.8, false, 1.0);
+        advance(cx, 500);
+        check(cx, 0.8, false, 0.0);
+    }
 
     #[test]
     fn queue_drag_lifts_and_leans_in_the_direction_of_travel() {

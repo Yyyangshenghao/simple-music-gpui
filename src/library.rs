@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -37,11 +38,18 @@ pub enum AudioInput {
 pub struct Track {
     pub title: String,
     pub artist: String,
+    pub artists: Arc<[ArtistCredit]>,
     pub cover_url: Option<String>,
     pub input: AudioInput,
     pub duration: Option<Duration>,
     pub color: u32,
     pub liked: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArtistCredit {
+    pub name: String,
+    pub id: Option<String>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -156,6 +164,7 @@ pub fn demo_tracks() -> Vec<Track> {
     .map(|(title, id, color)| Track {
         title: title.into(),
         artist: "Simple Music · 合成试听".into(),
+        artists: Default::default(),
         cover_url: None,
         input: AudioInput::Bundled(id),
         duration: Some(Duration::from_secs(16)),
@@ -209,6 +218,7 @@ fn local_track(path: PathBuf, extension: &str) -> Track {
             .to_string_lossy()
             .into_owned(),
         artist: format!("本地文件 · {}", extension.to_uppercase()),
+        artists: Default::default(),
         cover_url: None,
         input: AudioInput::File(path),
         duration,

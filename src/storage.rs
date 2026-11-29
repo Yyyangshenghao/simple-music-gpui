@@ -1,7 +1,7 @@
 //! 独立的 v1 会话存档。只保存曲目身份/元数据，不保存账号或临时媒体地址。
 use crate::{
     domain::{NeteaseSongId, OnlineTrack, QqMediaMid, QqSongId, QqSongMid},
-    library::{AudioInput, DemoTrackId, Track, demo_tracks},
+    library::{ArtistCredit, AudioInput, DemoTrackId, Track, demo_tracks},
     playback::PlaybackMode,
     ui::{InterfaceStyle, LyricsSize},
 };
@@ -514,9 +514,25 @@ fn decode_track(value: &Value) -> Option<Track> {
     if color > 0xffffff {
         return None;
     }
+    let artists = match (&input, value["artists"].as_array()) {
+        (AudioInput::Online(track), Some(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let name = text(&item["name"], 4096)?;
+                (!name.trim().is_empty()).then(|| ArtistCredit {
+                    name: name.into(),
+                    id: item["id"]
+                        .as_str()
+                        .and_then(|id| track.source().artist_id(id)),
+                })
+            })
+            .collect(),
+        _ => Default::default(),
+    };
     Some(Track {
         title,
         artist,
+        artists,
         cover_url: value["cover_url"].as_str().and_then(|raw| input.cover(raw)),
         input,
         duration,
@@ -547,11 +563,20 @@ fn encode(archive: &Archive) -> Result<Vec<u8>, String> {
             }) => json!({"kind": "qq", "song_mid": song_mid.as_str(),
                 "song_id": song_id.as_ref().map(QqSongId::as_str), "media_mid": media_mid.as_ref().map(QqMediaMid::as_str)}),
         };
-        let value = json!({"title": track.title, "artist": track.artist, "input": input,
+        let mut value = json!({"title": track.title, "artist": track.artist, "input": input,
             "cover_url": track.cover_url.as_deref().and_then(|raw| track.input.cover(raw)),
             // 不足 1 毫秒的时长按未知保存，避免写出解码会拒绝的 0。
             "duration_ms": track.duration.map(|value| u64::try_from(value.as_millis())).transpose().map_err(|_| "曲目时长超出存档范围")?.filter(|millis| *millis > 0),
             "color": track.color, "liked": track.liked});
+        if track.artists.iter().any(|artist| artist.id.is_some()) {
+            value["artists"] = Value::Array(
+                track
+                    .artists
+                    .iter()
+                    .map(|artist| json!({"name": artist.name, "id": artist.id}))
+                    .collect(),
+            );
+        }
         if decode_track(&value).is_none() {
             return Err("曲目元数据无法保存，原存档保持不变".into());
         }
@@ -587,6 +612,7 @@ mod tests {
         library.push(Track {
             title: "中文缺失文件".into(),
             artist: "本地音乐".into(),
+            artists: Default::default(),
             cover_url: None,
             input: AudioInput::File(std::env::temp_dir().join("simple-music-missing/中文.wav")),
             duration: None,
@@ -596,6 +622,7 @@ mod tests {
         library.push(Track {
             title: "网易曲目".into(),
             artist: "歌手".into(),
+            artists: Default::default(),
             cover_url: None,
             input: AudioInput::Online(OnlineTrack::Netease {
                 song_id: NeteaseSongId::parse("9007199254740993").unwrap(),
@@ -607,6 +634,7 @@ mod tests {
         library.push(Track {
             title: "QQ 曲目".into(),
             artist: "歌手".into(),
+            artists: Default::default(),
             cover_url: None,
             input: AudioInput::Online(OnlineTrack::Qq {
                 song_mid: QqSongMid::parse("Song123").unwrap(),
@@ -843,6 +871,27 @@ mod tests {
         ] {
             assert!(!text.contains(forbidden), "不应保存 {forbidden}");
         }
+    }
+
+    #[test]
+    fn artist_links_roundtrip_and_legacy_tracks_keep_their_display_names() {
+        let mut archive = fixture();
+        let track = &mut Arc::make_mut(&mut archive.queue)[1];
+        track.artists = Arc::new([ArtistCredit {
+            name: track.artist.clone(),
+            id: Some("SingerMid".into()),
+        }]);
+        let bytes = encode(&archive).unwrap();
+        let restored = decode(&bytes).unwrap();
+        assert_eq!(restored.queue[1].artists, archive.queue[1].artists);
+        assert!(restored.queue[0].artists.is_empty());
+        assert_eq!(restored.queue[0].artist, "歌手");
+
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["playback"]["queue"][1]["artists"][0]["id"] = json!("invalid/id");
+        let restored = decode(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(restored.queue[1].artist, "歌手");
+        assert!(restored.queue[1].artists[0].id.is_none());
     }
 
     #[test]

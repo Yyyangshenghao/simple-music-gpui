@@ -1,8 +1,9 @@
 //! 共享主题与基础控件：深浅两套语义色、Liquid Glass 风格近似的功能层表面、
-//! 系统辅助偏好（减少动态/透明度、增强对比度）及按钮、滑块等交互反馈。
+//! 应用外观偏好（减少动态/透明度、增强对比度）及按钮、滑块等交互反馈。
 //! 数值为 DESIGN.md 的初始建议，未经真实窗口校准；组件只引用这里的语义变量。
 use crate::control::Control;
 use crate::motion::{self, MotionExt, Swap};
+use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::{Icon, Theme, ThemeMode};
 use gpui_kit::{prelude::*, *};
 use std::borrow::Cow;
@@ -379,10 +380,10 @@ impl InterfaceStyle {
         if self == Self::FrostedGlass && !p.solid {
             p.frosted = true;
             p.content = c(if dark { 0x191a1dff } else { 0xf2f0edff });
-            p.deck = c(if dark { 0x30313483 } else { 0xfffdfab8 });
-            p.glass = c(if dark { 0x3233369e } else { 0xebe7e1bc });
-            p.glass_edge = c(if dark { 0xffffff13 } else { 0x201c170c });
-            p.glass_highlight = c(if dark { 0xffffff18 } else { 0xffffffbc });
+            p.deck = c(if dark { 0x2b2c30a8 } else { 0xfffbf6ae });
+            p.glass = c(if dark { 0x35363bbc } else { 0xece7dfca });
+            p.glass_edge = c(if dark { 0xffffff11 } else { 0x201c1709 });
+            p.glass_highlight = c(if dark { 0xffffff24 } else { 0xffffffdb });
             p.popover = c(if dark { 0x252629fc } else { 0xfaf9f7fc });
             p.fill = c(if dark { 0xffffff11 } else { 0x201c170b });
             p.shadow = c(if dark { 0x08080976 } else { 0x28231c32 });
@@ -490,12 +491,9 @@ pub fn palette(cx: &App) -> Palette {
     )
 }
 
-/// 系统辅助偏好。macOS 读取“辅助功能 → 显示”的开关，Windows 读取透明效果和高对比度。
-/// 环境变量 `SIMPLE_MUSIC_REDUCE_MOTION`、`SIMPLE_MUSIC_REDUCE_TRANSPARENCY`、
-/// `SIMPLE_MUSIC_INCREASE_CONTRAST` 设为 1 时作为手动保守模式，只能加强、不能关闭系统偏好；
-/// `SIMPLE_MUSIC_APPEARANCE=light|dark` 用于固定外观检查。
-#[derive(Clone, Copy, Default)]
+/// 应用启动偏好。默认深色，可用应用专用环境变量核对其他外观和动效。
 struct Preferences {
+    dark: bool,
     reduce_motion: bool,
     reduce_transparency: bool,
     increase_contrast: bool,
@@ -503,139 +501,20 @@ struct Preferences {
 
 impl Preferences {
     fn read() -> Self {
-        let forced = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");
-        let system = system_preferences();
+        let enabled = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");
         Self {
-            reduce_motion: system.reduce_motion || forced("SIMPLE_MUSIC_REDUCE_MOTION"),
-            reduce_transparency: system.reduce_transparency
-                || forced("SIMPLE_MUSIC_REDUCE_TRANSPARENCY"),
-            increase_contrast: system.increase_contrast || forced("SIMPLE_MUSIC_INCREASE_CONTRAST"),
+            dark: !std::env::var("SIMPLE_MUSIC_APPEARANCE").is_ok_and(|value| value == "light"),
+            reduce_motion: enabled("SIMPLE_MUSIC_REDUCE_MOTION"),
+            reduce_transparency: enabled("SIMPLE_MUSIC_REDUCE_TRANSPARENCY"),
+            increase_contrast: enabled("SIMPLE_MUSIC_INCREASE_CONTRAST"),
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn system_preferences() -> Preferences {
-    use std::ffi::{c_char, c_void};
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFStringCreateWithCString(
-            allocator: *const c_void,
-            text: *const c_char,
-            encoding: u32,
-        ) -> *const c_void;
-        fn CFPreferencesGetAppBooleanValue(
-            key: *const c_void,
-            application: *const c_void,
-            valid: *mut u8,
-        ) -> u8;
-        fn CFRelease(object: *const c_void);
-    }
-    const UTF8: u32 = 0x0800_0100;
-    // SAFETY: 字符串均为以 NUL 结尾的静态常量；创建的 CFString 在本函数内释放。
-    unsafe {
-        let domain = CFStringCreateWithCString(
-            std::ptr::null(),
-            c"com.apple.universalaccess".as_ptr(),
-            UTF8,
-        );
-        if domain.is_null() {
-            return Preferences::default();
-        }
-        let read = |key: &std::ffi::CStr| {
-            let key = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8);
-            if key.is_null() {
-                return false;
-            }
-            let mut valid = 0u8;
-            let value = CFPreferencesGetAppBooleanValue(key, domain, &mut valid);
-            CFRelease(key);
-            valid != 0 && value != 0
-        };
-        let preferences = Preferences {
-            reduce_motion: read(c"reduceMotion"),
-            reduce_transparency: read(c"reduceTransparency"),
-            increase_contrast: read(c"increaseContrast"),
-        };
-        CFRelease(domain);
-        preferences
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn system_preferences() -> Preferences {
-    use std::ffi::{c_char, c_void};
-
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
-    const RRF_RT_REG_DWORD: u32 = 0x10;
-    const SPI_GETHIGHCONTRAST: u32 = 0x42;
-    const HCF_HIGHCONTRASTON: u32 = 0x01;
-
-    #[repr(C)]
-    struct HighContrast {
-        size: u32,
-        flags: u32,
-        scheme: *mut u16,
-    }
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegGetValueA(
-            key: isize,
-            subkey: *const c_char,
-            value: *const c_char,
-            flags: u32,
-            value_type: *mut u32,
-            data: *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SystemParametersInfoW(action: u32, size: u32, data: *mut c_void, flags: u32) -> i32;
-    }
-    let mut transparency = 1u32;
-    let mut size = size_of::<u32>() as u32;
-    let mut contrast = HighContrast {
-        size: size_of::<HighContrast>() as u32,
-        flags: 0,
-        scheme: std::ptr::null_mut(),
-    };
-    // SAFETY: 两个查询分别使用 DWORD 和 HIGHCONTRASTW 的可写缓冲。方案名指向系统持有的内存，
-    // 只读取 flags。参见 .NET 的 PInvokeCore.SystemParametersInfo 对 HIGHCONTRASTW 的说明。
-    unsafe {
-        let transparency_read = RegGetValueA(
-            HKEY_CURRENT_USER,
-            c"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize".as_ptr(),
-            c"EnableTransparency".as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut transparency as *mut u32).cast(),
-            &mut size,
-        ) == 0;
-        let contrast_read = SystemParametersInfoW(
-            SPI_GETHIGHCONTRAST,
-            contrast.size,
-            (&mut contrast as *mut HighContrast).cast(),
-            0,
-        ) != 0;
-        Preferences {
-            reduce_transparency: transparency_read && transparency == 0,
-            increase_contrast: contrast_read && contrast.flags & HCF_HIGHCONTRASTON != 0,
-            ..Preferences::default()
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn system_preferences() -> Preferences {
-    Preferences::default()
-}
-
-/// 按窗口外观与辅助偏好更新全局语义色、组件主题及减少动态。
+/// 按应用偏好更新语义色、组件主题和动效。
 /// 毛玻璃通过 GPUI 请求窗口背后的系统模糊，窗口内部由应用自绘。
 pub fn sync_appearance(window: &mut Window, cx: &mut App) {
-    let p = update_appearance(window, cx);
+    let p = update_appearance(cx);
     window.set_background_appearance(if p.native_window_blur() {
         WindowBackgroundAppearance::Blurred
     } else {
@@ -645,22 +524,14 @@ pub fn sync_appearance(window: &mut Window, cx: &mut App) {
 
 #[cfg(target_os = "windows")]
 pub fn sync_popup_appearance(window: &mut Window, cx: &mut App) {
-    update_appearance(window, cx);
+    update_appearance(cx);
     window.set_background_appearance(WindowBackgroundAppearance::Transparent);
 }
 
-fn update_appearance(window: &Window, cx: &mut App) -> Palette {
+fn update_appearance(cx: &mut App) -> Palette {
     let preferences = Preferences::read();
-    let dark = match std::env::var("SIMPLE_MUSIC_APPEARANCE").as_deref() {
-        Ok("light") => false,
-        Ok("dark") => true,
-        _ => matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        ),
-    };
     let next = InterfaceStyle::current(cx).palette(
-        dark,
+        preferences.dark,
         preferences.reduce_transparency,
         preferences.increase_contrast,
     );
@@ -673,11 +544,9 @@ fn update_appearance(window: &Window, cx: &mut App) -> Palette {
     next
 }
 
-/// 首个窗口创建前的默认主题；窗口出现后由 `sync_appearance` 换成真实外观。
+/// 首个窗口创建前应用启动偏好。
 pub fn init_theme(cx: &mut App) {
-    let palette = InterfaceStyle::current(cx).palette(true, false, false);
-    cx.set_global(Appearance(palette));
-    apply_component_theme(&palette, cx);
+    update_appearance(cx);
 }
 
 fn apply_component_theme(p: &Palette, cx: &mut App) {
@@ -692,9 +561,10 @@ fn apply_component_theme(p: &Palette, cx: &mut App) {
     );
     let p = *p;
     Theme::update(cx, |theme| {
+        theme.scrollbar_mode = ScrollbarMode::Hover;
         // 由组件根节点给系统模糊染色，毛玻璃画布跳过第二层底色。
         theme.background = if p.native_window_blur() {
-            p.content.opacity(if p.dark { 0.84 } else { 0.90 })
+            p.content.opacity(if p.dark { 0.76 } else { 0.79 })
         } else {
             p.content
         };
@@ -1085,21 +955,29 @@ pub(crate) fn frosted_surface<E: Styled>(element: E, p: &Palette, radius: f32, b
 }
 
 pub(crate) fn frosted_gradient(p: &Palette, base: Hsla) -> Background {
-    let light = if p.dark { 0.035 } else { 0.14 };
+    let light = if p.dark { 0.065 } else { 0.24 };
     linear_gradient(
         180.0,
         linear_color_stop(base.blend(c(0xffffffff).alpha(light)).alpha(base.a), 0.0),
-        linear_color_stop(base, 1.0),
+        linear_color_stop(base.opacity(0.88), 1.0),
     )
 }
 
 pub(crate) fn frosted_indicator<E: Styled>(element: E, p: &Palette) -> E {
-    let base = c(if p.dark { 0x48494cee } else { 0xfffffdfa });
-    element.rounded_full().bg(base).shadow(vec![
-        BoxShadow::new(px(0.0), px(2.0), p.shadow)
-            .blur_radius(px(6.0))
-            .spread_radius(px(-2.0)),
-    ])
+    let top = c(if p.dark { 0x515257f7 } else { 0xffffffff });
+    let bottom = c(if p.dark { 0x414247ee } else { 0xfaf6eff5 });
+    element
+        .rounded_full()
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(top, 0.0),
+            linear_color_stop(bottom, 1.0),
+        ))
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(2.0), p.shadow)
+                .blur_radius(px(6.0))
+                .spread_radius(px(-2.0)),
+        ])
 }
 
 pub(crate) fn paint_frosted_play_face(bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
@@ -1194,12 +1072,10 @@ pub fn popover<E: Styled>(element: E, p: &Palette) -> E {
 
 pub(crate) fn volume_slider(
     state: &Entity<gpui_kit::component::slider::SliderState>,
-    highlighted: bool,
     palette: &Palette,
 ) -> impl IntoElement {
     VolumeSlider {
         state: state.clone(),
-        highlighted,
         palette: *palette,
     }
 }
@@ -1207,7 +1083,6 @@ pub(crate) fn volume_slider(
 #[derive(IntoElement)]
 struct VolumeSlider {
     state: Entity<gpui_kit::component::slider::SliderState>,
-    highlighted: bool,
     palette: Palette,
 }
 
@@ -1216,16 +1091,17 @@ impl RenderOnce for VolumeSlider {
         use gpui_kit::base::slider::{Slider, SliderIndicator, SliderTrack};
 
         let state = &self.state;
-        let percentage = state.read(cx).value().end() / 100.0;
-        let ticks = motion::volume_ticks(percentage, window, cx);
-        let active = if self.highlighted {
-            self.palette.accent
-        } else {
-            self.palette.text
-        };
-        let filled = (ticks.head * motion::VOLUME_TICK_COUNT as f32)
-            .round()
-            .max(1.0) as usize;
+        let percentage = state.read(cx).percentage().end;
+        let hover = window.use_keyed_state("volume-track-hover", cx, |_, _| false);
+        let pressed = window.use_keyed_state("volume-track-pressed", cx, |_, _| false);
+        if !window.is_window_active() && *pressed.read(cx) {
+            pressed.update(cx, |pressed, _| *pressed = false);
+        }
+        let release = pressed.clone();
+        // GPUI 在拖动期间会撤销悬停，按住滑轨时仍保留刻度。
+        let track =
+            motion::volume_track(percentage, *hover.read(cx), *pressed.read(cx), window, cx);
+        let palette = self.palette;
 
         Slider::new(state)
             .accessibility_label("音量")
@@ -1234,23 +1110,53 @@ impl RenderOnce for VolumeSlider {
             .child(
                 SliderTrack::new(state).w_full().h(px(28.0)).child(
                     SliderIndicator::new(state)
-                        .flex()
-                        .items_center()
                         .w_full()
                         .h(px(28.0))
-                        .gap(px(1.5))
-                        .children(ticks.lifts.into_iter().enumerate().map(|(index, lift)| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(4.5 + 8.5 * lift))
-                                .rounded_full()
-                                .bg(if percentage > 0.0 && index < filled {
-                                    active
-                                } else {
-                                    self.palette.slider_track
-                                })
-                        })),
+                        .capture_any_mouse_down(move |event, _, cx| {
+                            if event.button == MouseButton::Left {
+                                pressed.update(cx, |pressed, cx| {
+                                    *pressed = true;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .on_hover(move |entered, _, cx| {
+                            hover.update(cx, |hovered, cx| {
+                                if *hovered != *entered {
+                                    *hovered = *entered;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    window.on_mouse_event(
+                                        move |event: &MouseUpEvent, phase, _, cx| {
+                                            if phase == DispatchPhase::Capture
+                                                && event.button == MouseButton::Left
+                                            {
+                                                release.update(cx, |pressed, cx| {
+                                                    if *pressed {
+                                                        *pressed = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        },
+                                    );
+                                    track.paint(
+                                        bounds,
+                                        palette.text,
+                                        palette.accent,
+                                        palette.slider_track,
+                                        window,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        ),
                 ),
             )
     }

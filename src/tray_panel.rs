@@ -136,12 +136,6 @@ impl TrayPanel {
             }
         })
         .detach();
-        cx.observe_window_appearance(window, |panel, window, cx| {
-            if panel.artwork.is_some() {
-                ui::sync_popup_appearance(window, cx);
-            }
-        })
-        .detach();
         Self {
             focus: cx.focus_handle(),
             playback,

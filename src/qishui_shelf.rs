@@ -817,6 +817,7 @@ mod tests {
                             tracks: vec![crate::Track {
                                 title: "歌单歌曲".into(),
                                 artist: "艺人".into(),
+                                artists: Default::default(),
                                 duration: None,
                                 input: crate::AudioInput::Qishui(
                                     crate::domain::QishuiTrackId::parse("123").unwrap(),
